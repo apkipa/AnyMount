@@ -1,0 +1,47 @@
+[package]
+name = "anymount-source-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native OS local filesystem source (Windows NT/IOCP and Linux/Unix rustix/openat2) for AnyMount"
+
+[features]
+default = ["graph"]
+graph = ["dep:anymount-graph", "dep:serde"]
+
+[dependencies]
+anymount-core.workspace = true
+anymount-graph = { workspace = true, optional = true }
+blocking.workspace = true
+parking_lot.workspace = true
+serde = { workspace = true, optional = true }
+weak-table.workspace = true
+
+[dev-dependencies]
+anymount-source-memfs.workspace = true
+futures-lite.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_SystemServices",
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, default-features = false, features = ["std", "fs"] }
+
+[lints.rust]
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,26 @@
+[package]
+name = "anymount-sink-webdav"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Async WebDAV RFC 4918 mount sink powered by dav-server and hyper for AnyMount"
+
+[features]
+default = ["graph"]
+graph = ["dep:anymount-graph", "dep:serde"]
+
+[dependencies]
+anymount-core.workspace = true
+anymount-graph = { workspace = true, optional = true }
+bytes.workspace = true
+dav-server.workspace = true
+futures-lite.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

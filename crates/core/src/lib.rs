@@ -1,0 +1,27 @@
+#![forbid(unsafe_code)]
+
+pub mod async_util;
+pub mod blob;
+pub mod error;
+pub mod kernel;
+pub mod meta;
+pub mod node;
+pub mod path;
+
+pub use async_util::{
+    BoxFuture, CancelToken, CancelledFuture, IoCtx, MaybeAsync, SinkExecModel,
+};
+pub use blob::{
+    AsyncBlobLeaf, BlobExecutor, BlobPlan, ExtentSegment, ExtentTable, GatherRead, GatherTransform,
+    LogicalRange, RangeLen, ReadIntoOut, ReadSpan, SyncBlobLeaf,
+};
+pub use error::{VfsError, VfsErrorKind, VfsResult};
+pub use kernel::{InPlaceKernel, KERNEL_L1_TILE_BYTES, KernelChain, XorRepeatingKeyKernel};
+pub use meta::{
+    BlobFingerprint, BlobMeta, Capabilities, CaseSemantics, Mutability, NodeKey, NodeKind,
+    NodeMeta, Timestamp, Timestamps, VolumeSpace,
+};
+pub use node::{
+    BasicAttrPatch, CreateDisposition, DeleteKind, FsNode, MutableBlobHandle, WriteOffset,
+};
+pub use path::{VfsPath, VfsPathRef};

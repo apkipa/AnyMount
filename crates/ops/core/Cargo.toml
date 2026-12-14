@@ -1,0 +1,26 @@
+[package]
+name = "anymount-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core pure-Rust VFS operators (read_only, sub_tree, sub_range, xor, filter, combine, overlay, name_sanitizer) for AnyMount"
+
+[features]
+default = ["graph"]
+graph = ["dep:anymount-graph", "dep:serde"]
+
+[dependencies]
+anymount-core.workspace = true
+anymount-graph = { workspace = true, optional = true }
+async-lock.workspace = true
+globset.workspace = true
+parking_lot.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+anymount-source-local.workspace = true
+anymount-source-memfs.workspace = true
+futures-lite.workspace = true
+
+[lints]
+workspace = true

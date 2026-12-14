@@ -1,0 +1,60 @@
+[package]
+name = "anymount-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface for AnyMount declarative VFS graphs"
+
+[[bin]]
+name = "anymount"
+path = "src/main.rs"
+
+[features]
+default = ["webdav", "dokany", "fuse", "zip", "sevenz", "rar", "cache", "script"]
+webdav = ["dep:anymount-sink-webdav"]
+dokany = ["dep:anymount-sink-dokany"]
+fuse = ["dep:anymount-sink-fuse"]
+zip = ["dep:anymount-archive", "dep:anymount-op-zip"]
+sevenz = ["dep:anymount-archive", "dep:anymount-op-7z"]
+rar = ["dep:anymount-archive", "dep:anymount-op-rar"]
+cache = ["dep:anymount-op-cache"]
+script = ["dep:anymount-op-script"]
+
+[dependencies]
+anymount-archive = { workspace = true, features = ["graph"], optional = true }
+anymount-core.workspace = true
+anymount-graph.workspace = true
+anymount-op-7z = { workspace = true, optional = true }
+anymount-op-cache = { workspace = true, optional = true }
+anymount-op-rar = { workspace = true, optional = true }
+anymount-op-script = { workspace = true, optional = true }
+anymount-op-zip = { workspace = true, optional = true }
+anymount-ops.workspace = true
+anymount-sink-dokany = { workspace = true, optional = true }
+anymount-sink-fuse = { workspace = true, optional = true }
+anymount-sink-webdav = { workspace = true, optional = true }
+anymount-source-local.workspace = true
+anymount-source-memfs.workspace = true
+clap.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+criterion.workspace = true
+flate2.workspace = true
+futures-lite.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+rars = { workspace = true, features = ["write"] }
+sevenz-rust2 = { workspace = true, features = ["compress"] }
+
+[[bench]]
+name = "vfs_read_e2e"
+harness = false
+
+[lints]
+workspace = true

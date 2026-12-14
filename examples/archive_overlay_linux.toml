@@ -1,0 +1,61 @@
+# Multi-format archive unpacking (ZIP/7z/RAR) + block cache + CoW overlay
+# dual-mounted to Linux FUSE3 (unprivileged fusermount3) and WebDAV.
+#
+# Before `run` on Linux, create the target mount directory:
+#   mkdir -p /tmp/anymount-demo
+#   cargo run -p anymount-cli -- run examples/archive_overlay_linux.toml
+version = 1
+
+[nodes.base]
+type = "local"
+path = "."
+writable = false
+
+[nodes.upper]
+type = "mem_fs"
+quota = "256MB"
+
+[nodes.unpacked]
+type = "unpack"
+formats = ["zip", "7z", "rar"]
+input = "base"
+suffixes = [".zip", ".7z", ".rar"]
+detect = "suffix"
+recursive = true
+encoding = "auto"
+toc_budget = "64MB"
+decode_budget = "128MB"
+memory_limit = "256MB"
+
+[nodes.cached_blocks]
+type = "block_cache"
+input = "unpacked"
+budget = "64MB"
+block_size = "256KB"
+
+[nodes.writable_view]
+type = "overlay"
+layers = ["cached_blocks"]
+upper = "upper"
+whiteout = "memory"
+case_policy = "shadow"
+
+[nodes.root_view]
+type = "combine"
+[nodes.root_view.mounts]
+"/merged" = "writable_view"
+"/raw"    = "base"
+
+[sinks.linux_fuse]
+type = "fuse"
+root = "root_view"
+mountpoint = "/tmp/anymount-demo"
+fs_name = "anymount"
+unprivileged = true
+attr_ttl_ms = 0
+
+[sinks.local_dav]
+type = "webdav"
+root = "root_view"
+listen = "127.0.0.1:8080"
+max_propfind_depth = 1

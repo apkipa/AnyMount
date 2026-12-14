@@ -1,0 +1,19 @@
+[package]
+name = "anymount-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core pure-Rust types, traits, BlobPlan IR, L1-tiled KernelChain, and BlobExecutor for AnyMount"
+
+[dependencies]
+tokio-util.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "kernel_pipeline"
+harness = false
+
+[lints]
+workspace = true

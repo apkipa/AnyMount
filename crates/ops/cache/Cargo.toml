@@ -1,0 +1,26 @@
+[package]
+name = "anymount-op-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "W-TinyLFU BlockCache and TTL MetaCache operators powered by moka for AnyMount"
+
+[features]
+default = ["graph"]
+graph = ["dep:anymount-graph", "dep:serde"]
+
+[dependencies]
+anymount-core.workspace = true
+anymount-graph = { workspace = true, optional = true }
+moka.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+anymount-archive.workspace = true
+anymount-op-zip.workspace = true
+anymount-source-memfs.workspace = true
+flate2.workspace = true
+futures-lite.workspace = true
+
+[lints]
+workspace = true

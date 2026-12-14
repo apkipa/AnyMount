@@ -1,0 +1,72 @@
+# Multi-format archive unpacking (ZIP/7z/RAR) + block cache + XOR + CoW overlay
+# dual-mounted to Windows Dokany 2.x and WebDAV sharing one StatefulRegistry.
+#
+# Replace `nodes.base.path` with your archive/game folder, and optionally switch
+# `nodes.upper` to a writable `local` node for persistent CoW overrides.
+#
+#   cargo run -p anymount-cli -- validate examples/archive_overlay_windows.toml
+#   cargo run -p anymount-cli -- explain  examples/archive_overlay_windows.toml
+#   cargo run -p anymount-cli -- run      examples/archive_overlay_windows.toml
+version = 1
+
+[nodes.base]
+type = "local"
+path = "."
+writable = false
+
+[nodes.upper]
+type = "mem_fs"
+quota = "256MB"
+
+[nodes.unpacked]
+type = "unpack"
+formats = ["zip", "7z", "rar"]
+input = "base"
+suffixes = [".zip", ".7z", ".rar", ".pak"]
+detect = "suffix"
+recursive = true
+match_case = false
+duplicate_entry = "last_wins"
+encoding = "auto"
+toc_budget = "64MB"
+decode_budget = "128MB"
+memory_limit = "256MB"
+
+[nodes.cached_blocks]
+type = "block_cache"
+input = "unpacked"
+budget = "64MB"
+block_size = "256KB"
+
+[nodes.decrypted]
+type = "xor"
+input = "cached_blocks"
+key_hex = "DEADBEEF"
+suffix = ".enc"
+match_case = false
+
+[nodes.writable_view]
+type = "overlay"
+layers = ["decrypted"]
+upper = "upper"
+whiteout = "memory"
+case_policy = "shadow"
+
+[nodes.root_view]
+type = "combine"
+[nodes.root_view.mounts]
+"/merged" = "writable_view"
+"/raw"    = "base"
+
+[sinks.win_drive]
+type = "dokany"
+root = "root_view"
+mountpoint = "auto"
+volume_label = "AnyMount VFS"
+current_session = true
+
+[sinks.local_dav]
+type = "webdav"
+root = "root_view"
+listen = "127.0.0.1:8080"
+max_propfind_depth = 1

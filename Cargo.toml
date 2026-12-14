@@ -1,0 +1,83 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/encoding",
+    "crates/graph",
+    "crates/cli",
+    "crates/sources/*",
+    "crates/ops/*",
+    "crates/sinks/*",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/apkipa/AnyMount"
+
+[workspace.dependencies]
+# Internal workspace crates
+anymount-core = { path = "crates/core" }
+anymount-encoding = { path = "crates/encoding" }
+anymount-graph = { path = "crates/graph" }
+anymount-source-memfs = { path = "crates/sources/memfs" }
+anymount-source-local = { path = "crates/sources/local" }
+anymount-ops = { path = "crates/ops/core" }
+anymount-archive = { path = "crates/ops/archive" }
+anymount-op-cache = { path = "crates/ops/cache" }
+anymount-op-zip = { path = "crates/ops/zip" }
+anymount-op-7z = { path = "crates/ops/sevenz" }
+anymount-op-rar = { path = "crates/ops/rar" }
+anymount-op-script = { path = "crates/ops/script" }
+anymount-sink-webdav = { path = "crates/sinks/webdav" }
+anymount-sink-dokany = { path = "crates/sinks/dokany" }
+anymount-sink-fuse = { path = "crates/sinks/fuse" }
+
+# Shared third-party dependencies
+async-lock = "3.5"
+blocking = "1.7"
+bytes = "1.12.1"
+bytesize = "2.9"
+clap = { version = "4.6.6", features = ["derive"] }
+crc32fast = "1.5"
+criterion = { version = "0.8.2", default-features = false }
+dav-server = { version = "0.12", default-features = false }
+encoding_rs = "0.8"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+fuse3 = { version = "0.10", default-features = false, features = ["tokio-runtime", "unprivileged"] }
+futures-lite = "2.7"
+globset = "0.4"
+hex = "0.4"
+http = "1.5.0"
+http-body-util = "0.1.5"
+humantime = "2.4"
+hyper = { version = "1.11.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.20", features = ["tokio"] }
+libloading = "0.9"
+moka = { version = "0.12", features = ["sync"] }
+oem_cp = "2.1"
+parking_lot = "0.13"
+rawzip = "0.5.3"
+rars = { version = "0.13.4", default-features = false, features = ["encryption"] }
+rhai = { version = "1.27", default-features = false, features = ["std", "sync", "only_i64"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+serde = { version = "1.0.229", features = ["derive"] }
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["aes256", "bzip2", "deflate", "lz4", "ppmd", "util", "zstd"] }
+sharded-slab = "0.1.7"
+tokio = "1.53.1"
+tokio-util = { version = "0.7", default-features = false }
+toml = "1.2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+weak-table = "0.4"
+widestring = "1.2"
+windows-sys = "0.61.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,38 @@
+# Read-only local directory preview with OS-junk filtering, Windows filename
+# sanitization, explicit TTL metadata caching, and WebDAV export.
+# Change `nodes.src.path` to any directory you want to expose.
+#
+#   cargo run -p anymount-cli -- validate examples/repo_preview_webdav.toml
+#   cargo run -p anymount-cli -- ls       examples/repo_preview_webdav.toml /
+#   cargo run -p anymount-cli -- run      examples/repo_preview_webdav.toml
+version = 1
+
+[nodes.src]
+type = "local"
+path = "."
+writable = false
+block_symlinks = true
+
+[nodes.cleaned]
+type = "filter"
+input = "src"
+exclude_names = ["target", ".git"]
+ignore_os_junk = true
+
+[nodes.sanitized]
+type = "name_sanitizer"
+input = "cleaned"
+profile = "windows"
+mode = "fullwidth"
+disambiguate_case = false
+
+[nodes.cached]
+type = "meta_cache"
+input = "sanitized"
+ttl = "10s"
+
+[sinks.dav]
+type = "webdav"
+root = "cached"
+listen = "127.0.0.1:8080"
+max_propfind_depth = 1

@@ -1,0 +1,23 @@
+[package]
+name = "anymount-op-7z"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust 7z (LZMA/LZMA2/BZip2/PPMd/Zstd/AES-256/solid) archive format driver powered by sevenz-rust2 for AnyMount"
+
+[dependencies]
+anymount-archive.workspace = true
+anymount-core.workspace = true
+blocking.workspace = true
+sevenz-rust2.workspace = true
+
+[dev-dependencies]
+anymount-archive = { workspace = true, features = ["graph"] }
+anymount-graph.workspace = true
+anymount-ops = { workspace = true, features = ["graph"] }
+anymount-source-memfs = { workspace = true, features = ["graph"] }
+futures-lite.workspace = true
+sevenz-rust2 = { workspace = true, features = ["compress"] }
+
+[lints]
+workspace = true

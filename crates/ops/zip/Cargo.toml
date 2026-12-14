@@ -1,0 +1,23 @@
+[package]
+name = "anymount-op-zip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Streaming ZIP/ZIP64/SFX archive format driver powered by rawzip and flate2/zlib-rs for AnyMount"
+
+[dependencies]
+anymount-archive = { workspace = true, features = ["flate"] }
+anymount-core.workspace = true
+anymount-encoding.workspace = true
+parking_lot.workspace = true
+rawzip.workspace = true
+
+[dev-dependencies]
+anymount-ops.workspace = true
+anymount-source-memfs.workspace = true
+encoding_rs.workspace = true
+flate2.workspace = true
+futures-lite.workspace = true
+
+[lints]
+workspace = true

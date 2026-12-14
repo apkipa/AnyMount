@@ -1,0 +1,19 @@
+[package]
+name = "anymount-source-memfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust zero-unsafe in-memory VFS source (MemFs) for AnyMount"
+
+[features]
+default = ["graph"]
+graph = ["dep:anymount-graph", "dep:serde"]
+
+[dependencies]
+anymount-core.workspace = true
+anymount-graph = { workspace = true, optional = true }
+parking_lot.workspace = true
+serde = { workspace = true, optional = true }
+
+[lints]
+workspace = true

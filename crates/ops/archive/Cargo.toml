@@ -1,0 +1,22 @@
+[package]
+name = "anymount-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+flate = ["dep:flate2"]
+graph = ["dep:anymount-graph", "dep:serde"]
+
+[dependencies]
+anymount-core.workspace = true
+anymount-encoding.workspace = true
+anymount-graph = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+futures-lite.workspace = true
+moka.workspace = true
+serde = { workspace = true, optional = true }

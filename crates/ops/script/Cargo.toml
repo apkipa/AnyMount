@@ -1,0 +1,36 @@
+[package]
+name = "anymount-op-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "QuickBMS-model cold-path sandboxed Rhai script archive format driver emitting native zero-copy BlobPlans for AnyMount"
+
+[features]
+default = ["graph"]
+graph = ["dep:anymount-graph", "dep:serde", "anymount-archive/graph"]
+
+[dependencies]
+anymount-archive = { workspace = true, features = ["flate"] }
+anymount-core.workspace = true
+anymount-encoding.workspace = true
+anymount-graph = { workspace = true, optional = true }
+blocking.workspace = true
+crc32fast.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+rhai.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+anymount-ops.workspace = true
+anymount-source-memfs.workspace = true
+criterion.workspace = true
+flate2.workspace = true
+futures-lite.workspace = true
+
+[[bench]]
+name = "script_cold_vs_hot"
+harness = false
+
+[lints]
+workspace = true

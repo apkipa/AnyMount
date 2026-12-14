@@ -1,0 +1,49 @@
+# QuickBMS-model cold-path Rhai script archive unpacker (`type = "unpack_script"`).
+# The sandboxed Rhai script executes ONCE on TOC open and emits native zero-copy
+# BlobPlans (`emit_slice`, `emit_xor_slice`, `emit_zlib`, `emit_extents`, etc.).
+#
+#   cargo run -p anymount-cli -- validate examples/script_unpack_demo.toml
+#   cargo run -p anymount-cli -- explain  examples/script_unpack_demo.toml
+version = 1
+
+[nodes.src]
+type = "local"
+path = "."
+writable = false
+
+[nodes.custom_pak]
+type = "unpack_script"
+input = "src"
+suffix = ".mypak"
+match_case = false
+toc_budget = "32MB"
+max_ops = 500000
+duplicate_entry = "last_wins"
+script = """
+// Example proprietary binary container format:
+//   [0..4]  magic "MPAK"
+//   [4..8]  entry_count: u32 LE
+//   For each entry:
+//     name_len: u16 LE | name: UTF-8 | offset: u32 LE | len: u32 LE | flags: u8
+//     flags == 0 -> raw zero-copy slice; flags == 1 -> XOR-obfuscated slice
+r.assert_magic("MPAK");
+let count = r.u32_le();
+for i in 0..count {
+    let nlen = r.u16_le();
+    let name = r.string(nlen);
+    let off = r.u32_le();
+    let len = r.u32_le();
+    let flags = r.u8();
+    if flags == 1 {
+        emit_xor_slice(name, off, len, "DEADBEEF");
+    } else {
+        emit_slice(name, off, len);
+    }
+}
+"""
+
+[sinks.dav]
+type = "webdav"
+root = "custom_pak"
+listen = "127.0.0.1:8080"
+max_propfind_depth = 1

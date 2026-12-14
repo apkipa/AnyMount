@@ -1,0 +1,21 @@
+# Zero-prerequisite writable in-memory VFS served over WebDAV.
+# Run directly from the repository root:
+#   cargo run -p anymount-cli -- validate examples/memfs_webdav.toml
+#   cargo run -p anymount-cli -- explain  examples/memfs_webdav.toml
+#   cargo run -p anymount-cli -- run      examples/memfs_webdav.toml
+version = 1
+
+[nodes.scratch]
+type = "mem_fs"
+quota = "64MB"
+
+[nodes.workspace]
+type = "combine"
+[nodes.workspace.mounts]
+"/scratch" = "scratch"
+
+[sinks.dav]
+type = "webdav"
+root = "workspace"
+listen = "127.0.0.1:8080"
+max_propfind_depth = 1
