@@ -10,7 +10,9 @@ name = "anymount"
 path = "src/main.rs"
 
 [features]
-default = ["webdav", "dokany", "fuse", "zip", "sevenz", "rar", "cache", "script", "mimalloc"]
+default = ["daemon", "webui", "webdav", "dokany", "fuse", "zip", "sevenz", "rar", "cache", "script", "mimalloc"]
+daemon = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:parking_lot", "dep:serde", "dep:serde_json"]
+webui = ["daemon", "dep:flate2"]
 webdav = ["dep:anymount-sink-webdav"]
 dokany = ["dep:anymount-sink-dokany"]
 fuse = ["dep:anymount-sink-fuse"]
@@ -36,11 +38,26 @@ anymount-sink-fuse = { workspace = true, optional = true }
 anymount-sink-webdav = { workspace = true, optional = true }
 anymount-source-local.workspace = true
 anymount-source-memfs.workspace = true
+bytes = { workspace = true, optional = true }
 clap.workspace = true
+flate2 = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["client", "http1", "server"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
 mimalloc = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+parking_lot = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[build-dependencies]
+flate2.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true

@@ -8,7 +8,7 @@ description = "Pure-Rust Apache-2.0 RAR (RAR 1.3-5/7, solid, AES) archive format
 [dependencies]
 anymount-archive.workspace = true
 anymount-core.workspace = true
-anymount-encoding.workspace = true
+path-charset.workspace = true
 blocking.workspace = true
 rars.workspace = true
 

@@ -30,11 +30,12 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::DokanyConfig;
 use crate::callbacks::dokan_operations;
-use crate::ffi::{
-    self, DOKAN_DRIVE_LETTER_ERROR, DOKAN_HANDLE, DOKAN_MINIMUM_VERSION, DOKAN_MOUNT_POINT_ERROR,
+use dokan2_dl::{
+    DOKAN_DRIVE_LETTER_ERROR, DOKAN_HANDLE, DOKAN_MINIMUM_VERSION, DOKAN_MOUNT_POINT_ERROR,
     DOKAN_OPERATIONS, DOKAN_OPTION_CASE_SENSITIVE, DOKAN_OPTION_CURRENT_SESSION,
-    DOKAN_OPTION_MOUNT_MANAGER, DOKAN_OPTION_WRITE_PROTECT, DOKAN_OPTIONS, DOKAN_SUCCESS,
-    DokanApi, dokan_error_name,
+    DOKAN_OPTION_DEBUG, DOKAN_OPTION_MOUNT_MANAGER, DOKAN_OPTION_STDERR,
+    DOKAN_OPTION_WRITE_PROTECT, DOKAN_OPTIONS, DOKAN_SUCCESS, DokanApi,
+    VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE, dokan_error_name,
 };
 
 pub(crate) const DEFAULT_FALLBACK_FREE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -330,7 +331,7 @@ fn start_at_mountpoint(
 
     let mut opt_flags = 0u32;
     if std::env::var_os("ANYMOUNT_DOKAN_DEBUG").is_some() {
-        opt_flags |= ffi::DOKAN_OPTION_DEBUG | ffi::DOKAN_OPTION_STDERR;
+        opt_flags |= DOKAN_OPTION_DEBUG | DOKAN_OPTION_STDERR;
     }
     if read_only {
         opt_flags |= DOKAN_OPTION_WRITE_PROTECT;
@@ -377,7 +378,7 @@ fn start_at_mountpoint(
             allocation_unit_size: 4096,
             sector_size: 4096,
             volume_security_descriptor_length: 0,
-            volume_security_descriptor: [0u8; ffi::VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE],
+            volume_security_descriptor: [0u8; VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE],
         },
         operations: dokan_operations(),
         handles: Slab::new(),

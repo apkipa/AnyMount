@@ -15,8 +15,8 @@ anymount-graph = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+dokan2-dl.workspace = true
 futures-lite.workspace = true
-libloading.workspace = true
 parking_lot.workspace = true
 sharded-slab.workspace = true
 tracing.workspace = true

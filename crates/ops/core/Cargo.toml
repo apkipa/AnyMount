@@ -15,6 +15,7 @@ anymount-graph = { workspace = true, optional = true }
 async-lock.workspace = true
 globset.workspace = true
 parking_lot.workspace = true
+regex.workspace = true
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]

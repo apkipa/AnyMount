@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use anymount_core::{BlobFingerprint, BlobPlan, IoCtx, MaybeAsync, Timestamps, VfsResult};
-use anymount_encoding::{EncodingDetector, FilenameEncoding};
+use path_charset::{CharsetDetector, CharsetPolicy};
 
 use crate::cache::DecodedEntryCache;
 use crate::tree::{ArchiveEntryMeta, ArchiveTree, DuplicateEntryPolicy};
@@ -14,8 +14,8 @@ use crate::tree::{ArchiveEntryMeta, ArchiveTree, DuplicateEntryPolicy};
 #[derive(Clone)]
 pub struct ArchiveParseOpts {
     pub duplicate_policy: DuplicateEntryPolicy,
-    pub encoding: FilenameEncoding,
-    pub detector: Arc<dyn EncodingDetector>,
+    pub encoding: CharsetPolicy,
+    pub detector: Arc<dyn CharsetDetector>,
     pub password: Option<Arc<str>>,
     pub memory_limit_bytes: u64,
     pub decode_pool: Arc<DecodedEntryCache>,

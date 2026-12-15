@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anymount_archive::{FlateKind, decompress_flate_bytes};
 use anymount_core::{InPlaceKernel, IoCtx, XorRepeatingKeyKernel};
-use anymount_encoding::{ArchiveCodepage, CrossEntropyDetector, EncodingDetector};
+use path_charset::{Charset, CharsetDetector, CrossEntropyDetector};
 use parking_lot::Mutex;
 use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult};
 
@@ -48,7 +48,7 @@ fn decode_hex_key(raw: &str) -> Result<Vec<u8>, Box<EvalAltResult>> {
 }
 
 fn decode_bytes_with_encoding(raw: &[u8], encoding: &str) -> Result<String, Box<EvalAltResult>> {
-    let cp = ArchiveCodepage::parse(encoding).map_err(|e| err_rt(e.to_string()))?;
+    let cp = Charset::parse(encoding).map_err(|e| err_rt(e.to_string()))?;
     Ok(cp
         .decode_strict(raw)
         .unwrap_or_else(|| cp.decode_lossy(raw)))

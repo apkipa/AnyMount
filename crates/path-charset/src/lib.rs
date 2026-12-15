@@ -1,6 +1,12 @@
-use std::fmt;
+//! `0x5C`-safe legacy charset detection and decoding for short path and filename pools.
+//!
+//! Unlike prose-oriented character-set detectors, `path-charset` pools non-ASCII segments across a
+//! batch of short raw paths (splitting only on `/`, stripping ASCII extensions, and preserving
+//! `0x5C` trail bytes used by CP932/GBK/Big5 "dame-moji" characters such as `表 = 0x95 0x5C`).
 
-use anymount_core::{VfsError, VfsErrorKind, VfsResult};
+use std::fmt;
+use std::str::FromStr;
+
 use encoding_rs::{
     BIG5, EUC_JP, EUC_KR, Encoding, GB18030, IBM866, KOI8_R, MACINTOSH, SHIFT_JIS, UTF_8,
     WINDOWS_874, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254,
@@ -13,12 +19,36 @@ mod detector;
 
 pub use detector::CrossEntropyDetector;
 
-/// Maximum pooled non-ASCII bytes fed to automatic filename encoding detection.
+/// Maximum pooled non-ASCII bytes fed to automatic charset detection.
 pub(crate) const MAX_POOL_BYTES: usize = 8192;
 
-/// Archive filename codepages supported for both explicit selection and automatic detection.
+/// Errors returned by charset label parsing or strict UTF-8 path resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CharsetError {
+    /// The caller supplied an unknown or unsupported charset label.
+    UnsupportedCharset(String),
+    /// Strict UTF-8 policy (`CharsetPolicy::Fixed(Charset::Utf8)`) encountered non-UTF-8 bytes.
+    InvalidUtf8Path,
+}
+
+impl fmt::Display for CharsetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedCharset(label) => {
+                write!(f, "unsupported path charset: '{label}'")
+            }
+            Self::InvalidUtf8Path => {
+                f.write_str("non-UTF-8 path bytes under encoding='utf-8'")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CharsetError {}
+
+/// Character sets supported for explicit selection and automatic legacy detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ArchiveCodepage {
+pub enum Charset {
     Utf8,
     /// GB18030 / GBK / GB2312 superset (Simplified Chinese & Chinese-Windows repacked CJK).
     Gbk,
@@ -56,13 +86,13 @@ pub enum ArchiveCodepage {
     Cp866,
     /// IBM850 / CP850 (DOS/OEM Western European).
     Cp850,
-    /// IBM437 / CP437 (Original PKWARE DOS/OEM).
+    /// IBM437 / CP437 (Original DOS/OEM).
     Cp437,
     /// Legacy macOS MacRoman.
     MacRoman,
 }
 
-impl ArchiveCodepage {
+impl Charset {
     /// Legacy non-UTF-8 candidates evaluated during `auto` detection.
     pub const AUTO_CANDIDATES: &'static [Self] = &[
         Self::Gbk,
@@ -113,7 +143,7 @@ impl ArchiveCodepage {
         }
     }
 
-    pub fn parse(label: &str) -> VfsResult<Self> {
+    pub fn parse(label: &str) -> Result<Self, CharsetError> {
         let norm: String = label
             .trim()
             .chars()
@@ -142,10 +172,7 @@ impl ArchiveCodepage {
             "cp850" | "ibm850" | "850" => Ok(Self::Cp850),
             "cp437" | "ibm437" | "437" => Ok(Self::Cp437),
             "macroman" | "macintosh" | "mac" => Ok(Self::MacRoman),
-            _ => Err(VfsError::new(
-                VfsErrorKind::InvalidPath,
-                format!("unsupported archive filename encoding: '{label}'"),
-            )),
+            _ => Err(CharsetError::UnsupportedCharset(label.to_string())),
         }
     }
 
@@ -174,7 +201,7 @@ impl ArchiveCodepage {
         }
     }
 
-    /// Strict lossless decode: returns `None` if ANY byte sequence is invalid in this codepage.
+    /// Strict lossless decode: returns `None` if ANY byte sequence is invalid in this charset.
     pub fn decode_strict(self, bytes: &[u8]) -> Option<String> {
         match self {
             Self::Utf8 => std::str::from_utf8(bytes).ok().map(str::to_string),
@@ -188,7 +215,7 @@ impl ArchiveCodepage {
         }
     }
 
-    /// Lossy fallback decode used only if a mixed-encoding archive has an unmapped entry.
+    /// Lossy fallback decode used only if a mixed-encoding batch contains an unmapped entry.
     pub fn decode_lossy(self, bytes: &[u8]) -> String {
         match self {
             Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
@@ -202,7 +229,8 @@ impl ArchiveCodepage {
         }
     }
 
-    /// Number of bytes per non-ASCII character (for Shannon bits-per-raw-byte normalization).
+    /// Whether non-ASCII characters in this charset are primarily 2-byte CJK sequences
+    /// (for Shannon bits-per-raw-byte normalization).
     pub(crate) const fn is_multibyte_cjk(self) -> bool {
         matches!(
             self,
@@ -211,76 +239,90 @@ impl ArchiveCodepage {
     }
 }
 
-/// User-facing filename encoding policy for archive operators.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FilenameEncoding {
-    /// Protocol layer (`0x7075` + CRC32 -> Bit 11 -> strict UTF-8) followed by pluggable auto-detection.
-    #[default]
-    Auto,
-    /// Unconditionally decode raw entry names with this codepage (overrides broken flags/headers).
-    Fixed(ArchiveCodepage),
+impl fmt::Display for Charset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.canonical_name())
+    }
 }
 
-impl FilenameEncoding {
-    pub fn parse(s: &str) -> VfsResult<Self> {
+impl FromStr for Charset {
+    type Err = CharsetError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// User-facing decoding policy for a batch of raw paths or filenames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CharsetPolicy {
+    /// Honour explicit UTF-8 overrides/hints and valid UTF-8 fast-paths, then pool remaining
+    /// legacy non-UTF-8 paths for automatic detection.
+    #[default]
+    Auto,
+    /// Unconditionally decode raw path bytes with this charset (overriding hints/metadata).
+    Fixed(Charset),
+}
+
+impl CharsetPolicy {
+    pub fn parse(s: &str) -> Result<Self, CharsetError> {
         if s.trim().eq_ignore_ascii_case("auto") {
             Ok(Self::Auto)
         } else {
-            Ok(Self::Fixed(ArchiveCodepage::parse(s)?))
+            Ok(Self::Fixed(Charset::parse(s)?))
         }
     }
 }
 
-/// Pluggable detector for legacy non-UTF-8 archive filename pools.
-pub trait EncodingDetector: Send + Sync + fmt::Debug {
-    fn detect(&self, legacy_samples: &[&[u8]]) -> ArchiveCodepage;
+impl FromStr for CharsetPolicy {
+    type Err = CharsetError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
 }
 
-/// Input descriptor for one raw archive entry filename (ZIP, RAR, or custom container).
+/// Pluggable detector for pools of legacy non-UTF-8 raw path bytes.
+pub trait CharsetDetector: Send + Sync + fmt::Debug {
+    fn detect(&self, legacy_samples: &[&[u8]]) -> Charset;
+}
+
+/// Descriptor for one raw path or filename in a batch.
 #[derive(Debug, Clone, Copy)]
-pub struct RawEntryName<'a> {
+pub struct RawPath<'a> {
     pub raw_bytes: &'a [u8],
-    pub utf8_flag: bool,
-    /// Verified Info-ZIP `0x7075` Unicode Path Extra Field payload (UTF-8, CRC already checked).
-    pub unicode_path_extra: Option<&'a str>,
+    /// Caller hint that `raw_bytes` should be UTF-8 (still strictly validated).
+    pub hint_utf8: bool,
+    /// Optional authoritative UTF-8 override (e.g. from a sidecar Unicode metadata field).
+    pub override_utf8: Option<&'a str>,
 }
 
-/// Parses and CRC32-verifies the Info-ZIP `0x7075` Unicode Path Extra Field payload.
-///
-/// Format: `version: u8 (== 1) | name_crc32: u32 LE | unicode_name: UTF-8 bytes`.
-pub fn parse_infozip_upath<'a>(raw_name: &[u8], extra_payload: &'a [u8]) -> Option<&'a str> {
-    if extra_payload.len() < 5 || extra_payload[0] != 1 {
-        return None;
+impl<'a> RawPath<'a> {
+    pub const fn new(raw_bytes: &'a [u8]) -> Self {
+        Self {
+            raw_bytes,
+            hint_utf8: false,
+            override_utf8: None,
+        }
     }
-    let expected_crc = u32::from_le_bytes([
-        extra_payload[1],
-        extra_payload[2],
-        extra_payload[3],
-        extra_payload[4],
-    ]);
-    if crc32fast::hash(raw_name) != expected_crc {
-        return None;
-    }
-    std::str::from_utf8(&extra_payload[5..]).ok()
 }
 
-/// Resolves every entry's raw filename bytes into UTF-8 BEFORE any `\` -> `/` path splitting,
+/// Resolves every raw path in a batch into UTF-8 BEFORE any `\` -> `/` path splitting,
 /// preventing CP932/GBK/Big5 `0x5C` trail-byte ("dame-moji") corruption.
 ///
-/// Returns `(decoded_names, detected_legacy_codepage)`.
-pub fn resolve_entry_names(
-    entries: &[RawEntryName<'_>],
-    policy: FilenameEncoding,
-    detector: &dyn EncodingDetector,
-) -> VfsResult<(Vec<String>, Option<ArchiveCodepage>)> {
+/// Returns `(decoded_paths, detected_legacy_charset)`.
+pub fn resolve_paths(
+    entries: &[RawPath<'_>],
+    policy: CharsetPolicy,
+    detector: &dyn CharsetDetector,
+) -> Result<(Vec<String>, Option<Charset>), CharsetError> {
     match policy {
-        FilenameEncoding::Fixed(cp) => {
+        CharsetPolicy::Fixed(cp) => {
             let mut out = Vec::with_capacity(entries.len());
             for e in entries {
-                let s = if cp == ArchiveCodepage::Utf8 {
-                    cp.decode_strict(e.raw_bytes).ok_or_else(|| {
-                        VfsError::corrupt_archive("non-UTF-8 entry name under encoding='utf-8'")
-                    })?
+                let s = if cp == Charset::Utf8 {
+                    cp.decode_strict(e.raw_bytes)
+                        .ok_or(CharsetError::InvalidUtf8Path)?
                 } else {
                     cp.decode_strict(e.raw_bytes)
                         .unwrap_or_else(|| cp.decode_lossy(e.raw_bytes))
@@ -289,7 +331,7 @@ pub fn resolve_entry_names(
             }
             return Ok((out, Some(cp)));
         }
-        FilenameEncoding::Auto => {}
+        CharsetPolicy::Auto => {}
     }
 
     let mut resolved: Vec<Option<String>> = vec![None; entries.len()];
@@ -297,13 +339,13 @@ pub fn resolve_entry_names(
     let mut legacy_samples: Vec<&[u8]> = Vec::new();
 
     for (i, e) in entries.iter().enumerate() {
-        // 1. Verified Info-ZIP 0x7075 Unicode Path Extra Field.
-        if let Some(upath) = e.unicode_path_extra {
-            resolved[i] = Some(upath.to_string());
+        // 1. Authoritative UTF-8 override (e.g. verified Unicode sidecar field).
+        if let Some(override_str) = e.override_utf8 {
+            resolved[i] = Some(override_str.to_string());
             continue;
         }
-        // 2. General Purpose Bit 11 (UTF-8 EFS flag).
-        if e.utf8_flag
+        // 2. Caller UTF-8 hint (validated strictly).
+        if e.hint_utf8
             && let Ok(s) = std::str::from_utf8(e.raw_bytes)
         {
             resolved[i] = Some(s.to_string());
@@ -319,12 +361,12 @@ pub fn resolve_entry_names(
             );
             continue;
         }
-        // 4. Strict valid UTF-8 without Bit 11 (common on macOS / Unix packers).
+        // 4. Strict valid UTF-8 without explicit hint.
         if let Ok(s) = std::str::from_utf8(e.raw_bytes) {
             resolved[i] = Some(s.to_string());
             continue;
         }
-        // 5. Legacy non-UTF-8 entry -> pool for archive-level detection.
+        // 5. Legacy non-UTF-8 path -> pool for batch-level detection.
         legacy_indices.push(i);
         legacy_samples.push(e.raw_bytes);
     }
@@ -354,14 +396,14 @@ pub fn resolve_entry_names(
 mod tests {
     use super::*;
 
-    fn encode_with(cp: ArchiveCodepage, s: &str) -> Vec<u8> {
+    fn encode_with(cp: Charset, s: &str) -> Vec<u8> {
         match cp {
-            ArchiveCodepage::Utf8 => s.as_bytes().to_vec(),
-            ArchiveCodepage::Cp437 => {
+            Charset::Utf8 => s.as_bytes().to_vec(),
+            Charset::Cp437 => {
                 oem_cp::encode_string_checked(s, &oem_cp::code_table::ENCODING_TABLE_CP437)
                     .unwrap_or_else(|| panic!("test string not representable in CP437: {s}"))
             }
-            ArchiveCodepage::Cp850 => {
+            Charset::Cp850 => {
                 oem_cp::encode_string_checked(s, &oem_cp::code_table::ENCODING_TABLE_CP850)
                     .unwrap_or_else(|| panic!("test string not representable in CP850: {s}"))
             }
@@ -375,60 +417,71 @@ mod tests {
     }
 
     #[test]
-    fn resolves_protocol_layer_0x7075_bit11_and_0x5c_safely() {
+    fn resolves_0x5c_trail_bytes_overrides_and_errors_safely() {
         // CP932 "Pop Rabbits/表紙.png" -> '表' = 0x95 0x5C (ASCII backslash trail byte!)
-        let raw_cp932 = encode_with(ArchiveCodepage::Cp932, "Pop Rabbits/表紙.png");
+        let raw_cp932 = encode_with(Charset::Cp932, "Pop Rabbits/表紙.png");
         assert!(raw_cp932.contains(&b'\\'), "表 must contain 0x5C trail byte");
 
-        let entries = [RawEntryName {
-            raw_bytes: &raw_cp932,
-            utf8_flag: false,
-            unicode_path_extra: None,
-        }];
+        let entries = [RawPath::new(&raw_cp932)];
         let (names, detected) =
-            resolve_entry_names(&entries, FilenameEncoding::Auto, &CrossEntropyDetector)
-                .unwrap();
-        assert_eq!(detected, Some(ArchiveCodepage::Cp932));
+            resolve_paths(&entries, CharsetPolicy::Auto, &CrossEntropyDetector).unwrap();
+        assert_eq!(detected, Some(Charset::Cp932));
         assert_eq!(names[0], "Pop Rabbits/表紙.png");
-        assert!(!names[0].contains('\\'), "0x5C trail byte must NOT survive as separator");
+        assert!(
+            !names[0].contains('\\'),
+            "0x5C trail byte must NOT survive as separator"
+        );
 
-        // Verified 0x7075 extra field overrides raw legacy bytes deterministically.
-        let mut upath_payload = vec![1u8];
-        upath_payload.extend_from_slice(&crc32fast::hash(&raw_cp932).to_le_bytes());
-        upath_payload.extend_from_slice("Pop Rabbits/表紙_exact.png".as_bytes());
-        let parsed = parse_infozip_upath(&raw_cp932, &upath_payload);
-        assert_eq!(parsed, Some("Pop Rabbits/表紙_exact.png"));
+        // Explicit UTF-8 override wins under Auto policy.
+        let override_entries = [RawPath {
+            raw_bytes: &raw_cp932,
+            hint_utf8: false,
+            override_utf8: Some("Pop Rabbits/表紙_exact.png"),
+        }];
+        let (overridden, det_none) =
+            resolve_paths(&override_entries, CharsetPolicy::Auto, &CrossEntropyDetector).unwrap();
+        assert_eq!(det_none, None);
+        assert_eq!(overridden[0], "Pop Rabbits/表紙_exact.png");
 
-        // Corrupt CRC in 0x7075 must be rejected!
-        let mut bad_payload = upath_payload.clone();
-        bad_payload[1] ^= 0xFF;
-        assert_eq!(parse_infozip_upath(&raw_cp932, &bad_payload), None);
+        // Standalone CharsetError surface.
+        assert_eq!(
+            Charset::parse("bogus-9999"),
+            Err(CharsetError::UnsupportedCharset("bogus-9999".to_string()))
+        );
+        assert_eq!(
+            resolve_paths(
+                &entries,
+                CharsetPolicy::Fixed(Charset::Utf8),
+                &CrossEntropyDetector,
+            ),
+            Err(CharsetError::InvalidUtf8Path)
+        );
     }
 
     #[test]
-    fn detects_multilingual_archives_across_15_codepages() {
-        let cases: &[(&str, ArchiveCodepage, &[&str])] = &[
-            ("gbk_zh", ArchiveCodepage::Gbk, &["项目文档/需求说明书.docx", "测试报告.xlsx"]),
-            ("gbk_short", ArchiveCodepage::Gbk, &["测试.txt"]),
-            ("gbk_bilingual", ArchiveCodepage::Gbk, &["おまけ/", "おまけ/あいすくりいむ.zip", "おまけ/关于觉妖怪的事.txt"]),
-            ("cp932_ja", ArchiveCodepage::Cp932, &["新規フォルダ/取扱説明書.pdf", "画像_001.png"]),
-            ("cp932_halfwidth_brackets", ArchiveCodepage::Cp932, &["(一般小説) ゼロの使い魔 第20巻 ｢古深淵の聖地｣/00001.jpg"]),
-            ("cp932_iter_mark", ArchiveCodepage::Cp932, &["幽々子様/1.png"]),
-            ("big5_zh", ArchiveCodepage::Big5, &["繁體中文資料夾/軟體安裝說明.txt", "系統設定檔.ini"]),
-            ("big5_short", ArchiveCodepage::Big5, &["說明.txt"]),
-            ("cp949_ko", ArchiveCodepage::Cp949, &["설치파일/게임설명서.txt", "한글패치.exe"]),
-            ("cp949_short", ArchiveCodepage::Cp949, &["한글.txt"]),
-            ("euc_jp", ArchiveCodepage::EucJp, &["日本語ドキュメント/変更履歴.txt", "設定手順書.md"]),
-            ("cp1251_ru", ArchiveCodepage::Cp1251, &["Документы/Отчёт_за_год.docx", "Музыка/Любимые_песни.mp3"]),
-            ("koi8r_ru", ArchiveCodepage::Koi8R, &["Документы/Отчёт_за_год.docx", "Архив/Инструкция.txt"]),
-            ("cp866_ru", ArchiveCodepage::Cp866, &["Документы/Отчёт_за_год.docx", "Программы/Лицензия.txt"]),
-            ("cp1252_fr", ArchiveCodepage::Cp1252, &["Documents/Résumé_étude_économique.pdf", "Café.txt"]),
-            ("cp1252_es", ArchiveCodepage::Cp1252, &["Documentación/Información_técnica.pdf", "Año_Niño.docx"]),
-            ("cp850_fr", ArchiveCodepage::Cp850, &["Documents/Résumé_étude_économique.pdf", "Déclaration_impôts.docx"]),
-            ("cp1250_pl", ArchiveCodepage::Cp1250, &["Dokumenty/Załącznik_zdjęcia_Łódź.jpg", "Oświadczenie.pdf"]),
-            ("cp1254_tr", ArchiveCodepage::Cp1254, &["Belgeler/İstanbul_Öğrenci_Başvuru.pdf"]),
-            ("cp1253_el", ArchiveCodepage::Cp1253, &["Έγγραφα/Ελληνικά_Αρχείο_Δεδομένων.pdf"]),
-            ("macroman_fr", ArchiveCodepage::MacRoman, &["Documents/Résumé_été_à_Montréal.pdf"]),
+    fn detects_multilingual_path_pools_across_15_charsets() {
+        let cases: &[(&str, Charset, &[&str])] = &[
+            ("gbk_zh", Charset::Gbk, &["项目文档/需求说明书.docx", "测试报告.xlsx"]),
+            ("gbk_short", Charset::Gbk, &["测试.txt"]),
+            ("gbk_bilingual", Charset::Gbk, &["おまけ/", "おまけ/あいすくりいむ.zip", "おまけ/关于觉妖怪的事.txt"]),
+            ("cp932_ja", Charset::Cp932, &["新規フォルダ/取扱説明書.pdf", "画像_001.png"]),
+            ("cp932_halfwidth_brackets", Charset::Cp932, &["(一般小説) ゼロの使い魔 第20巻 ｢古深淵の聖地｣/00001.jpg"]),
+            ("cp932_iter_mark", Charset::Cp932, &["幽々子様/1.png"]),
+            ("big5_zh", Charset::Big5, &["繁體中文資料夾/軟體安裝說明.txt", "系統設定檔.ini"]),
+            ("big5_short", Charset::Big5, &["說明.txt"]),
+            ("cp949_ko", Charset::Cp949, &["설치파일/게임설명서.txt", "한글패치.exe"]),
+            ("cp949_short", Charset::Cp949, &["한글.txt"]),
+            ("euc_jp", Charset::EucJp, &["日本語ドキュメント/変更履歴.txt", "設定手順書.md"]),
+            ("cp1251_ru", Charset::Cp1251, &["Документы/Отчёт_за_год.docx", "Музыка/Любимые_песни.mp3"]),
+            ("koi8r_ru", Charset::Koi8R, &["Документы/Отчёт_за_год.docx", "Архив/Инструкция.txt"]),
+            ("cp866_ru", Charset::Cp866, &["Документы/Отчёт_за_год.docx", "Программы/Лицензия.txt"]),
+            ("cp1252_fr", Charset::Cp1252, &["Documents/Résumé_étude_économique.pdf", "Café.txt"]),
+            ("cp1252_es", Charset::Cp1252, &["Documentación/Información_técnica.pdf", "Año_Niño.docx"]),
+            ("cp850_fr", Charset::Cp850, &["Documents/Résumé_étude_économique.pdf", "Déclaration_impôts.docx"]),
+            ("cp1250_pl", Charset::Cp1250, &["Dokumenty/Załącznik_zdjęcia_Łódź.jpg", "Oświadczenie.pdf"]),
+            ("cp1254_tr", Charset::Cp1254, &["Belgeler/İstanbul_Öğrenci_Başvuru.pdf"]),
+            ("cp1253_el", Charset::Cp1253, &["Έγγραφα/Ελληνικά_Αρχείο_Δεδομένων.pdf"]),
+            ("macroman_fr", Charset::MacRoman, &["Documents/Résumé_été_à_Montréal.pdf"]),
         ];
 
         for &(label, expected_cp, names) in cases {

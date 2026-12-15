@@ -7,7 +7,7 @@ use anymount_core::{
     BlobExecutor, CreateDisposition, DeleteKind, FsNode, IoCtx, VfsErrorKind, VfsPath, VfsPathRef,
     WriteOffset,
 };
-use anymount_encoding::{ArchiveCodepage, FilenameEncoding};
+use path_charset::{Charset, CharsetPolicy};
 use anymount_op_zip::ZipFormat;
 use anymount_ops::{CasePolicy, CombineNode, OverlayNode, OverlayState, WhiteoutMode, XorNode};
 use anymount_source_memfs::MemFs;
@@ -478,7 +478,7 @@ fn unpack_zip_handles_cp932_0x5c_damemoji_0x7075_and_encoding_override() {
 
     let unpack_fixed_gbk =
         UnpackNode::from_registry(base as Arc<dyn FsNode>, &reg, toc_pool, 702)
-            .with_encoding(FilenameEncoding::Fixed(ArchiveCodepage::Gbk));
+            .with_encoding(CharsetPolicy::Fixed(Charset::Gbk));
     let fixed_entries = block_on_sync_future(unpack_fixed_gbk.list(
         &ctx,
         VfsPath::parse_posix("/mixed.zip/目录").unwrap().as_ref(),

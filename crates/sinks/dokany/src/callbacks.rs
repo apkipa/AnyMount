@@ -33,7 +33,7 @@ use windows_sys::Win32::System::SystemServices::{
 };
 use windows_sys::core::BOOL;
 
-use crate::ffi::{DOKAN_FILE_INFO, DOKAN_OPERATIONS, PDOKAN_IO_SECURITY_CONTEXT, PFillFindData};
+use dokan2_dl::{DOKAN_FILE_INFO, DOKAN_OPERATIONS, PDOKAN_IO_SECURITY_CONTEXT, PFillFindData};
 use crate::runtime::{
     DEFAULT_FALLBACK_FREE_BYTES, DEFAULT_FALLBACK_TOTAL_BYTES, DokanFileContext,
     DokanyRuntimeState, MountLifecycle, OpenData, block_on_cancellable, drive_maybe_async,

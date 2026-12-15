@@ -400,3 +400,82 @@ fn filter_blocks_os_junk_prefix_and_filtered_writes() {
         .unwrap_ready()
         .unwrap();
 }
+
+#[test]
+fn filter_glob_and_regex_whitelist_and_blacklist() {
+    use anymount_ops::FilterRules;
+
+    let mem = Arc::new(MemFs::new(71));
+    for p in [
+        "/assets/icon_01.png",
+        "/assets/icon_02.jpg",
+        "/assets/temp_03.png",
+        "/build/output.png",
+        "/docs/readme.md",
+        "/docs/draft.tmp",
+    ] {
+        mem.state()
+            .insert_file(VfsPath::parse_posix(p).unwrap().as_ref(), b"x".to_vec())
+            .unwrap();
+    }
+
+    // Include only *.png or *.md, exclude `build/**`, `*.tmp`, and regex `^temp_`
+    let rules = FilterRules {
+        exclude_globs: vec!["build/**".to_string(), "*.tmp".to_string()],
+        include_globs: vec!["*.png".to_string()],
+        exclude_regex: vec!["^temp_".to_string()],
+        include_regex: vec![r"\.md$".to_string()],
+        ..Default::default()
+    };
+    let filtered = FilterNode::try_from_rules(mem, rules).unwrap();
+    let ctx = IoCtx::default();
+
+    // `/assets` lists only `icon_01.png` (`icon_02.jpg` not included, `temp_03.png` excluded by regex)
+    let assets = filtered
+        .list(&ctx, VfsPath::parse_posix("/assets").unwrap().as_ref(), None)
+        .unwrap_ready()
+        .unwrap();
+    let asset_names: Vec<&str> = assets.iter().map(|m| m.canonical_name.as_ref()).collect();
+    assert_eq!(asset_names, vec!["icon_01.png"]);
+
+    // `/docs` lists only `readme.md`
+    let docs = filtered
+        .list(&ctx, VfsPath::parse_posix("/docs").unwrap().as_ref(), None)
+        .unwrap_ready()
+        .unwrap();
+    let doc_names: Vec<&str> = docs.iter().map(|m| m.canonical_name.as_ref()).collect();
+    assert_eq!(doc_names, vec!["readme.md"]);
+
+    // `/build/output.png` is blocked by `build/**`
+    assert_eq!(
+        filtered
+            .lookup(
+                &ctx,
+                VfsPath::parse_posix("/build/output.png").unwrap().as_ref()
+            )
+            .unwrap_ready()
+            .unwrap_err()
+            .kind(),
+        VfsErrorKind::NotFound
+    );
+    // `/assets/icon_02.jpg` is blocked by include whitelist on direct open_read too
+    assert_eq!(
+        filtered
+            .open_read(
+                &ctx,
+                VfsPath::parse_posix("/assets/icon_02.jpg").unwrap().as_ref()
+            )
+            .unwrap_ready()
+            .unwrap_err()
+            .kind(),
+        VfsErrorKind::NotFound
+    );
+    // Invalid regex fails upfront validation
+    assert!(
+        FilterNode::validate_rules(&FilterRules {
+            exclude_regex: vec!["[unclosed".to_string()],
+            ..Default::default()
+        })
+        .is_err()
+    );
+}

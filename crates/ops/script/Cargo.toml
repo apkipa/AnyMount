@@ -12,7 +12,7 @@ graph = ["dep:anymount-graph", "dep:serde", "anymount-archive/graph"]
 [dependencies]
 anymount-archive = { workspace = true, features = ["flate"] }
 anymount-core.workspace = true
-anymount-encoding.workspace = true
+path-charset.workspace = true
 anymount-graph = { workspace = true, optional = true }
 blocking.workspace = true
 crc32fast.workspace = true

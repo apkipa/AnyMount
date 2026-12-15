@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anymount_encoding::FilenameEncoding;
+use path_charset::CharsetPolicy;
 use anymount_graph::{GraphError, GraphRegistry, NodeWiring, parse_byte_size, scope_tag_for};
 use serde::Deserialize;
 
@@ -50,7 +50,7 @@ struct UnpackParams {
 struct ParsedUnpack {
     params: UnpackParams,
     formats: Vec<Arc<dyn ArchiveFormat>>,
-    encoding: FilenameEncoding,
+    encoding: CharsetPolicy,
     toc_budget: usize,
     decode_budget: usize,
     memory_limit_bytes: u64,
@@ -109,7 +109,7 @@ pub fn register(registry: &mut GraphRegistry, archives: ArchiveRegistry) {
                 ));
             }
 
-            let encoding = FilenameEncoding::parse(&p.encoding)
+            let encoding = CharsetPolicy::parse(&p.encoding)
                 .map_err(|e| GraphError::invalid_param(id, e.to_string()))?;
             let toc_budget = parse_opt_size(id, p.toc_budget.as_deref(), DEFAULT_TOC_BUDGET as u64)? as usize;
             let decode_budget =

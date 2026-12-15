@@ -1,6 +1,6 @@
-//! Default pure-Rust archive filename detector (`#![forbid(unsafe_code)]`, ~12 KiB lazy RAM).
+//! Default pure-Rust short path/filename charset detector (`#![forbid(unsafe_code)]`, ~12 KiB lazy RAM).
 //!
-//! Evaluates candidate legacy codepages by decoding non-ASCII filename segments into Unicode
+//! Evaluates candidate legacy charsets by decoding non-ASCII path segments into Unicode
 //! and computing minimum per-segment cross-entropy in **Shannon bits per raw non-ASCII byte**
 //! across decoupled language models (uniform random byte baseline = 8.0 bits/byte).
 
@@ -8,27 +8,27 @@ use std::sync::{Arc, OnceLock};
 
 use encoding_rs::{BIG5, EUC_KR, Encoding, GB18030, SHIFT_JIS};
 
-use crate::{ArchiveCodepage, EncodingDetector, MAX_POOL_BYTES};
+use crate::{Charset, CharsetDetector, MAX_POOL_BYTES};
 
-/// Default pure-Rust archive filename detector (`#![forbid(unsafe_code)]`, ~12 KiB lazy RAM).
+/// Default pure-Rust short path/filename charset detector (`#![forbid(unsafe_code)]`, ~12 KiB lazy RAM).
 ///
-/// Evaluates candidate legacy codepages by decoding non-ASCII filename segments into Unicode
+/// Evaluates candidate legacy charsets by decoding non-ASCII path segments into Unicode
 /// and computing minimum per-segment cross-entropy in **Shannon bits per raw non-ASCII byte**
 /// across decoupled language models (uniform random byte baseline = 8.0 bits/byte).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CrossEntropyDetector;
 
 impl CrossEntropyDetector {
-    pub fn arc() -> Arc<dyn EncodingDetector> {
+    pub fn arc() -> Arc<dyn CharsetDetector> {
         Arc::new(Self)
     }
 }
 
-impl EncodingDetector for CrossEntropyDetector {
-    fn detect(&self, legacy_samples: &[&[u8]]) -> ArchiveCodepage {
+impl CharsetDetector for CrossEntropyDetector {
+    fn detect(&self, legacy_samples: &[&[u8]]) -> Charset {
         let segs = extract_non_ascii_segments(legacy_samples, MAX_POOL_BYTES);
         if segs.is_empty() {
-            return ArchiveCodepage::Cp437;
+            return Charset::Cp437;
         }
         let planes = cjk_planes();
         let raw_backslashes: usize = segs
@@ -36,10 +36,10 @@ impl EncodingDetector for CrossEntropyDetector {
             .map(|s| s.iter().filter(|&&b| b == b'\\').count())
             .sum();
 
-        let mut best_cp = ArchiveCodepage::Cp437;
+        let mut best_cp = Charset::Cp437;
         let mut best_bits_per_byte = f32::INFINITY;
 
-        for &cp in ArchiveCodepage::AUTO_CANDIDATES {
+        for &cp in Charset::AUTO_CANDIDATES {
             let mut err_count = 0usize;
             let mut total_bits = 0.0f32;
             let mut total_na_bytes = 0usize;
@@ -72,13 +72,13 @@ impl EncodingDetector for CrossEntropyDetector {
                 if cp.is_multibyte_cjk() && raw_backslashes > decoded_backslashes && bpb < 6.5 {
                     bpb -= 0.45;
                 }
-                // Minimal archive-ecosystem prior (< 0.15 bits/byte) ONLY to break exact ties
+                // Minimal tie-breaking prior (< 0.15 bits/byte) ONLY for exact cross-entropy ties
                 // (e.g. byte-identical pure Hiragana in GBK vs EUC-JP, or CP850 vs CP437).
                 match cp {
-                    ArchiveCodepage::EucJp => bpb += 0.12,
-                    ArchiveCodepage::Cp437 => bpb += 0.04,
-                    ArchiveCodepage::MacRoman => bpb += 0.06,
-                    ArchiveCodepage::Cp1257 | ArchiveCodepage::Cp1258 => bpb += 0.15,
+                    Charset::EucJp => bpb += 0.12,
+                    Charset::Cp437 => bpb += 0.04,
+                    Charset::MacRoman => bpb += 0.06,
+                    Charset::Cp1257 | Charset::Cp1258 => bpb += 0.15,
                     _ => {}
                 }
                 bpb
@@ -312,7 +312,7 @@ fn add_step(scores: &mut [f32; NUM_LANGS], default: f32, overrides: &[(usize, f3
     }
 }
 
-fn segment_min_cross_entropy_bits(seg: &str, cp: ArchiveCodepage, p: &CjkPlanes) -> (f32, usize) {
+fn segment_min_cross_entropy_bits(seg: &str, cp: Charset, p: &CjkPlanes) -> (f32, usize) {
     let chars: Vec<char> = seg.chars().collect();
 
     // Language-agnostic structural chaos cost (added to every language).

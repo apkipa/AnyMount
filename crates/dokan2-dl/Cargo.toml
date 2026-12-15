@@ -1,0 +1,20 @@
+[package]
+name = "dokan2-dl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure dynamic-loading FFI bindings for Windows Dokany 2.x (dokan2.dll) via libloading"
+
+[target.'cfg(windows)'.dependencies]
+libloading.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
+[lints.rust]
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

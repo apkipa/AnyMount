@@ -7,7 +7,7 @@
 //! validated against `(BlobFingerprint, script_hash)`).
 //!
 //! The script parses arbitrary proprietary binary headers / TOCs (including encrypted or
-//! compressed headers via QuickBMS-style `mem_reader` `MEMORY_FILE`s and `anymount-encoding`
+//! compressed headers via QuickBMS-style `mem_reader` `MEMORY_FILE`s and `path-charset`
 //! legacy codepages) and emits lightweight read recipes that materialize into native
 //! `anymount-core` [`anymount_core::BlobPlan`]s (`subrange`, `XorRepeatingKeyKernel`,
 //! `FlateStreamReader`, `ExtentTable`, or `from_memory`), keeping the hot path 100% native.

@@ -1,6 +1,6 @@
 //! ZIP / ZIP64 / SFX [`ArchiveFormat`] driver powered by `rawzip` + `flate2` (`zlib-rs`),
 //! supporting Info-ZIP `0x7075` + Bit 11 + `0x5C`-safe legacy filename encoding detection via
-//! `anymount-encoding`, zero-copy `subrange` for `STORE`, and reusable live-cursor streaming
+//! `path-charset`, zero-copy `subrange` for `STORE`, and reusable live-cursor streaming
 //! ([`FlateStreamReader`]) for `DEFLATE`.
 
 use std::fmt;
@@ -16,9 +16,7 @@ use anymount_core::{
     BlobExecutor, BlobPlan, Bytes, IoCtx, LogicalRange, MaybeAsync, NodeKey, Timestamps, VfsError,
     VfsErrorKind, VfsResult,
 };
-use anymount_encoding::{
-    EncodingDetector, FilenameEncoding, RawEntryName, parse_infozip_upath, resolve_entry_names,
-};
+use path_charset::{CharsetDetector, CharsetPolicy, RawPath, resolve_paths};
 use parking_lot::Mutex;
 use rawzip::extra_fields::ExtraFieldId;
 use rawzip::{
@@ -30,6 +28,25 @@ const LFH_FIXED_SIZE: usize = 30;
 const MAX_CENTRAL_DIR_BYTES: usize = 64 * 1024 * 1024;
 const EOCD_SEARCH_TAIL_BYTES: usize = 65_557;
 const MAX_PREFETCH_ROUNDS: usize = 8;
+
+/// Parses and CRC32-verifies the Info-ZIP `0x7075` Unicode Path Extra Field payload.
+///
+/// Format: `version: u8 (== 1) | name_crc32: u32 LE | unicode_name: UTF-8 bytes`.
+fn parse_infozip_upath<'a>(raw_name: &[u8], extra_payload: &'a [u8]) -> Option<&'a str> {
+    if extra_payload.len() < 5 || extra_payload[0] != 1 {
+        return None;
+    }
+    let expected_crc = u32::from_le_bytes([
+        extra_payload[1],
+        extra_payload[2],
+        extra_payload[3],
+        extra_payload[4],
+    ]);
+    if crc32fast::hash(raw_name) != expected_crc {
+        return None;
+    }
+    std::str::from_utf8(&extra_payload[5..]).ok()
+}
 
 #[derive(Debug, Clone)]
 struct ZipEntryRecord {
@@ -223,8 +240,8 @@ async fn parse_zip_toc(
     archive_size: u64,
     fallback_ts: Timestamps,
     dup_policy: DuplicateEntryPolicy,
-    encoding_policy: FilenameEncoding,
-    detector: &dyn EncodingDetector,
+    encoding_policy: CharsetPolicy,
+    detector: &dyn CharsetDetector,
 ) -> VfsResult<ZipToc> {
     if archive_size < 22 {
         return Err(VfsError::corrupt_archive("file too small to be a ZIP"));
@@ -322,15 +339,16 @@ async fn parse_zip_toc(
     archive.get_mut().clear();
 
     // Decode raw filename bytes BEFORE any `\` -> `/` path splitting (`0x5C` trail-byte safety).
-    let raw_descs: Vec<RawEntryName<'_>> = staged
+    let raw_descs: Vec<RawPath<'_>> = staged
         .iter()
-        .map(|s| RawEntryName {
+        .map(|s| RawPath {
             raw_bytes: &s.raw_name,
-            utf8_flag: s.utf8_flag,
-            unicode_path_extra: s.upath.as_deref(),
+            hint_utf8: s.utf8_flag,
+            override_utf8: s.upath.as_deref(),
         })
         .collect();
-    let (decoded_names, _) = resolve_entry_names(&raw_descs, encoding_policy, detector)?;
+    let (decoded_names, _) = resolve_paths(&raw_descs, encoding_policy, detector)
+        .map_err(|e| VfsError::corrupt_archive(e.to_string()))?;
 
     let mut builder = ArchiveTreeBuilder::new(dup_policy);
     let mut records = Vec::with_capacity(staged.len());
@@ -429,4 +447,29 @@ impl ArchiveFormat for ZipFormat {
 /// Register the `"zip"` format driver into an [`ArchiveRegistry`].
 pub fn register_format(registry: &mut ArchiveRegistry) {
     registry.register(ZipFormat::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infozip_0x7075_upath_verifies_version_and_crc32() {
+        let raw_name = b"Pop Rabbits/\x95\x5c\x8e\x86.png";
+        let mut payload = vec![1u8];
+        payload.extend_from_slice(&crc32fast::hash(raw_name).to_le_bytes());
+        payload.extend_from_slice("Pop Rabbits/表紙_exact.png".as_bytes());
+        assert_eq!(
+            parse_infozip_upath(raw_name, &payload),
+            Some("Pop Rabbits/表紙_exact.png")
+        );
+
+        let mut bad_crc = payload.clone();
+        bad_crc[1] ^= 0xFF;
+        assert_eq!(parse_infozip_upath(raw_name, &bad_crc), None);
+
+        let mut bad_ver = payload;
+        bad_ver[0] = 2;
+        assert_eq!(parse_infozip_upath(raw_name, &bad_ver), None);
+    }
 }

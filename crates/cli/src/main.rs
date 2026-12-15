@@ -1,10 +1,17 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::path::PathBuf;
+#[cfg(feature = "daemon")]
+mod daemon;
+mod home;
+mod registry;
+
+#[cfg(feature = "daemon")]
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[cfg(any(
@@ -13,277 +20,281 @@ use std::process::ExitCode;
     all(target_os = "linux", feature = "fuse")
 ))]
 use anymount_core::CancelToken;
-use anymount_core::{IoCtx, VfsPath};
+use anymount_core::{IoCtx, SinkExecModel, VfsPath};
 use anymount_graph::{GraphRegistry, LogicalGraph, StatefulRegistry};
-#[cfg(all(windows, feature = "dokany"))]
-use anymount_sink_dokany::{DokanyConfig, DokanySink, RunningDokany};
-#[cfg(all(target_os = "linux", feature = "fuse"))]
-use anymount_sink_fuse::{FuseConfig, FuseSink, RunningFuse};
-#[cfg(feature = "webdav")]
-use anymount_sink_webdav::{RunningWebDav, WebDavConfig, WebDavSink};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tracing::error;
 #[cfg(any(
+    feature = "daemon",
     feature = "webdav",
     all(windows, feature = "dokany"),
     all(target_os = "linux", feature = "fuse")
 ))]
 use tracing::info;
 
+use crate::home::HomeDir;
+use crate::registry::{compiled_features, default_registry};
+#[cfg(any(
+    feature = "webdav",
+    all(windows, feature = "dokany"),
+    all(target_os = "linux", feature = "fuse")
+))]
+use crate::registry::start_sink;
+#[cfg(any(
+    feature = "daemon",
+    feature = "webdav",
+    all(windows, feature = "dokany"),
+    all(target_os = "linux", feature = "fuse")
+))]
+use crate::registry::wait_shutdown_signal;
+
+const AFTER_HELP: &str = "\
+Examples:
+  anymount run graph.toml                 Run graph in background daemon (auto-starts daemon)
+  anymount run graph.toml --save          Save into <home>/graphs/ and run in daemon
+  anymount run graph.toml -f              Run in foreground until Ctrl+C (systemd / debug)
+  anymount ps -a                          Show daemon status, graphs, and live mount points
+  anymount reload my-graph                Hot-reload graph (unchanged sinks stay mounted)
+  anymount stop my-graph --sink webdav    Unmount a single sink inside a running graph
+  anymount ui                             Open the embedded WebUI in your browser
+  anymount ls graph.toml / --node root    Driverless offline directory preview of any node
+  anymount init graph.toml -t archive     Generate a starter TOML graph configuration
+
+Environment:
+  ANYMOUNT_HOME    Override config/data directory (default: portable <exe>/anymount-data or user config dir)
+  ANYMOUNT_ADDR    Daemon control-plane address (default: 127.0.0.1:17890)
+  RUST_LOG         Fine-grained tracing filter (overrides --log-level)";
+
 #[derive(Debug, Parser)]
-#[command(name = "anymount", about = "AnyMount Composable Graph VFS Engine")]
+#[command(
+    name = "anymount",
+    version,
+    about = "AnyMount Composable Graph VFS Engine",
+    long_about = "AnyMount mounts declarative TOML virtual filesystem graphs (local directories, archives, XOR/filters, overlays, caches) across Dokany, FUSE3, and WebDAV.\n\nBy default, operational commands talk to a single local background daemon (adbd-style auto-bootstrap) with an embedded WebUI.",
+    after_help = AFTER_HELP
+)]
 struct Cli {
+    /// Override daemon HTTP/SSE control-plane address (env: ANYMOUNT_ADDR, default: 127.0.0.1:17890).
+    #[arg(long, global = true)]
+    addr: Option<String>,
+
+    /// Override AnyMount home directory for graphs/*.toml and daemon logs (env: ANYMOUNT_HOME).
+    #[arg(long, global = true)]
+    home: Option<PathBuf>,
+
+    /// Set log verbosity (trace, debug, info, warn, error).
+    #[arg(long, global = true, default_value = "info")]
+    log_level: String,
+
+    /// Increase log verbosity (-v = debug, -vv = trace).
+    #[arg(short = 'v', long = "verbose", global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+
+    /// Quiet mode (only errors).
+    #[arg(short = 'q', long = "quiet", global = true)]
+    quiet: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum InitTemplate {
+    /// Minimal local directory + WebDAV graph.
+    Basic,
+    /// Local directory + ZIP/7z/RAR archive unpack + BlockCache + WebDAV graph.
+    Archive,
+    /// Read-only lower + writable MemFs overlay + multi-sink template.
+    Overlay,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Parse and validate a graph TOML configuration without mounting.
-    Validate { config: PathBuf },
-    /// Print compiled DAG topology, inferred capabilities, and per-Sink execution bindings.
-    Explain { config: PathBuf },
-    /// Driverless offline directory preview of a configured sink or node.
-    Ls {
-        config: PathBuf,
-        #[arg(default_value = "/")]
-        path: String,
+    /// Run a graph TOML (default: background daemon; pass -f/--foreground for foreground blocking).
+    #[command(visible_alias = "up")]
+    Run {
+        /// Path to a graph .toml file, or the name of a graph stored in <home>/graphs/.
+        config: String,
+
+        /// Run directly in the foreground until Ctrl+C instead of delegating to the daemon.
+        #[arg(short = 'f', long)]
+        foreground: bool,
+
+        /// Override graph name registered inside the daemon (defaults to file stem).
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Also save a managed copy into <home>/graphs/<name>.toml.
+        #[arg(long)]
+        save: bool,
+
+        /// Replace / hot-reload if a graph with the same name is already running.
+        #[arg(long)]
+        replace: bool,
+
+        /// Only start specific sink ID(s) from the graph (repeatable).
+        #[arg(long = "sink")]
+        sinks: Vec<String>,
+    },
+
+    /// Stop a running graph (or a single sink inside it) in the daemon.
+    #[command(visible_alias = "down")]
+    Stop {
+        /// Graph name to stop (omit when using --all).
+        name: Option<String>,
+
+        /// Stop only a single sink ID inside the graph, leaving sibling sinks mounted.
         #[arg(long)]
         sink: Option<String>,
+
+        /// Stop all running graphs in the daemon.
+        #[arg(long)]
+        all: bool,
     },
-    /// Compile and run configured sinks in the foreground until Ctrl+C.
-    Run { config: PathBuf },
+
+    /// Hot-reload a graph in the daemon (keeps unchanged sinks mounted with zero downtime).
+    Reload {
+        /// Graph name to reload.
+        name: String,
+
+        /// Optional new .toml file to reload from instead of the graph's existing file.
+        config: Option<PathBuf>,
+    },
+
+    /// Show daemon status, active graphs, and mounted sinks.
+    #[command(visible_alias = "status")]
+    Ps {
+        /// Include stopped and failed graphs stored in <home>/graphs/.
+        #[arg(short = 'a', long)]
+        all: bool,
+    },
+
+    /// View or stream live daemon logs.
+    Logs {
+        /// Stream new log events continuously (SSE) until Ctrl+C.
+        #[arg(short = 'f', long)]
+        follow: bool,
+
+        /// Number of recent buffered log lines to display.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+    },
+
+    /// Ensure the daemon is running and open the embedded WebUI in your default browser.
+    Ui {
+        /// Print the WebUI URL without launching a browser.
+        #[arg(long)]
+        no_open: bool,
+    },
+
+    /// Explicitly start the background daemon if not already running (adbd-style).
+    StartServer {
+        /// Disable the embedded WebUI on the spawned daemon.
+        #[arg(long)]
+        no_webui: bool,
+    },
+
+    /// Gracefully unmount all sinks and stop the background daemon (adbd-style).
+    KillServer,
+
+    /// Run the daemon server directly (use --foreground for systemd / Docker / debugging).
+    Daemon {
+        /// Stay attached in the foreground instead of spawning a detached background process.
+        #[arg(short = 'f', long)]
+        foreground: bool,
+
+        /// Disable the embedded WebUI.
+        #[arg(long)]
+        no_webui: bool,
+
+        /// Internal flag set when auto-spawned detached (enables file logging and ignores SIGHUP).
+        #[arg(long, hide = true)]
+        detached: bool,
+    },
+
+    /// Generate a starter TOML graph file (or initialize portable <exe>/anymount-data/).
+    Init {
+        /// Output .toml file path (defaults to ./anymount.toml, or stdout when '-').
+        output: Option<PathBuf>,
+
+        /// Template preset to generate.
+        #[arg(short = 't', long, value_enum, default_value_t = InitTemplate::Basic)]
+        template: InitTemplate,
+
+        /// Create <exe_dir>/anymount-data/graphs/ to activate Portable mode automatically.
+        #[arg(long)]
+        portable: bool,
+
+        /// Overwrite output file if it already exists.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Offline: parse and validate a graph TOML configuration without mounting.
+    Validate {
+        /// Path to the graph .toml file.
+        config: PathBuf,
+    },
+
+    /// Offline: print compiled DAG topology, inferred capabilities, and per-Sink bindings.
+    Explain {
+        /// Path to the graph .toml file.
+        config: PathBuf,
+
+        /// Output explain report as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Offline: driverless directory preview of a configured sink or node.
+    Ls {
+        /// Path to the graph .toml file.
+        config: PathBuf,
+
+        /// Virtual POSIX path to list inside the graph.
+        #[arg(default_value = "/")]
+        path: String,
+
+        /// Preview through a specific sink ID (mutually exclusive with --node).
+        #[arg(long, conflicts_with = "node")]
+        sink: Option<String>,
+
+        /// Preview directly through a specific node ID without requiring any sinks.
+        #[arg(long, conflicts_with = "sink")]
+        node: Option<String>,
+    },
+
+    /// Offline: display build version, home directory mode, and enabled plugins/features.
+    Info,
 }
 
-fn default_registry() -> GraphRegistry {
-    let mut reg = GraphRegistry::new();
-    anymount_source_memfs::register(&mut reg);
-    anymount_source_local::register(&mut reg);
-    anymount_ops::register(&mut reg);
-    #[cfg(feature = "cache")]
-    anymount_op_cache::register(&mut reg);
-    #[cfg(any(feature = "zip", feature = "sevenz", feature = "rar"))]
+const DEFAULT_ADDR: &str = "127.0.0.1:17890";
+
+fn effective_addr(cli: &Cli) -> String {
+    if let Some(ref a) = cli.addr {
+        return a.clone();
+    }
+    if let Ok(env_a) = std::env::var("ANYMOUNT_ADDR")
+        && !env_a.trim().is_empty()
     {
-        let mut archives = anymount_archive::ArchiveRegistry::new();
-        #[cfg(feature = "zip")]
-        anymount_op_zip::register_format(&mut archives);
-        #[cfg(feature = "sevenz")]
-        anymount_op_7z::register_format(&mut archives);
-        #[cfg(feature = "rar")]
-        anymount_op_rar::register_format(&mut archives);
-        anymount_archive::register(&mut reg, archives);
+        return env_a;
     }
-    #[cfg(feature = "script")]
-    anymount_op_script::register(&mut reg);
-    #[cfg(feature = "webdav")]
-    anymount_sink_webdav::register(&mut reg);
-    #[cfg(feature = "dokany")]
-    anymount_sink_dokany::register(&mut reg);
-    #[cfg(feature = "fuse")]
-    anymount_sink_fuse::register(&mut reg);
-    reg
+    DEFAULT_ADDR.to_string()
 }
 
-#[cfg(any(
-    feature = "webdav",
-    all(windows, feature = "dokany"),
-    all(target_os = "linux", feature = "fuse")
-))]
-async fn wait_shutdown_signal() -> &'static str {
-    #[cfg(windows)]
-    {
-        use tokio::signal::windows;
-
-        async fn recv_opt(sig: std::io::Result<impl FutureRecv>) {
-            match sig {
-                Ok(mut s) => {
-                    s.recv_once().await;
-                }
-                Err(_) => std::future::pending::<()>().await,
-            }
-        }
-
-        trait FutureRecv {
-            async fn recv_once(&mut self);
-        }
-        impl FutureRecv for windows::CtrlC {
-            async fn recv_once(&mut self) {
-                let _ = self.recv().await;
-            }
-        }
-        impl FutureRecv for windows::CtrlBreak {
-            async fn recv_once(&mut self) {
-                let _ = self.recv().await;
-            }
-        }
-        impl FutureRecv for windows::CtrlClose {
-            async fn recv_once(&mut self) {
-                let _ = self.recv().await;
-            }
-        }
-        impl FutureRecv for windows::CtrlLogoff {
-            async fn recv_once(&mut self) {
-                let _ = self.recv().await;
-            }
-        }
-        impl FutureRecv for windows::CtrlShutdown {
-            async fn recv_once(&mut self) {
-                let _ = self.recv().await;
-            }
-        }
-
-        let c = windows::ctrl_c();
-        let brk = windows::ctrl_break();
-        let close = windows::ctrl_close();
-        let logoff = windows::ctrl_logoff();
-        let shutdown = windows::ctrl_shutdown();
-
-        tokio::select! {
-            _ = recv_opt(c) => "Ctrl+C",
-            _ = recv_opt(brk) => "Ctrl+Break",
-            _ = recv_opt(close) => "console close (CTRL_CLOSE_EVENT)",
-            _ = recv_opt(logoff) => "user logoff (CTRL_LOGOFF_EVENT)",
-            _ = recv_opt(shutdown) => "system shutdown (CTRL_SHUTDOWN_EVENT)",
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let term_fut = async {
-            if let Some(ref mut s) = sigterm {
-                let _ = s.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT (Ctrl+C)",
-            _ = term_fut => "SIGTERM",
-        }
-    }
-
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        "Ctrl+C"
+fn effective_log_level(cli: &Cli) -> String {
+    if cli.quiet {
+        "error".to_string()
+    } else if cli.verbose >= 2 {
+        "trace".to_string()
+    } else if cli.verbose == 1 {
+        "debug".to_string()
+    } else {
+        cli.log_level.clone()
     }
 }
 
-#[cfg(any(
-    feature = "webdav",
-    all(windows, feature = "dokany"),
-    all(target_os = "linux", feature = "fuse")
-))]
-struct RunningSinks {
-    #[cfg(feature = "webdav")]
-    dav: Vec<RunningWebDav>,
-    #[cfg(all(windows, feature = "dokany"))]
-    dokany: Vec<RunningDokany>,
-    #[cfg(all(target_os = "linux", feature = "fuse"))]
-    fuse: Vec<RunningFuse>,
-}
-
-#[cfg(any(
-    feature = "webdav",
-    all(windows, feature = "dokany"),
-    all(target_os = "linux", feature = "fuse")
-))]
-impl RunningSinks {
-    fn new() -> Self {
-        Self {
-            #[cfg(feature = "webdav")]
-            dav: Vec::new(),
-            #[cfg(all(windows, feature = "dokany"))]
-            dokany: Vec::new(),
-            #[cfg(all(target_os = "linux", feature = "fuse"))]
-            fuse: Vec::new(),
-        }
-    }
-
-    fn total_count(&self) -> usize {
-        let mut n = 0usize;
-        #[cfg(feature = "webdav")]
-        {
-            n += self.dav.len();
-        }
-        #[cfg(all(windows, feature = "dokany"))]
-        {
-            n += self.dokany.len();
-        }
-        #[cfg(all(target_os = "linux", feature = "fuse"))]
-        {
-            n += self.fuse.len();
-        }
-        n
-    }
-
-    fn has_persistent_sinks(&self) -> bool {
-        #[cfg(feature = "webdav")]
-        {
-            !self.dav.is_empty()
-        }
-        #[cfg(not(feature = "webdav"))]
-        {
-            false
-        }
-    }
-
-    /// Resolves once every mounted OS volume (Dokany on Windows, FUSE3 on Linux) has been
-    /// externally unmounted, provided no long-lived non-mount sink (such as WebDAV) is active.
-    async fn wait_external_unmount(&self) {
-        if !self.has_persistent_sinks() {
-            #[cfg(any(
-                all(windows, feature = "dokany"),
-                all(target_os = "linux", feature = "fuse")
-            ))]
-            {
-                let mut closed_futs = Vec::new();
-                #[cfg(all(windows, feature = "dokany"))]
-                closed_futs.extend(self.dokany.iter().map(RunningDokany::closed));
-                #[cfg(all(target_os = "linux", feature = "fuse"))]
-                closed_futs.extend(self.fuse.iter().map(RunningFuse::closed));
-                if !closed_futs.is_empty() {
-                    for fut in closed_futs {
-                        fut.await;
-                    }
-                    return;
-                }
-            }
-        }
-        std::future::pending::<()>().await;
-    }
-
-    /// Cancels all active sinks and tears them down cleanly, ensuring blocking OS unmount
-    /// calls (`DokanCloseHandle`) always run off the Tokio async worker threads.
-    async fn shutdown(self, root_cancel: &CancelToken) {
-        root_cancel.cancel();
-        #[cfg(all(windows, feature = "dokany"))]
-        if !self.dokany.is_empty() {
-            let dokany = self.dokany;
-            let _ = tokio::task::spawn_blocking(move || {
-                for mut drv in dokany {
-                    drv.unmount();
-                }
-            })
-            .await;
-        }
-        #[cfg(all(target_os = "linux", feature = "fuse"))]
-        for mnt in self.fuse {
-            if let Err(e) = mnt.unmount().await {
-                error!(error = %e, "FUSE3 unmount reported an error");
-            }
-        }
-        #[cfg(feature = "webdav")]
-        for srv in self.dav {
-            srv.shutdown().await;
-        }
-    }
-}
-
-fn load_graph(path: &PathBuf, factories: &GraphRegistry) -> Result<LogicalGraph, String> {
+fn load_graph(path: &Path, factories: &GraphRegistry) -> Result<LogicalGraph, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     LogicalGraph::from_toml_str(&raw, factories).map_err(|e| e.to_string())
@@ -291,28 +302,101 @@ fn load_graph(path: &PathBuf, factories: &GraphRegistry) -> Result<LogicalGraph,
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
-    match run_cli(cli).await {
+    let level = effective_log_level(&cli);
+
+    // Daemon foreground mode installs a dual tracing subscriber (stderr + LogBus);
+    // all other commands install a standard stderr subscriber.
+    #[cfg(feature = "daemon")]
+    let is_daemon_fg = matches!(
+        cli.command,
+        Commands::Daemon {
+            foreground: true,
+            ..
+        }
+    );
+    #[cfg(not(feature = "daemon"))]
+    let is_daemon_fg = false;
+
+    if !is_daemon_fg {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&level));
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+
+    match run_cli(cli, &level).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            error!("{msg}");
+            if !is_daemon_fg {
+                error!("{msg}");
+            }
             eprintln!("error: {msg}");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run_cli(cli: Cli) -> Result<(), String> {
+#[allow(unused_variables)]
+async fn run_cli(cli: Cli, log_level: &str) -> Result<(), String> {
+    let addr_str = effective_addr(&cli);
+    let home = HomeDir::resolve(cli.home.as_deref());
     let factories = default_registry();
 
     match cli.command {
+        Commands::Info => {
+            println!("anymount {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+            println!(
+                "home     : {} (mode: {})",
+                home.root.display(),
+                home.mode.as_str()
+            );
+            println!("addr     : {}", addr_str);
+            println!("features : {}", compiled_features().join(", "));
+            println!("nodes    : {}", factories.node_kinds().join(", "));
+            println!("sinks    : {}", factories.sink_kinds().join(", "));
+            Ok(())
+        }
+        Commands::Init {
+            output,
+            template,
+            portable,
+            force,
+        } => {
+            if portable {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("failed to locate current exe: {e}"))?;
+                let exe_dir = exe
+                    .parent()
+                    .ok_or_else(|| "cannot determine executable directory".to_string())?;
+                let graphs_dir = exe_dir.join("anymount-data").join("graphs");
+                std::fs::create_dir_all(&graphs_dir)
+                    .map_err(|e| format!("failed to create {}: {e}", graphs_dir.display()))?;
+                println!(
+                    "Initialized portable mode directory: {}",
+                    exe_dir.join("anymount-data").display()
+                );
+                if output.is_none() {
+                    return Ok(());
+                }
+            }
+            let content = render_template(template);
+            let out_path = output.unwrap_or_else(|| PathBuf::from("anymount.toml"));
+            if out_path.as_os_str() == "-" {
+                print!("{content}");
+                return Ok(());
+            }
+            if out_path.exists() && !force {
+                return Err(format!(
+                    "{} already exists (pass --force to overwrite)",
+                    out_path.display()
+                ));
+            }
+            std::fs::write(&out_path, content)
+                .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+            println!("Wrote starter graph to {}", out_path.display());
+            println!("Next: anymount validate {}", out_path.display());
+            Ok(())
+        }
         Commands::Validate { config } => {
             let graph = load_graph(&config, &factories)?;
             let registry = StatefulRegistry::new();
@@ -326,12 +410,30 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
-        Commands::Explain { config } => {
+        Commands::Explain { config, json } => {
             let graph = load_graph(&config, &factories)?;
             let registry = StatefulRegistry::new();
             let report = graph
                 .explain(&factories, &registry)
                 .map_err(|e| e.to_string())?;
+            if json {
+                #[cfg(feature = "daemon")]
+                {
+                    let dto = crate::daemon::api::ExplainDto::from_report(&report);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&dto).map_err(|e| e.to_string())?
+                    );
+                    return Ok(());
+                }
+                #[cfg(not(feature = "daemon"))]
+                {
+                    return Err(
+                        "--json requires the 'daemon' feature (serde_json) to be enabled"
+                            .to_string(),
+                    );
+                }
+            }
             println!("=== Nodes ({}) ===", report.nodes.len());
             for n in &report.nodes {
                 println!(
@@ -356,22 +458,37 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::Ls { config, path, sink } => {
+        Commands::Ls {
+            config,
+            path,
+            sink,
+            node,
+        } => {
             let graph = load_graph(&config, &factories)?;
             let registry = StatefulRegistry::new();
-            let target_sink = match sink {
-                Some(s) => s,
-                None => graph
-                    .config()
-                    .sinks
-                    .keys()
-                    .next()
-                    .cloned()
-                    .ok_or_else(|| "no sinks defined in config; specify --sink".to_string())?,
+            let root = if let Some(node_id) = node {
+                graph
+                    .compile_node(&node_id, SinkExecModel::AsyncEventLoop, &factories, &registry)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let target_sink = match sink {
+                    Some(s) => s,
+                    None => graph
+                        .config()
+                        .sinks
+                        .keys()
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| {
+                            "no sinks defined in config; specify --node <NODE_ID> or --sink <SINK_ID>"
+                                .to_string()
+                        })?,
+                };
+                graph
+                    .compile_sink(&target_sink, &factories, &registry)
+                    .map_err(|e| e.to_string())?
+                    .1
             };
-            let (_, root) = graph
-                .compile_sink(&target_sink, &factories, &registry)
-                .map_err(|e| e.to_string())?;
             let vfs_path = VfsPath::parse_posix(&path).map_err(|e| e.to_string())?;
             let ctx = IoCtx::default();
             let items = root
@@ -393,121 +510,545 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::Run { config } => {
-            #[cfg(not(any(
-                feature = "webdav",
-                all(windows, feature = "dokany"),
-                all(target_os = "linux", feature = "fuse")
-            )))]
+        Commands::Run {
+            config,
+            foreground: true,
+            sinks,
+            ..
+        } => {
+            let path = resolve_config_path(&config, &home);
+            run_foreground(&path, &sinks, &factories).await
+        }
+        other => {
+            #[cfg(feature = "daemon")]
             {
-                let _ = (config, &factories);
-                Err(
-                    "no sink features are enabled on this target (enable 'webdav', 'dokany' on Windows, or 'fuse' on Linux)"
-                        .to_string(),
-                )
+                run_daemon_command(other, &addr_str, &home, log_level).await
             }
-            #[cfg(any(
-                feature = "webdav",
-                all(windows, feature = "dokany"),
-                all(target_os = "linux", feature = "fuse")
-            ))]
+            #[cfg(not(feature = "daemon"))]
             {
-                let graph = load_graph(&config, &factories)?;
-                let registry = StatefulRegistry::new();
-                let root_cancel = CancelToken::new();
-                let mut sinks = RunningSinks::new();
-                #[cfg(feature = "webdav")]
-                let instance_id = format!("anymount-pid-{}", std::process::id());
-
-                let start_res: Result<(), String> = async {
-                    for sink_id in graph.config().sinks.keys() {
-                        let (spec, root) = graph
-                            .compile_sink(sink_id, &factories, &registry)
-                            .map_err(|e| e.to_string())?;
-                        match spec.kind.as_str() {
-                            #[cfg(feature = "webdav")]
-                            "webdav" => {
-                                let cfg = WebDavConfig::from_table(sink_id, &spec.params)
-                                    .map_err(|e| e.to_string())?
-                                    .with_instance_id(instance_id.clone());
-                                let srv = WebDavSink::start(root, cfg, root_cancel.child())
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                info!(
-                                    sink = %sink_id,
-                                    addr = %srv.local_addr(),
-                                    "WebDAV sink started"
-                                );
-                                sinks.dav.push(srv);
-                            }
-                            #[cfg(all(windows, feature = "dokany"))]
-                            "dokany" => {
-                                let cfg = DokanyConfig::from_table(sink_id, &spec.params)
-                                    .map_err(|e| e.to_string())?;
-                                let cancel = root_cancel.child();
-                                let drv = tokio::task::spawn_blocking(move || {
-                                    DokanySink::start(root, cfg, cancel)
-                                })
-                                .await
-                                .map_err(|e| format!("Dokany mount task failed: {e}"))?
-                                .map_err(|e| e.to_string())?;
-                                info!(
-                                    sink = %sink_id,
-                                    mount_point = %drv.mount_point(),
-                                    "Dokany sink mounted"
-                                );
-                                sinks.dokany.push(drv);
-                            }
-                            #[cfg(all(target_os = "linux", feature = "fuse"))]
-                            "fuse" => {
-                                let cfg = FuseConfig::from_table(sink_id, &spec.params)
-                                    .map_err(|e| e.to_string())?;
-                                let mnt = FuseSink::start(root, cfg, root_cancel.child())
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                info!(
-                                    sink = %sink_id,
-                                    mount_point = %mnt.mount_point().display(),
-                                    "FUSE3 sink mounted"
-                                );
-                                sinks.fuse.push(mnt);
-                            }
-                            other => {
-                                let _ = root;
-                                return Err(format!(
-                                    "sink '{sink_id}' uses sink kind '{other}' which is not enabled on this target"
-                                ));
-                            }
-                        }
-                    }
-
-                    if sinks.total_count() == 0 {
-                        return Err("no sinks configured to run".to_string());
-                    }
-                    Ok(())
+                if let Commands::Run { config, sinks, .. } = other {
+                    let path = resolve_config_path(&config, &home);
+                    return run_foreground(&path, &sinks, &factories).await;
                 }
-                .await;
+                Err("daemon feature is disabled in this build".to_string())
+            }
+        }
+    }
+}
 
-                if let Err(err) = start_res {
-                    if sinks.total_count() > 0 {
-                        info!("Startup failed after starting earlier sinks; draining active sinks...");
-                        sinks.shutdown(&root_cancel).await;
+#[cfg(feature = "daemon")]
+async fn require_daemon(addr_str: &str) -> Result<daemon::client::DaemonClient, String> {
+    let addr = parse_addr(addr_str)?;
+    let client = daemon::client::DaemonClient::new(addr);
+    if client.health().await.is_none() {
+        return Err(format!("no AnyMount daemon running on {addr}"));
+    }
+    Ok(client)
+}
+
+#[cfg(feature = "daemon")]
+async fn run_daemon_command(
+    cmd: Commands,
+    addr_str: &str,
+    home: &HomeDir,
+    log_level: &str,
+) -> Result<(), String> {
+    match cmd {
+        Commands::Run {
+            config,
+            name,
+            save,
+            replace,
+            sinks,
+            ..
+        } => {
+            let client = daemon::client::DaemonClient::new(parse_addr(addr_str)?);
+            let health = client.ensure_running(home, log_level, false).await?;
+
+            let candidate = PathBuf::from(&config);
+            let (graph_name, raw_toml, source_path) = if candidate.is_file() {
+                let abs = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                let raw = std::fs::read_to_string(&abs)
+                    .map_err(|e| format!("failed to read {}: {e}", abs.display()))?;
+                let n = name.unwrap_or_else(|| home::derive_graph_name(&abs));
+                (n, raw, Some(abs.display().to_string()))
+            } else {
+                let saved_path = home.graph_path(&config)?;
+                if !saved_path.is_file() {
+                    return Err(format!(
+                        "config '{}' not found as file or in {}",
+                        config,
+                        home.graphs_dir().display()
+                    ));
+                }
+                let raw = std::fs::read_to_string(&saved_path)
+                    .map_err(|e| format!("failed to read {}: {e}", saved_path.display()))?;
+                (
+                    name.unwrap_or(config),
+                    raw,
+                    Some(saved_path.display().to_string()),
+                )
+            };
+
+            let req = daemon::api::RunGraphRequest {
+                name: graph_name,
+                toml: raw_toml,
+                source_path,
+                save,
+                replace,
+                sinks,
+            };
+            let summary = client.run_graph(&req).await?;
+            print_graph_summary(&summary);
+            if health.webui_enabled {
+                println!("WebUI: {}", client.base_url());
+            }
+            Ok(())
+        }
+        Commands::Stop { name, sink, all } => {
+            let client = require_daemon(addr_str).await?;
+            if all {
+                let n = client.stop_all().await?;
+                println!("Stopped {n} graph(s).");
+                return Ok(());
+            }
+            let target = name
+                .ok_or_else(|| "specify a graph <NAME> to stop, or pass --all".to_string())?;
+            let summary = client.stop_graph(&target, sink).await?;
+            print_graph_summary(&summary);
+            Ok(())
+        }
+        Commands::Reload { name, config } => {
+            let client = require_daemon(addr_str).await?;
+            let new_toml = match config {
+                Some(p) => Some(
+                    std::fs::read_to_string(&p)
+                        .map_err(|e| format!("failed to read {}: {e}", p.display()))?,
+                ),
+                None => None,
+            };
+            let summary = client.reload_graph(&name, new_toml).await?;
+            print_graph_summary(&summary);
+            Ok(())
+        }
+        Commands::Ps { all } => {
+            let addr = parse_addr(addr_str)?;
+            let client = daemon::client::DaemonClient::new(addr);
+            let Some(h) = client.health().await else {
+                println!("No AnyMount daemon running on {addr}.");
+                return Ok(());
+            };
+            println!(
+                "daemon v{}  pid={}  up={}s  home={} ({})  webui={}",
+                h.version,
+                h.pid,
+                h.uptime_secs,
+                h.home_dir,
+                h.home_mode,
+                if h.webui_enabled {
+                    format!("http://{}", h.addr)
+                } else {
+                    "disabled".to_string()
+                }
+            );
+            let graphs = client.list_graphs().await?;
+            let shown: Vec<_> = graphs
+                .into_iter()
+                .filter(|g| all || g.status == "running" || g.status == "partial")
+                .collect();
+            if shown.is_empty() {
+                println!("No active graphs. (Use `anymount ps -a` to list stopped graphs.)");
+                return Ok(());
+            }
+            println!("{:<18} {:<10} {:<10} SINKS", "GRAPH", "STATUS", "AUTOSTART");
+            for g in shown {
+                let sinks_desc = if g.sinks.is_empty() {
+                    "-".to_string()
+                } else {
+                    g.sinks
+                        .iter()
+                        .map(|s| match &s.endpoint {
+                            Some(ep) => format!("{}[{}] -> {}", s.id, s.status, ep),
+                            None => format!("{}[{}]", s.id, s.status),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                println!(
+                    "{:<18} {:<10} {:<10} {}",
+                    g.name,
+                    g.status,
+                    if g.autostart { "yes" } else { "no" },
+                    sinks_desc
+                );
+                if let Some(err) = g.error {
+                    println!("  error: {err}");
+                }
+            }
+            Ok(())
+        }
+        Commands::Logs { follow, lines } => {
+            let client = require_daemon(addr_str).await?;
+            for entry in client.recent_logs(lines).await? {
+                println!("[{:<5}] {}: {}", entry.level, entry.target, entry.message);
+            }
+            if follow {
+                client
+                    .follow_logs(|entry| {
+                        println!("[{:<5}] {}: {}", entry.level, entry.target, entry.message);
+                    })
+                    .await?;
+            }
+            Ok(())
+        }
+        Commands::Ui { no_open } => {
+            let client = daemon::client::DaemonClient::new(parse_addr(addr_str)?);
+            let h = client.ensure_running(home, log_level, false).await?;
+            let url = format!("http://{}", h.addr);
+            println!("AnyMount WebUI: {url}");
+            if !h.webui_enabled {
+                return Err("running daemon was started with --no-webui".to_string());
+            }
+            if !no_open {
+                open_browser(&url);
+            }
+            Ok(())
+        }
+        Commands::StartServer { no_webui } => {
+            let client = daemon::client::DaemonClient::new(parse_addr(addr_str)?);
+            let h = client.ensure_running(home, log_level, no_webui).await?;
+            println!(
+                "AnyMount daemon running on http://{} (pid={}, home={} [{}])",
+                h.addr, h.pid, h.home_dir, h.home_mode
+            );
+            Ok(())
+        }
+        Commands::KillServer => {
+            let addr = parse_addr(addr_str)?;
+            let client = daemon::client::DaemonClient::new(addr);
+            if client.health().await.is_none() {
+                println!("No AnyMount daemon running on {addr}.");
+                return Ok(());
+            }
+            client.shutdown().await?;
+            println!("AnyMount daemon stopped cleanly.");
+            Ok(())
+        }
+        Commands::Daemon {
+            foreground,
+            no_webui,
+            detached,
+        } => {
+            let addr = parse_addr(addr_str)?;
+            if !foreground {
+                let client = daemon::client::DaemonClient::new(addr);
+                let h = client.ensure_running(home, log_level, no_webui).await?;
+                println!(
+                    "AnyMount daemon started on http://{} (pid={})",
+                    h.addr, h.pid
+                );
+                return Ok(());
+            }
+            run_daemon_foreground(addr, home.clone(), log_level, !no_webui, detached).await
+        }
+        _ => unreachable!("handled by run_cli"),
+    }
+}
+
+fn resolve_config_path(config: &str, home: &HomeDir) -> PathBuf {
+    let p = PathBuf::from(config);
+    if p.is_file() {
+        return p;
+    }
+    if let Ok(saved) = home.graph_path(config)
+        && saved.is_file()
+    {
+        return saved;
+    }
+    p
+}
+
+#[cfg(feature = "daemon")]
+fn parse_addr(s: &str) -> Result<SocketAddr, String> {
+    s.parse::<SocketAddr>().map_err(|e| {
+        format!("invalid daemon address '{s}' (expected HOST:PORT like {DEFAULT_ADDR}): {e}")
+    })
+}
+
+#[cfg(feature = "daemon")]
+fn print_graph_summary(summary: &daemon::api::GraphSummaryDto) {
+    println!("graph '{}' [{}]", summary.name, summary.status);
+    for s in &summary.sinks {
+        match (&s.endpoint, &s.error) {
+            (Some(ep), _) => println!("  sink {:<14} {:<10} -> {}", s.id, s.status, ep),
+            (None, Some(err)) => println!("  sink {:<14} {:<10} ({})", s.id, s.status, err),
+            (None, None) => println!("  sink {:<14} {}", s.id, s.status),
+        }
+    }
+}
+
+#[cfg(feature = "daemon")]
+async fn run_daemon_foreground(
+    addr: SocketAddr,
+    home: HomeDir,
+    log_level: &str,
+    webui_enabled: bool,
+    detached: bool,
+) -> Result<(), String> {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let log_file = if detached {
+        Some(home.daemon_log_path())
+    } else {
+        None
+    };
+    let log_bus = daemon::log_bus::LogBus::new(log_file);
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(log_level));
+
+    let bus_layer = daemon::log_bus::LogBusLayer::new(std::sync::Arc::clone(&log_bus));
+    if detached {
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(bus_layer)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer())
+            .with(bus_layer)
+            .try_init();
+    }
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("failed to bind daemon control plane on {addr}: {e}"))?;
+    let bound_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (state, mut rpc_shutdown) = daemon::DaemonState::new(bound_addr, home, webui_enabled, log_bus);
+
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        addr = %bound_addr,
+        home = %state.home().root.display(),
+        mode = state.home().mode.as_str(),
+        webui = webui_enabled,
+        "AnyMount daemon starting"
+    );
+
+    let root_cancel = anymount_core::CancelToken::new();
+    state.bootstrap().await;
+    let watcher = state.spawn_file_watcher(root_cancel.child());
+    let server_cancel = root_cancel.child();
+    let server_state = std::sync::Arc::clone(&state);
+    let server_task = tokio::spawn(async move {
+        daemon::server::serve(listener, server_state, server_cancel).await;
+    });
+
+    tokio::select! {
+        reason = wait_shutdown_signal(detached) => {
+            info!(reason, "Shutdown signal received; draining all graphs...");
+        }
+        _ = &mut rpc_shutdown => {
+            info!("RPC shutdown received; draining all graphs...");
+        }
+    }
+
+    root_cancel.cancel();
+    state.shutdown_all().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
+    watcher.abort();
+    info!("AnyMount daemon exited cleanly");
+    Ok(())
+}
+
+async fn run_foreground(
+    config: &Path,
+    sink_filter: &[String],
+    factories: &GraphRegistry,
+) -> Result<(), String> {
+    #[cfg(not(any(
+        feature = "webdav",
+        all(windows, feature = "dokany"),
+        all(target_os = "linux", feature = "fuse")
+    )))]
+    {
+        let _ = (config, sink_filter, factories);
+        Err(
+            "no sink features are enabled on this target (enable 'webdav', 'dokany' on Windows, or 'fuse' on Linux)"
+                .to_string(),
+        )
+    }
+    #[cfg(any(
+        feature = "webdav",
+        all(windows, feature = "dokany"),
+        all(target_os = "linux", feature = "fuse")
+    ))]
+    {
+        let graph = load_graph(config, factories)?;
+        let registry = StatefulRegistry::new();
+        let root_cancel = CancelToken::new();
+        let instance_id = format!("anymount-pid-{}", std::process::id());
+
+        let target_ids: Vec<String> = if sink_filter.is_empty() {
+            graph.config().sinks.keys().cloned().collect()
+        } else {
+            for s in sink_filter {
+                if !graph.config().sinks.contains_key(s) {
+                    return Err(format!("sink '{s}' not found in {}", config.display()));
+                }
+            }
+            sink_filter.to_vec()
+        };
+        if target_ids.is_empty() {
+            return Err("no sinks configured to run".to_string());
+        }
+
+        let mut started = Vec::new();
+        for sink_id in &target_ids {
+            match start_sink(
+                &graph,
+                sink_id,
+                factories,
+                &registry,
+                root_cancel.child(),
+                &instance_id,
+            )
+            .await
+            {
+                Ok(s) => started.push(s),
+                Err(err) => {
+                    root_cancel.cancel();
+                    for s in started {
+                        s.running.shutdown().await;
                     }
                     return Err(err);
                 }
+            }
+        }
 
-                info!("AnyMount running; press Ctrl+C to drain and stop...");
-                tokio::select! {
-                    reason = wait_shutdown_signal() => {
-                        info!(reason, "Shutdown signal received; draining active sinks...");
-                    }
-                    () = sinks.wait_external_unmount() => {
-                        info!("All mounted volumes unmounted externally; exiting cleanly...");
+        let has_persistent = started.iter().any(|s| s.running.is_persistent_network());
+        let close_futs: Vec<_> = if !has_persistent {
+            started
+                .iter()
+                .filter_map(|s| s.running.external_close_fut())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        info!("AnyMount running in foreground; press Ctrl+C to drain and stop...");
+        tokio::select! {
+            reason = wait_shutdown_signal(false) => {
+                info!(reason, "Shutdown signal received; draining active sinks...");
+            }
+            () = async {
+                if close_futs.is_empty() {
+                    std::future::pending::<()>().await;
+                } else {
+                    for fut in close_futs {
+                        fut.await;
                     }
                 }
-                sinks.shutdown(&root_cancel).await;
-                Ok(())
+            } => {
+                info!("All mounted volumes unmounted externally; exiting cleanly...");
             }
+        }
+
+        root_cancel.cancel();
+        for s in started {
+            s.running.shutdown().await;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "daemon")]
+fn open_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn render_template(template: InitTemplate) -> &'static str {
+    match template {
+        InitTemplate::Basic => {
+            r#"version = 1
+autostart = false
+
+[nodes.src]
+type = "local"
+path = "."
+writable = false
+
+[sinks.webdav]
+type = "webdav"
+root = "src"
+listen = "127.0.0.1:18080"
+"#
+        }
+        InitTemplate::Archive => {
+            r#"version = 1
+autostart = false
+
+[nodes.src]
+type = "local"
+path = "."
+writable = false
+
+[nodes.unpacked]
+type = "unpack"
+input = "src"
+detect = "suffix"
+
+[nodes.cached]
+type = "block_cache"
+input = "unpacked"
+budget = "64MiB"
+block_size = "256KiB"
+
+[sinks.webdav]
+type = "webdav"
+root = "cached"
+listen = "127.0.0.1:18080"
+"#
+        }
+        InitTemplate::Overlay => {
+            r#"version = 1
+autostart = false
+
+[nodes.lower]
+type = "local"
+path = "."
+writable = false
+
+[nodes.upper]
+type = "memfs"
+quota = "256MiB"
+
+[nodes.merged]
+type = "overlay"
+layers = ["lower"]
+upper = "upper"
+whiteout = "memory"
+
+[sinks.webdav]
+type = "webdav"
+root = "merged"
+listen = "127.0.0.1:18080"
+"#
         }
     }
 }

@@ -8,8 +8,9 @@ description = "Streaming ZIP/ZIP64/SFX archive format driver powered by rawzip a
 [dependencies]
 anymount-archive = { workspace = true, features = ["flate"] }
 anymount-core.workspace = true
-anymount-encoding.workspace = true
+crc32fast.workspace = true
 parking_lot.workspace = true
+path-charset.workspace = true
 rawzip.workspace = true
 
 [dev-dependencies]

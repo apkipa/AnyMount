@@ -123,12 +123,12 @@ name = "anymount-archive"
 version = "0.1.0"
 dependencies = [
  "anymount-core",
- "anymount-encoding",
  "anymount-graph",
  "flate2",
  "futures-lite",
  "moka",
  "parking_lot 0.13.0",
+ "path-charset",
  "serde",
 ]
 
@@ -160,11 +160,15 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mimalloc",
+ "parking_lot 0.13.0",
  "rars",
+ "serde",
+ "serde_json",
  "sevenz-rust2",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]
@@ -174,16 +178,6 @@ dependencies = [
  "bytes",
  "criterion",
  "tokio-util",
-]
-
-[[package]]
-name = "anymount-encoding"
-version = "0.1.0"
-dependencies = [
- "anymount-core",
- "crc32fast",
- "encoding_rs",
- "oem_cp",
 ]
 
 [[package]]
@@ -234,13 +228,13 @@ version = "0.1.0"
 dependencies = [
  "anymount-archive",
  "anymount-core",
- "anymount-encoding",
  "anymount-graph",
  "anymount-ops",
  "anymount-source-memfs",
  "blocking",
  "encoding_rs",
  "futures-lite",
+ "path-charset",
  "rars",
 ]
 
@@ -250,7 +244,6 @@ version = "0.1.0"
 dependencies = [
  "anymount-archive",
  "anymount-core",
- "anymount-encoding",
  "anymount-graph",
  "anymount-ops",
  "anymount-source-memfs",
@@ -261,6 +254,7 @@ dependencies = [
  "futures-lite",
  "hex",
  "parking_lot 0.13.0",
+ "path-charset",
  "rhai",
  "serde",
 ]
@@ -271,13 +265,14 @@ version = "0.1.0"
 dependencies = [
  "anymount-archive",
  "anymount-core",
- "anymount-encoding",
  "anymount-ops",
  "anymount-source-memfs",
+ "crc32fast",
  "encoding_rs",
  "flate2",
  "futures-lite",
  "parking_lot 0.13.0",
+ "path-charset",
  "rawzip",
 ]
 
@@ -293,6 +288,7 @@ dependencies = [
  "futures-lite",
  "globset",
  "parking_lot 0.13.0",
+ "regex",
  "serde",
 ]
 
@@ -302,8 +298,8 @@ version = "0.1.0"
 dependencies = [
  "anymount-core",
  "anymount-graph",
+ "dokan2-dl",
  "futures-lite",
- "libloading",
  "parking_lot 0.13.0",
  "serde",
  "sharded-slab",
@@ -936,6 +932,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "dokan2-dl"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "windows-sys",
 ]
 
 [[package]]
@@ -1836,6 +1840,14 @@ dependencies = [
  "redox_syscall 0.9.5",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "path-charset"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "oem_cp",
 ]
 
 [[package]]

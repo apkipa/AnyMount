@@ -8,7 +8,7 @@ use anymount_core::{
     BlobExecutor, BlobMeta, BlobPlan, Capabilities, FsNode, IoCtx, MaybeAsync, Mutability, NodeKey,
     NodeKind, NodeMeta, VfsError, VfsErrorKind, VfsPath, VfsPathRef, VfsResult,
 };
-use anymount_encoding::{CrossEntropyDetector, FilenameEncoding};
+use path_charset::{CharsetPolicy, CrossEntropyDetector};
 
 use crate::DEFAULT_DECODE_MEMORY_LIMIT;
 use crate::cache::{ArchivePool, TocCacheKey, ends_with_suffix};
@@ -88,7 +88,7 @@ impl UnpackNode {
             detect_mode: DetectMode::Suffix,
             parse_opts: ArchiveParseOpts {
                 duplicate_policy: DuplicateEntryPolicy::LastWins,
-                encoding: FilenameEncoding::Auto,
+                encoding: CharsetPolicy::Auto,
                 detector: CrossEntropyDetector::arc(),
                 password: None,
                 memory_limit_bytes: DEFAULT_DECODE_MEMORY_LIMIT,
@@ -137,7 +137,7 @@ impl UnpackNode {
         self
     }
 
-    pub fn with_encoding(mut self, encoding: FilenameEncoding) -> Self {
+    pub fn with_encoding(mut self, encoding: CharsetPolicy) -> Self {
         self.parse_opts.encoding = encoding;
         self
     }

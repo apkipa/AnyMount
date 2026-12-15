@@ -11,7 +11,7 @@ pub mod sub_tree;
 pub mod xor;
 
 pub use combine::CombineNode;
-pub use filter::FilterNode;
+pub use filter::{FilterNode, FilterRules};
 pub use name_sanitizer::{
     NameSanitizerConfig, NameSanitizerNode, SanitizeMode, SanitizeProfile,
 };
@@ -74,6 +74,14 @@ mod graph_binding {
         exclude_names: Vec<String>,
         #[serde(default)]
         exclude_suffixes: Vec<String>,
+        #[serde(default)]
+        exclude_globs: Vec<String>,
+        #[serde(default)]
+        include_globs: Vec<String>,
+        #[serde(default)]
+        exclude_regex: Vec<String>,
+        #[serde(default)]
+        include_regex: Vec<String>,
         #[serde(default)]
         ignore_os_junk: bool,
         #[serde(default)]
@@ -171,17 +179,28 @@ mod graph_binding {
                     Ok(Arc::new(node))
                 },
             )
-            .register_typed_node(
+            .register_parsed_node(
                 "filter",
-                |_, p: &FilterParams| Ok(NodeWiring::single(&p.input)),
-                |ctx, p| {
-                    Ok(Arc::new(FilterNode::new(
-                        ctx.input(&p.input)?,
-                        p.exclude_names,
-                        p.exclude_suffixes,
-                        p.ignore_os_junk,
-                        p.case_sensitive,
-                    )))
+                |id, p: FilterParams| {
+                    let rules = FilterRules {
+                        exclude_names: p.exclude_names,
+                        exclude_suffixes: p.exclude_suffixes,
+                        exclude_globs: p.exclude_globs,
+                        include_globs: p.include_globs,
+                        exclude_regex: p.exclude_regex,
+                        include_regex: p.include_regex,
+                        ignore_os_junk: p.ignore_os_junk,
+                        case_sensitive: p.case_sensitive,
+                    };
+                    // Validate globs & regexes upfront during graph validation!
+                    FilterNode::validate_rules(&rules)
+                        .map_err(|detail| GraphError::invalid_param(id, detail))?;
+                    Ok((NodeWiring::single(&p.input), (p.input, rules)))
+                },
+                |ctx, (input, rules)| {
+                    let node = FilterNode::try_from_rules(ctx.input(&input)?, rules)
+                        .map_err(|detail| GraphError::invalid_param(ctx.node_id, detail))?;
+                    Ok(Arc::new(node))
                 },
             )
             .register_parsed_node(

@@ -1,0 +1,13 @@
+[package]
+name = "path-charset"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "0x5C-safe legacy charset detection and decoding for short path and filename pools"
+
+[dependencies]
+encoding_rs.workspace = true
+oem_cp.workspace = true
+
+[lints]
+workspace = true

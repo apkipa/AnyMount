@@ -1,5 +1,5 @@
 //! Pure-Rust Apache-2.0 RAR (RAR 1.3–5/7, solid, AES) [`ArchiveFormat`] driver powered by
-//! `rars`, with `anymount-encoding` `0x5C`-safe legacy filename decoding, zero-copy `subrange`
+//! `rars`, with `path-charset` `0x5C`-safe legacy filename decoding, zero-copy `subrange`
 //! for stored unencrypted members, and stream-level live cursors via [`SolidStreamPool`].
 
 use std::cell::RefCell;
@@ -21,7 +21,7 @@ use anymount_core::{
     BlobFingerprint, BlobPlan, BlobReader, Bytes, CancelToken, IoCtx, LogicalRange, MaybeAsync,
     NodeKey, Timestamp, Timestamps, VfsError, VfsErrorKind, VfsResult,
 };
-use anymount_encoding::{EncodingDetector, FilenameEncoding, RawEntryName, resolve_entry_names};
+use path_charset::{CharsetDetector, CharsetPolicy, RawPath, resolve_paths};
 use rars::{
     Archive as RarArchive, ArchiveReadOptions, ArchiveReader, Error as RarError,
     ErrorKind as RarErrorKind, ExtractionDecision, ReadCancellation,
@@ -364,8 +364,8 @@ fn parse_rar_toc(
     fp: BlobFingerprint,
     password: Option<Arc<[u8]>>,
     dup_policy: DuplicateEntryPolicy,
-    encoding_policy: FilenameEncoding,
-    detector: &dyn EncodingDetector,
+    encoding_policy: CharsetPolicy,
+    detector: &dyn CharsetDetector,
     max_dictionary_bytes: u64,
     decode_pool: Arc<DecodedEntryCache>,
     fallback_ts: Timestamps,
@@ -426,15 +426,16 @@ fn parse_rar_toc(
     }
 
     // Decode legacy non-Unicode RAR filenames BEFORE any `\` -> `/` path splitting.
-    let raw_descs: Vec<RawEntryName<'_>> = staged
+    let raw_descs: Vec<RawPath<'_>> = staged
         .iter()
-        .map(|s| RawEntryName {
+        .map(|s| RawPath {
             raw_bytes: &s.raw_name,
-            utf8_flag: s.name_is_unicode,
-            unicode_path_extra: None,
+            hint_utf8: s.name_is_unicode,
+            override_utf8: None,
         })
         .collect();
-    let (decoded_names, _) = resolve_entry_names(&raw_descs, encoding_policy, detector)?;
+    let (decoded_names, _) = resolve_paths(&raw_descs, encoding_policy, detector)
+        .map_err(|e| VfsError::corrupt_archive(e.to_string()))?;
 
     let mut builder = ArchiveTreeBuilder::new(dup_policy);
     let mut records = Vec::new();

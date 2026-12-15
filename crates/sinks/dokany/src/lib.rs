@@ -1,6 +1,6 @@
 //! Windows Dokany 2.x Sink (`anymount-sink-dokany`).
 //!
-//! Dynamically loads `dokan2.dll` at runtime via `libloading` (zero compile-time `.lib`/SDK
+//! Dynamically loads `dokan2.dll` at runtime via [`dokan2_dl`] (zero compile-time `.lib`/SDK
 //! requirement), declares `SinkExecModel::SyncThreadPool`, and runs pure-sync `BlobPlan`s
 //! inline directly into Dokany's kernel buffer with zero async task/Future allocation.
 //!
@@ -13,8 +13,6 @@
 
 #[cfg(windows)]
 mod callbacks;
-#[cfg(windows)]
-pub(crate) mod ffi;
 #[cfg(windows)]
 mod runtime;
 

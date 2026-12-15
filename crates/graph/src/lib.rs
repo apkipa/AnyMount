@@ -37,6 +37,8 @@ pub enum GraphError {
     UnsupportedVersion(u32),
     UnknownNodeKind { node: String, kind: String },
     UnknownSinkKind { sink: String, kind: String },
+    UnknownSubgraph { node: String, subgraph: String },
+    SubgraphCycle(Vec<String>),
     UnknownNodeRef { from: String, target: String },
     UnknownSinkRoot { sink: String, root: String },
     UnknownSink(String),
@@ -68,6 +70,19 @@ impl fmt::Display for GraphError {
                 write!(
                     f,
                     "sink '{sink}' uses unregistered type '{kind}' (missing plugin or feature?)"
+                )
+            }
+            Self::UnknownSubgraph { node, subgraph } => {
+                write!(
+                    f,
+                    "node '{node}' references unknown subgraph '{subgraph}'"
+                )
+            }
+            Self::SubgraphCycle(cycle) => {
+                write!(
+                    f,
+                    "subgraph definitions contain a recursive cycle: {}",
+                    cycle.join(" -> ")
                 )
             }
             Self::UnknownNodeRef { from, target } => {
@@ -112,11 +127,47 @@ impl GraphError {
 
 impl std::error::Error for GraphError {}
 
+/// Promoted parameter binding on a `[subgraphs.<id>.params.<name>]` definition.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SubgraphParamSpec {
+    /// Dotted target inside this subgraph: `<inner_node_id>.<param_key>`.
+    pub target: String,
+    /// Optional default value applied when an instance does not override this parameter.
+    #[serde(default)]
+    pub default: Option<toml::Value>,
+}
+
+/// Self-contained reusable macro subgraph definition (`[subgraphs.<id>]`), flattened at graph
+/// compile time with zero runtime overhead.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SubgraphDef {
+    /// Ordered input port names (referenced inside inner nodes as `"$<port>"`).
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    /// Inner node ID whose VFS becomes the output of any instance of this subgraph.
+    pub output: String,
+    /// Named promoted parameters exposed on subgraph instances.
+    #[serde(default)]
+    pub params: BTreeMap<String, SubgraphParamSpec>,
+    /// Internal nodes (may themselves instantiate nested `type = "subgraph"` definitions).
+    #[serde(default)]
+    pub nodes: BTreeMap<String, RawNodeSpec>,
+    /// Passthrough UI metadata (node positions inside the subgraph canvas).
+    #[serde(default)]
+    pub ui: Option<toml::Value>,
+}
+
 /// Raw TOML configuration schema (open to any registered node/sink `type`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct GraphConfig {
     #[serde(default = "default_version")]
     pub version: u32,
+    /// When stored in `<home>/graphs/*.toml`, whether the daemon mounts this graph on boot.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Self-contained reusable macro subgraph definitions.
+    #[serde(default)]
+    pub subgraphs: BTreeMap<String, SubgraphDef>,
     #[serde(default)]
     pub nodes: BTreeMap<String, RawNodeSpec>,
     #[serde(default)]
@@ -481,6 +532,16 @@ impl GraphRegistry {
     pub fn sink_factory(&self, kind: &str) -> Option<&Arc<dyn SinkFactory>> {
         self.sinks.get(kind)
     }
+
+    /// Sorted list of all registered node `type` names.
+    pub fn node_kinds(&self) -> Vec<&str> {
+        self.nodes.keys().map(String::as_str).collect()
+    }
+
+    /// Sorted list of all registered sink `type` names.
+    pub fn sink_kinds(&self) -> Vec<&str> {
+        self.sinks.keys().map(String::as_str).collect()
+    }
 }
 
 /// Summary of one node produced by [`LogicalGraph::explain`].
@@ -513,8 +574,271 @@ pub struct ExplainReport {
 #[derive(Debug, Clone)]
 pub struct LogicalGraph {
     config: GraphConfig,
+    expanded_nodes: BTreeMap<String, RawNodeSpec>,
     wiring: BTreeMap<String, NodeWiring>,
     topo_order: Vec<String>,
+}
+
+const MAX_SUBGRAPH_DEPTH: usize = 16;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubgraphInstanceParams {
+    subgraph: String,
+    #[serde(default)]
+    inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    params: BTreeMap<String, toml::Value>,
+}
+
+fn expand_all_subgraphs(
+    config: &GraphConfig,
+) -> Result<BTreeMap<String, RawNodeSpec>, GraphError> {
+    let mut out = BTreeMap::new();
+    for (id, spec) in &config.nodes {
+        if spec.kind == "subgraph" {
+            let mut stack = Vec::new();
+            expand_subgraph_instance(
+                id,
+                spec,
+                &config.subgraphs,
+                &mut stack,
+                &mut out,
+            )?;
+        } else {
+            if out.contains_key(id) {
+                return Err(GraphError::invalid_param(
+                    id,
+                    format!("node ID '{id}' collides with an expanded subgraph node"),
+                ));
+            }
+            out.insert(id.clone(), spec.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn expand_subgraph_instance(
+    target_id: &str,
+    inst_spec: &RawNodeSpec,
+    defs: &BTreeMap<String, SubgraphDef>,
+    active_stack: &mut Vec<String>,
+    out: &mut BTreeMap<String, RawNodeSpec>,
+) -> Result<(), GraphError> {
+    let inst: SubgraphInstanceParams = deserialize_params(target_id, &inst_spec.params)?;
+    let def = defs.get(&inst.subgraph).ok_or_else(|| GraphError::UnknownSubgraph {
+        node: target_id.to_string(),
+        subgraph: inst.subgraph.clone(),
+    })?;
+
+    if let Some(pos) = active_stack.iter().position(|s| s == &inst.subgraph) {
+        let mut cycle = active_stack[pos..].to_vec();
+        cycle.push(inst.subgraph.clone());
+        return Err(GraphError::SubgraphCycle(cycle));
+    }
+    if active_stack.len() >= MAX_SUBGRAPH_DEPTH {
+        return Err(GraphError::invalid_param(
+            target_id,
+            format!("subgraph nesting exceeds max depth ({MAX_SUBGRAPH_DEPTH})"),
+        ));
+    }
+
+    if !def.nodes.contains_key(&def.output) {
+        return Err(GraphError::invalid_param(
+            target_id,
+            format!(
+                "subgraph '{}' output '{}' does not exist in its internal nodes",
+                inst.subgraph, def.output
+            ),
+        ));
+    }
+
+    // Validate input port bindings against declared `def.inputs`.
+    let declared_inputs: HashSet<&str> = def.inputs.iter().map(String::as_str).collect();
+    for required in &def.inputs {
+        let bound = inst.inputs.get(required).map(String::as_str).unwrap_or("");
+        if bound.is_empty() {
+            return Err(GraphError::invalid_param(
+                target_id,
+                format!(
+                    "subgraph '{}' is missing required input binding '{}'",
+                    inst.subgraph, required
+                ),
+            ));
+        }
+    }
+    for extra in inst.inputs.keys() {
+        if !declared_inputs.contains(extra.as_str()) {
+            return Err(GraphError::invalid_param(
+                target_id,
+                format!(
+                    "unknown input port '{}' on subgraph '{}'",
+                    extra, inst.subgraph
+                ),
+            ));
+        }
+    }
+
+    // Validate promoted param overrides & build `(inner_node, field) -> value` overrides.
+    for extra in inst.params.keys() {
+        if !def.params.contains_key(extra) {
+            return Err(GraphError::invalid_param(
+                target_id,
+                format!(
+                    "unknown promoted parameter '{}' on subgraph '{}'",
+                    extra, inst.subgraph
+                ),
+            ));
+        }
+    }
+    let mut param_overrides: HashMap<&str, Vec<(&str, toml::Value)>> = HashMap::new();
+    for (param_name, pspec) in &def.params {
+        let Some((inner_node, field_key)) = pspec.target.split_once('.') else {
+            return Err(GraphError::invalid_param(
+                target_id,
+                format!(
+                    "subgraph '{}' promoted param '{}' target '{}' must have format '<node>.<field>'",
+                    inst.subgraph, param_name, pspec.target
+                ),
+            ));
+        };
+        if !def.nodes.contains_key(inner_node) {
+            return Err(GraphError::invalid_param(
+                target_id,
+                format!(
+                    "subgraph '{}' promoted param '{}' targets unknown inner node '{}'",
+                    inst.subgraph, param_name, inner_node
+                ),
+            ));
+        }
+        let val = inst
+            .params
+            .get(param_name)
+            .cloned()
+            .or_else(|| pspec.default.clone());
+        if let Some(v) = val {
+            param_overrides
+                .entry(inner_node)
+                .or_default()
+                .push((field_key, v));
+        }
+    }
+
+    // Map internal node IDs: `def.output` keeps `target_id` so outer refs & Commander work verbatim;
+    // all other inner nodes get `<target_id>/<inner_id>` for StatefulRegistry isolation.
+    let mut id_map: HashMap<&str, String> = HashMap::with_capacity(def.nodes.len());
+    for inner_id in def.nodes.keys() {
+        let mapped = if inner_id == &def.output {
+            target_id.to_string()
+        } else {
+            format!("{target_id}/{inner_id}")
+        };
+        id_map.insert(inner_id.as_str(), mapped);
+    }
+
+    active_stack.push(inst.subgraph.clone());
+    for (inner_id, raw_inner) in &def.nodes {
+        let mapped_id = &id_map[inner_id.as_str()];
+        let mut rewritten = raw_inner.clone();
+
+        // Apply promoted parameter defaults/overrides.
+        if let Some(entries) = param_overrides.get(inner_id.as_str()) {
+            for (field_key, val) in entries {
+                if rewritten.kind == "subgraph" {
+                    let sub_params = rewritten
+                        .params
+                        .entry("params".to_string())
+                        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                    if let Some(tbl) = sub_params.as_table_mut() {
+                        tbl.insert((*field_key).to_string(), val.clone());
+                    }
+                } else {
+                    rewritten.params.insert((*field_key).to_string(), val.clone());
+                }
+            }
+        }
+
+        // Rewrite node reference fields (`$port` -> bound outer ID; inner ID -> mapped scoped ID).
+        rewrite_node_refs(
+            mapped_id,
+            &rewritten.kind,
+            &mut rewritten.params,
+            &inst.inputs,
+            &id_map,
+        )?;
+
+        if rewritten.kind == "subgraph" {
+            expand_subgraph_instance(mapped_id, &rewritten, defs, active_stack, out)?;
+        } else {
+            if out.contains_key(mapped_id) {
+                active_stack.pop();
+                return Err(GraphError::invalid_param(
+                    mapped_id,
+                    format!("expanded subgraph node ID '{mapped_id}' collides with existing node"),
+                ));
+            }
+            out.insert(mapped_id.clone(), rewritten);
+        }
+    }
+    active_stack.pop();
+    Ok(())
+}
+
+fn resolve_ref_str(
+    owner_id: &str,
+    raw: &str,
+    port_bindings: &BTreeMap<String, String>,
+    id_map: &HashMap<&str, String>,
+) -> Result<String, GraphError> {
+    if let Some(port) = raw.strip_prefix('$') {
+        port_bindings.get(port).cloned().ok_or_else(|| {
+            GraphError::invalid_param(owner_id, format!("unbound subgraph input port '${port}'"))
+        })
+    } else if let Some(mapped) = id_map.get(raw) {
+        Ok(mapped.clone())
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+fn rewrite_node_refs(
+    owner_id: &str,
+    kind: &str,
+    params: &mut toml::Table,
+    port_bindings: &BTreeMap<String, String>,
+    id_map: &HashMap<&str, String>,
+) -> Result<(), GraphError> {
+    if kind == "subgraph" {
+        if let Some(toml::Value::Table(tbl)) = params.get_mut("inputs") {
+            for (_, val) in tbl.iter_mut() {
+                if let toml::Value::String(s) = val {
+                    *s = resolve_ref_str(owner_id, s, port_bindings, id_map)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    for single_key in ["input", "upper"] {
+        if let Some(toml::Value::String(s)) = params.get_mut(single_key) {
+            *s = resolve_ref_str(owner_id, s, port_bindings, id_map)?;
+        }
+    }
+    if let Some(toml::Value::Array(arr)) = params.get_mut("layers") {
+        for item in arr.iter_mut() {
+            if let toml::Value::String(s) = item {
+                *s = resolve_ref_str(owner_id, s, port_bindings, id_map)?;
+            }
+        }
+    }
+    if let Some(toml::Value::Table(tbl)) = params.get_mut("mounts") {
+        for (_, val) in tbl.iter_mut() {
+            if let toml::Value::String(s) = val {
+                *s = resolve_ref_str(owner_id, s, port_bindings, id_map)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl LogicalGraph {
@@ -540,9 +864,12 @@ impl LogicalGraph {
             return Err(GraphError::UnsupportedVersion(config.version));
         }
 
+        // 0. Expand all self-contained `type = "subgraph"` macro nodes into a flat DAG.
+        let expanded_nodes = expand_all_subgraphs(&config)?;
+
         // 1. Inspect every node via its registered NodeFactory.
         let mut wiring = BTreeMap::new();
-        for (node_id, spec) in &config.nodes {
+        for (node_id, spec) in &expanded_nodes {
             let factory = factories.node_factory(&spec.kind).ok_or_else(|| {
                 GraphError::UnknownNodeKind {
                     node: node_id.clone(),
@@ -556,7 +883,7 @@ impl LogicalGraph {
         // 2. Validate every node's upstream references exist.
         for (node_id, w) in &wiring {
             for target in w.inputs.iter().chain(w.exclusive_inputs.iter()) {
-                if !config.nodes.contains_key(target) {
+                if !expanded_nodes.contains_key(target) {
                     return Err(GraphError::UnknownNodeRef {
                         from: node_id.clone(),
                         target: target.clone(),
@@ -574,7 +901,7 @@ impl LogicalGraph {
                 }
             })?;
             factory.validate(sink_id, &sink.params)?;
-            if !config.nodes.contains_key(&sink.root) {
+            if !expanded_nodes.contains_key(&sink.root) {
                 return Err(GraphError::UnknownSinkRoot {
                     sink: sink_id.clone(),
                     root: sink.root.clone(),
@@ -617,6 +944,7 @@ impl LogicalGraph {
 
         Ok(Self {
             config,
+            expanded_nodes,
             wiring,
             topo_order,
         })
@@ -624,6 +952,16 @@ impl LogicalGraph {
 
     pub fn config(&self) -> &GraphConfig {
         &self.config
+    }
+
+    /// Flattened node table after compile-time subgraph expansion.
+    pub fn expanded_nodes(&self) -> &BTreeMap<String, RawNodeSpec> {
+        &self.expanded_nodes
+    }
+
+    /// Validated upstream dependency wiring per node ID.
+    pub fn wiring(&self) -> &BTreeMap<String, NodeWiring> {
+        &self.wiring
     }
 
     /// Compile a single node (and only its transitive dependencies) bound to `exec_model`.
@@ -634,7 +972,7 @@ impl LogicalGraph {
         factories: &GraphRegistry,
         registry: &StatefulRegistry,
     ) -> Result<Arc<dyn FsNode>, GraphError> {
-        if !self.config.nodes.contains_key(node_id) {
+        if !self.expanded_nodes.contains_key(node_id) {
             return Err(GraphError::UnknownNode(node_id.to_string()));
         }
         let mut needed: HashSet<&str> = HashSet::new();
@@ -709,7 +1047,7 @@ impl LogicalGraph {
         let compiled_preview = &by_model[&primary_model];
         let mut nodes = Vec::with_capacity(self.topo_order.len());
         for id in &self.topo_order {
-            let spec = &self.config.nodes[id];
+            let spec = &self.expanded_nodes[id];
             let node = &compiled_preview[id];
             let inputs = self
                 .wiring
@@ -758,7 +1096,7 @@ impl LogicalGraph {
             {
                 continue;
             }
-            let spec = &self.config.nodes[id];
+            let spec = &self.expanded_nodes[id];
             let factory = factories.node_factory(&spec.kind).ok_or_else(|| {
                 GraphError::UnknownNodeKind {
                     node: id.clone(),
@@ -1268,6 +1606,104 @@ message = "env=${env:PATH}"
         let msg = g.config().nodes["a"].params["message"].as_str().unwrap();
         assert!(msg.starts_with("env="));
         assert!(!msg.contains("${env:"));
+    }
+
+    #[test]
+    fn expands_nested_subgraphs_with_promoted_params_and_detects_cycles() {
+        let factories = test_factories();
+        let toml = r#"
+version = 1
+
+[subgraphs.inner_leaf]
+inputs = []
+output = "leaf"
+
+[subgraphs.inner_leaf.params.msg]
+target = "leaf.message"
+default = "default_msg"
+
+[subgraphs.inner_leaf.nodes.leaf]
+type = "custom_leaf"
+message = "ignored"
+
+[subgraphs.outer_wrap]
+inputs = ["src"]
+output = "wrapped"
+
+[subgraphs.outer_wrap.nodes.wrapped]
+type = "custom_wrap"
+input = "$src"
+
+[nodes.a]
+type = "subgraph"
+subgraph = "inner_leaf"
+params = { msg = "hello_a" }
+
+[nodes.b]
+type = "subgraph"
+subgraph = "inner_leaf"
+
+[nodes.wrapped_a]
+type = "subgraph"
+subgraph = "outer_wrap"
+inputs = { src = "a" }
+
+[sinks.out]
+type = "custom_sink"
+root = "wrapped_a"
+"#;
+        let g = LogicalGraph::from_toml_str(toml, &factories).expect("subgraph expansion succeeds");
+        assert_eq!(
+            g.expanded_nodes()["a"].params["message"].as_str(),
+            Some("hello_a")
+        );
+        assert_eq!(
+            g.expanded_nodes()["b"].params["message"].as_str(),
+            Some("default_msg")
+        );
+        let reg = StatefulRegistry::new();
+        let (_, root) = g.compile_sink("out", &factories, &reg).unwrap();
+        let entries = block_ready(root.list(&IoCtx::default(), VfsPathRef::ROOT, None)).unwrap();
+        assert_eq!(entries[0].canonical_name.as_ref(), "msg.txt");
+        let (_, plan) = block_ready(root.open_read(
+            &IoCtx::default(),
+            VfsPath::parse_posix("/msg.txt").unwrap().as_ref(),
+        ))
+        .unwrap();
+        let bytes = block_ready(anymount_core::BlobExecutor::read_owned(
+            &plan,
+            &IoCtx::default(),
+            0,
+            64,
+        ))
+        .unwrap();
+        assert_eq!(&bytes[..], b"hello_a");
+
+        // Recursive cycle detection across two subgraph defs
+        let cycle_toml = r#"
+version = 1
+[subgraphs.s1]
+inputs = []
+output = "x"
+[subgraphs.s1.nodes.x]
+type = "subgraph"
+subgraph = "s2"
+
+[subgraphs.s2]
+inputs = []
+output = "y"
+[subgraphs.s2.nodes.y]
+type = "subgraph"
+subgraph = "s1"
+
+[nodes.root]
+type = "subgraph"
+subgraph = "s1"
+"#;
+        assert!(matches!(
+            LogicalGraph::from_toml_str(cycle_toml, &factories),
+            Err(GraphError::SubgraphCycle(_))
+        ));
     }
 
     /// Tiny zero-dep poll helper for synchronous `Ready` futures in unit tests.

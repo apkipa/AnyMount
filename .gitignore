@@ -1,4 +1,6 @@
 /target
+/webui/node_modules
+/webui/dist
 **/*.rs.bk
 *.pdb
 .DS_Store

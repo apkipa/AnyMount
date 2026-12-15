@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anymount_archive::{ArchivePool, ArchiveRegistry, UnpackNode};
 use anymount_core::{BlobExecutor, FsNode, IoCtx, SinkExecModel, VfsErrorKind, VfsPathRef};
-use anymount_encoding::FilenameEncoding;
+use path_charset::CharsetPolicy;
 use anymount_graph::{GraphRegistry, LogicalGraph, StatefulRegistry};
 use anymount_op_rar::RarFormat;
 use anymount_ops::XorNode;
@@ -191,7 +191,7 @@ fn rar29_legacy_shift_jis_0x5c_trail_byte_decoded_without_splitting() {
             ArchivePool::with_default_budgets(),
             0x6666,
         )
-        .with_encoding(FilenameEncoding::parse("shift-jis").unwrap());
+        .with_encoding(CharsetPolicy::parse("shift-jis").unwrap());
         let ctx = IoCtx::default();
 
         let root_children = unpack.list(&ctx, p("legacy.rar"), None).await.unwrap();

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anymount_core::{BlobFingerprint, Bytes, NodeKey};
-use anymount_encoding::FilenameEncoding;
+use path_charset::CharsetPolicy;
 use moka::sync::Cache;
 
 use crate::format::ArchiveToc;
@@ -164,11 +164,11 @@ pub fn hash_password_tag(password: Option<&str>) -> u64 {
     }
 }
 
-/// Deterministic hash tag for a [`FilenameEncoding`] policy (used in TOC cache keys).
-pub fn hash_encoding_tag(encoding: FilenameEncoding) -> u64 {
+/// Deterministic hash tag for a [`CharsetPolicy`] (used in TOC cache keys).
+pub fn hash_encoding_tag(encoding: CharsetPolicy) -> u64 {
     match encoding {
-        FilenameEncoding::Auto => 0xAE00_0001,
-        FilenameEncoding::Fixed(cp) => NodeKey::ROOT_SEED
+        CharsetPolicy::Auto => 0xAE00_0001,
+        CharsetPolicy::Fixed(cp) => NodeKey::ROOT_SEED
             .derive_bytes(cp.canonical_name().as_bytes())
             .as_u64(),
     }
