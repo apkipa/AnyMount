@@ -292,7 +292,6 @@ type = "dokany"
 root = "combined_root"
 mountpoint = "auto"
 volume_label = "AnyMountE2E"
-current_session = true
 
 [sinks.local_dav]
 type = "webdav"

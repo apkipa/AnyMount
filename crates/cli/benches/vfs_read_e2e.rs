@@ -594,10 +594,8 @@ fn bench_live_dokany_mount(c: &mut Criterion) {
     let cfg = DokanyConfig {
         mountpoint: "auto".to_string(),
         volume_label: "AnyMountBench".to_string(),
-        current_session: true,
         write_protect: true,
-        single_thread: false,
-        timeout_ms: 15_000,
+        ..DokanyConfig::default()
     };
     let mut drive = DokanySink::start(root, cfg, cancel.child()).expect("mount Dokany bench drive");
     let mp = PathBuf::from(drive.mount_point());

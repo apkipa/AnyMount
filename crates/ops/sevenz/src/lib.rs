@@ -1,27 +1,133 @@
-//! Pure-Rust 7z [`ArchiveFormat`] driver powered by `sevenz-rust2` (`Apache-2.0`),
-//! supporting LZMA/LZMA2/BZip2/Deflate/PPMd/LZ4/Zstd/BCJ/Delta/AES-256, zero-copy `subrange`
-//! for unencrypted single-stream `COPY` blocks, and adaptive solid-block caching via the shared
-//! [`DecodedEntryCache`].
+//! High-speed 7z [`ArchiveFormat`] driver powered by `sevenz-turbo` (`Apache-2.0`, `lzma-turbo`
+//! assembly decode loops + pure-Rust `native-crypto` & `bzip2-permissive`), supporting
+//! LZMA/LZMA2/BZip2/Deflate/PPMd/LZ4/Zstd/BCJ/Delta/AES-256, zero-copy `subrange` for unencrypted
+//! single-stream `COPY` blocks, and adaptive solid-block caching via the shared [`DecodedEntryCache`].
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io;
+use std::io::{self, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc,
     ArchiveTree, ArchiveTreeBuilder, BlobPlanReadSeek, ChannelStreamReader, DecodedEntryCache,
     DecodedEntryKey, DuplicateEntryPolicy, SolidStreamPool, SolidStreamSegment, hash_password_tag,
-    slice_bytes,
+    read_plan_blocking, slice_bytes,
 };
 use anymount_core::{
     BlobFingerprint, BlobPlan, BlobReader, Bytes, IoCtx, LogicalRange, MaybeAsync, NodeKey,
-    Timestamp, Timestamps, VfsError, VfsErrorKind, VfsResult,
+    ReadIntoOut, Timestamp, Timestamps, VfsError, VfsErrorKind, VfsResult,
 };
-use sevenz_rust2::{Archive, BlockDecoder, EncoderMethod, NtTime, Password, SIGNATURE_HEADER_SIZE};
+use parking_lot::Mutex;
+use sevenz_turbo::{
+    Archive, ArchiveLimits, BlockDecoder, EncoderMethod, NtTime, Password, PositionalLzma2Folder,
+    PositionalLzma2Run, ReadAt, SIGNATURE_HEADER_SIZE,
+};
 
 const SEVENZ_MAGIC: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 const MAX_LIVE_BLOCK_STREAMS: usize = 8;
+/// Minimum uncompressed block size eligible for lazy LZMA2 Reset-Chunk seek indexing.
+const MIN_LZMA2_SEEK_BLOCK_BYTES: u64 = 512 * 1024;
+/// Minimum stream offset before triggering a lazy Reset-Chunk scan (avoids scanning tiny jumps).
+const MIN_LZMA2_SEEK_SCAN_OFFSET: u64 = 256 * 1024;
+/// Skip jumping to a new Reset-Chunk when a hot cursor is already within this gap behind `req_start`.
+const MAX_CONTIGUOUS_CURSOR_GAP: u64 = 1024 * 1024;
+/// Upper bound on packed block size scanned synchronously for LZMA2 Reset-Chunk framing headers.
+const MAX_LZMA2_SCAN_PACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const LZMA2_SCAN_BUF_BYTES: usize = 512 * 1024;
+
+/// Stateless positional [`ReadAt`] adapter over any random-access [`BlobPlan`] for
+/// [`PositionalLzma2Folder`] Reset-Chunk scanning and decoding.
+struct BlobPlanReadAt {
+    plan: BlobPlan,
+    size: u64,
+}
+
+impl ReadAt for BlobPlanReadAt {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        if buf.is_empty() || offset >= self.size {
+            return Ok(0);
+        }
+        let want = (self.size - offset).min(buf.len() as u64) as usize;
+        read_plan_blocking(&self.plan, &IoCtx::default(), offset, &mut buf[..want])
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.size)
+    }
+}
+
+type Lzma2SeekTarget = (Arc<[PositionalLzma2Run]>, usize);
+
+enum LazyLzma2Runs {
+    Unscanned,
+    Unavailable,
+    Ready(Arc<[PositionalLzma2Run]>),
+}
+
+struct PositionalBlockIndex {
+    folder: PositionalLzma2Folder,
+    source: Arc<dyn ReadAt>,
+    runs: Mutex<LazyLzma2Runs>,
+}
+
+impl PositionalBlockIndex {
+    fn get_or_scan(&self, ctx: &IoCtx) -> VfsResult<Option<Arc<[PositionalLzma2Run]>>> {
+        let mut guard = self.runs.lock();
+        match &*guard {
+            LazyLzma2Runs::Ready(runs) => return Ok(Some(Arc::clone(runs))),
+            LazyLzma2Runs::Unavailable => return Ok(None),
+            LazyLzma2Runs::Unscanned => {}
+        }
+
+        let packed = self.folder.packed_range();
+        let buf_len = (packed.size as usize).clamp(1, LZMA2_SCAN_BUF_BYTES);
+        let mut buf = vec![0u8; buf_len];
+        let mut scanner = self.folder.scanner();
+        let mut runs = Vec::new();
+        let mut off = 0u64;
+
+        while off < packed.size {
+            ctx.cancel.check()?;
+            let want = (packed.size - off).min(buf.len() as u64) as usize;
+            let n = self
+                .source
+                .read_at(&mut buf[..want], packed.offset + off)
+                .map_err(|e| VfsError::corrupt_archive(format!("7z LZMA2 scan read failed: {e}")))?;
+            if n == 0 {
+                *guard = LazyLzma2Runs::Unavailable;
+                return Ok(None);
+            }
+            let mut pos = 0usize;
+            while pos < n {
+                let used = match scanner.feed(&buf[pos..n]) {
+                    Ok(u) => u,
+                    Err(_) => {
+                        *guard = LazyLzma2Runs::Unavailable;
+                        return Ok(None);
+                    }
+                };
+                pos += used;
+                while let Some(run) = scanner.next_run() {
+                    runs.push(run);
+                }
+                if used == 0 {
+                    *guard = LazyLzma2Runs::Unavailable;
+                    return Ok(None);
+                }
+            }
+            off += n as u64;
+        }
+        if scanner.finish().is_err() || runs.len() < 2 {
+            *guard = LazyLzma2Runs::Unavailable;
+            return Ok(None);
+        }
+        let arc: Arc<[PositionalLzma2Run]> = Arc::from(runs);
+        *guard = LazyLzma2Runs::Ready(Arc::clone(&arc));
+        Ok(Some(arc))
+    }
+}
 
 #[derive(Debug, Clone)]
 struct SevenzEntryRecord {
@@ -41,13 +147,52 @@ struct SevenzToc {
     records: Vec<SevenzEntryRecord>,
     /// Per-block continuous stream layout (`block_index -> ordered segments`).
     block_segments: Vec<Vec<SolidStreamSegment>>,
+    /// Per-block optional lazy LZMA2 Reset-Chunk jump table (populated for unfiltered pure-LZMA2
+    /// blocks >= 512 KiB; zero dictionary bytes retained per run).
+    positional_blocks: Vec<Option<PositionalBlockIndex>>,
     /// Block-level live decompression streams keyed by `block_index` (shared across entries in
     /// the same solid block so sequential traversal decodes the block in a single O(B) pass).
     block_streams: SolidStreamPool<ChannelStreamReader>,
     password: Option<Arc<str>>,
-    memory_limit_kb: usize,
+    memory_limit_bytes: u64,
     decode_pool: Arc<DecodedEntryCache>,
     approx_bytes: usize,
+}
+
+impl SevenzToc {
+    /// Resolves an independently seekable LZMA2 Reset-Chunk `(runs, start_idx)` for `req_start`
+    /// when jumping saves work over continuing an existing near cursor.
+    fn resolve_lzma2_seek(
+        &self,
+        block_index: usize,
+        req_start: u64,
+        ctx: &IoCtx,
+    ) -> VfsResult<Option<Lzma2SeekTarget>> {
+        if req_start < MIN_LZMA2_SEEK_SCAN_OFFSET {
+            return Ok(None);
+        }
+        let Some(Some(pbi)) = self.positional_blocks.get(block_index) else {
+            return Ok(None);
+        };
+        if self.block_streams.has_near_cursor(
+            block_index as u64,
+            req_start,
+            MAX_CONTIGUOUS_CURSOR_GAP,
+        ) {
+            return Ok(None);
+        }
+        let Some(runs) = pbi.get_or_scan(ctx)? else {
+            return Ok(None);
+        };
+        let idx = runs
+            .partition_point(|r| r.output_offset() <= req_start)
+            .saturating_sub(1);
+        if runs[idx].output_offset() > 0 {
+            Ok(Some((runs, idx)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 impl fmt::Debug for SevenzToc {
@@ -120,9 +265,6 @@ impl ArchiveToc for SevenzToc {
 
 /// Dual-mode random-access reader for compressed / solid / encrypted 7z entries backed by
 /// `SevenzToc::block_streams` (one continuous live stream per `block_index`).
-///
-/// TODO(v0.2/7z): Evaluate `sevenz-turbo` (`default-features = false` + `native-crypto` +
-/// `bzip2-permissive` to avoid LGPL/`aws-lc-rs`) as an optional high-speed `lzma-turbo` backend.
 struct SevenzEntryReader {
     archive_plan: BlobPlan,
     archive_size: u64,
@@ -148,29 +290,47 @@ fn open_sevenz_block_stream(
             let mut src = BlobPlanReadSeek::new(archive_plan, stream_ctx, archive_size);
             let pw = make_password(toc.password.as_deref());
 
-            let dec = BlockDecoder::new_with_memory_limit(
-                1,
-                toc.memory_limit_kb,
+            let limits = ArchiveLimits::memory(toc.memory_limit_bytes);
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(1)
+                .clamp(1, 8);
+            let mut dec = BlockDecoder::with_limits(
+                threads,
                 block_index,
                 &toc.archive,
                 &pw,
                 &mut src,
+                limits,
             );
-            let res = dec.for_each_entries(&mut |entry, reader| {
+            dec.set_input_complete(true);
+            let res = dec.for_each_entries_direct(&mut |entry, reader| {
                 if writer.is_stopped() {
                     return Ok(false);
                 }
                 if entry.has_stream && entry.size > 0 {
-                    writer.pump_from(reader).map_err(|e| {
-                        sevenz_rust2::Error::Io(e, "7z block stream pump".into())
-                    })?;
+                    match reader.write_rest(&mut writer).and_then(|_| writer.flush()) {
+                        Ok(()) => {}
+                        Err(e)
+                            if e.kind() == io::ErrorKind::BrokenPipe || writer.is_stopped() =>
+                        {
+                            return Ok(false);
+                        }
+                        Err(e) => {
+                            return Err(sevenz_turbo::Error::Io(
+                                e,
+                                "7z block stream pump".into(),
+                            ));
+                        }
+                    }
                 }
                 Ok(!writer.is_stopped())
             });
             if let Err(e) = res {
                 let kind = match &e {
-                    sevenz_rust2::Error::PasswordRequired
-                    | sevenz_rust2::Error::MaybeBadPassword(_) => io::ErrorKind::PermissionDenied,
+                    sevenz_turbo::Error::PasswordRequired
+                    | sevenz_turbo::Error::MaybeBadPassword(_) => io::ErrorKind::PermissionDenied,
+                    sevenz_turbo::Error::Cancelled => io::ErrorKind::Interrupted,
                     _ => io::ErrorKind::Other,
                 };
                 writer.send_err(io::Error::new(kind, e.to_string()));
@@ -180,7 +340,134 @@ fn open_sevenz_block_stream(
     .map_err(|e| VfsError::new(VfsErrorKind::Io, format!("spawn 7z stream thread failed: {e}")))
 }
 
+fn open_sevenz_positional_runs(
+    runs: Arc<[PositionalLzma2Run]>,
+    start_idx: usize,
+    ctx: &IoCtx,
+) -> VfsResult<(u64, ChannelStreamReader)> {
+    let start_pos = runs[start_idx].output_offset();
+    let reader = ChannelStreamReader::spawn(
+        "anymount-7z-lzma2-run",
+        ctx.cancel.clone(),
+        move |mut writer, _stream_cancel| {
+            let stop = writer.stop_flag();
+            for run in &runs[start_idx..] {
+                if writer.is_stopped() {
+                    return;
+                }
+                match run
+                    .clone()
+                    .decode(&stop, &mut |_offset, data| writer.write(data))
+                {
+                    Ok(_) => {
+                        if let Err(e) = writer.flush() {
+                            if e.kind() == io::ErrorKind::BrokenPipe || writer.is_stopped() {
+                                return;
+                            }
+                            writer.send_err(e);
+                            return;
+                        }
+                    }
+                    Err(sevenz_turbo::Error::Cancelled) => return,
+                    Err(_) if writer.is_stopped() => return,
+                    Err(e) => {
+                        writer.send_err(io::Error::other(e.to_string()));
+                        return;
+                    }
+                }
+            }
+        },
+    )
+    .map_err(|e| {
+        VfsError::new(
+            VfsErrorKind::Io,
+            format!("spawn 7z positional run thread failed: {e}"),
+        )
+    })?;
+    Ok((start_pos, reader))
+}
+
+fn open_sevenz_stream(
+    archive_plan: BlobPlan,
+    archive_size: u64,
+    toc: Arc<SevenzToc>,
+    block_index: usize,
+    seek_run: Option<Lzma2SeekTarget>,
+    ctx: &IoCtx,
+) -> VfsResult<(u64, ChannelStreamReader)> {
+    if let Some((runs, start_idx)) = seek_run {
+        return open_sevenz_positional_runs(runs, start_idx, ctx);
+    }
+    open_sevenz_block_stream(archive_plan, archive_size, toc, block_index, ctx).map(|r| (0, r))
+}
+
+impl SevenzEntryReader {
+    fn target_key(&self) -> DecodedEntryKey {
+        DecodedEntryKey {
+            fingerprint: self.toc.fingerprint,
+            entry_index: self.file_index,
+        }
+    }
+
+    fn resolve_seek<'a>(
+        toc: &'a SevenzToc,
+        block_index: usize,
+        segment_index: usize,
+        offset: u64,
+        ctx: &IoCtx,
+    ) -> VfsResult<(&'a [SolidStreamSegment], u64, Option<Lzma2SeekTarget>)> {
+        let segments = &toc.block_segments[block_index];
+        let req_start = segments[segment_index]
+            .stream_offset
+            .saturating_add(offset);
+        let seek_run = toc.resolve_lzma2_seek(block_index, req_start, ctx)?;
+        let seek_floor = seek_run
+            .as_ref()
+            .map_or(0, |(runs, idx)| runs[*idx].output_offset());
+        Ok((segments, seek_floor, seek_run))
+    }
+}
+
 impl BlobReader for SevenzEntryReader {
+    fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
+        ctx.cancel.check()?;
+        if dst.is_empty() || offset >= self.file_size {
+            return Ok(ReadIntoOut::Filled(0));
+        }
+
+        if let Some(cached) = self.toc.decode_pool.get(self.target_key()) {
+            let slice = slice_bytes(&cached, offset, dst.len());
+            dst[..slice.len()].copy_from_slice(&slice);
+            return Ok(ReadIntoOut::Filled(slice.len()));
+        }
+
+        let (segments, seek_floor, seek_run) =
+            Self::resolve_seek(&self.toc, self.block_index, self.segment_index, offset, ctx)?;
+        let n = self.toc.block_streams.read_entry_into(
+            self.block_index as u64,
+            segments,
+            self.segment_index,
+            offset,
+            dst,
+            seek_floor,
+            &self.toc.decode_pool,
+            self.toc.fingerprint,
+            ctx,
+            || {
+                open_sevenz_stream(
+                    self.archive_plan.clone(),
+                    self.archive_size,
+                    Arc::clone(&self.toc),
+                    self.block_index,
+                    seek_run,
+                    ctx,
+                )
+            },
+            |r| r.set_request_cancel(ctx.cancel.clone()),
+        )?;
+        Ok(ReadIntoOut::Filled(n))
+    }
+
     fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
@@ -189,11 +476,7 @@ impl BlobReader for SevenzEntryReader {
             return MaybeAsync::ready(Ok(Bytes::new()));
         }
 
-        let target_key = DecodedEntryKey {
-            fingerprint: self.toc.fingerprint,
-            entry_index: self.file_index,
-        };
-        if let Some(cached) = self.toc.decode_pool.get(target_key) {
+        if let Some(cached) = self.toc.decode_pool.get(self.target_key()) {
             return MaybeAsync::ready(Ok(slice_bytes(&cached, offset, len)));
         }
 
@@ -207,26 +490,25 @@ impl BlobReader for SevenzEntryReader {
         MaybeAsync::pending(async move {
             blocking::unblock(move || {
                 ctx.cancel.check()?;
-                if let Some(cached) = toc.decode_pool.get(target_key) {
-                    return Ok(slice_bytes(&cached, offset, len));
-                }
-
-                let segments = &toc.block_segments[block_index];
+                let (segments, seek_floor, seek_run) =
+                    Self::resolve_seek(&toc, block_index, segment_index, offset, &ctx)?;
                 toc.block_streams.read_entry_window(
                     block_index as u64,
                     segments,
                     segment_index,
                     offset,
                     len,
+                    seek_floor,
                     &toc.decode_pool,
                     toc.fingerprint,
                     &ctx,
                     || {
-                        open_sevenz_block_stream(
+                        open_sevenz_stream(
                             archive_plan.clone(),
                             archive_size,
                             Arc::clone(&toc),
                             block_index,
+                            seek_run,
                             &ctx,
                         )
                     },
@@ -249,7 +531,7 @@ fn nt_time_to_timestamp(t: NtTime) -> Option<Timestamp> {
     Timestamp::from_windows_filetime(t.into())
 }
 
-fn entry_timestamps(entry: &sevenz_rust2::ArchiveEntry, fallback: Timestamps) -> Timestamps {
+fn entry_timestamps(entry: &sevenz_turbo::ArchiveEntry, fallback: Timestamps) -> Timestamps {
     let created = if entry.has_creation_date {
         nt_time_to_timestamp(entry.creation_date).or(fallback.created)
     } else {
@@ -273,15 +555,16 @@ fn entry_timestamps(entry: &sevenz_rust2::ArchiveEntry, fallback: Timestamps) ->
     }
 }
 
-fn map_sevenz_err(err: sevenz_rust2::Error) -> VfsError {
+fn map_sevenz_err(err: sevenz_turbo::Error) -> VfsError {
     match err {
-        sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => {
+        sevenz_turbo::Error::PasswordRequired | sevenz_turbo::Error::MaybeBadPassword(_) => {
             VfsError::new(
                 VfsErrorKind::PermissionDenied,
                 format!("7z password required or incorrect: {err}"),
             )
         }
-        sevenz_rust2::Error::Io(ref io_err, _) if io_err.kind() == io::ErrorKind::Interrupted => {
+        sevenz_turbo::Error::Cancelled => VfsError::cancelled(),
+        sevenz_turbo::Error::Io(ref io_err, _) if io_err.kind() == io::ErrorKind::Interrupted => {
             VfsError::cancelled()
         }
         other => VfsError::corrupt_archive(format!("7z error: {other}")),
@@ -296,7 +579,8 @@ fn parse_7z_toc(
     fp: BlobFingerprint,
     password: Option<Arc<str>>,
     dup_policy: DuplicateEntryPolicy,
-    memory_limit_kb: usize,
+    memory_limit_bytes: u64,
+    solid_order_grace: Duration,
     decode_pool: Arc<DecodedEntryCache>,
     fallback_ts: Timestamps,
 ) -> VfsResult<SevenzToc> {
@@ -305,10 +589,10 @@ fn parse_7z_toc(
     }
     ctx.cancel.check()?;
 
-    let mut src = BlobPlanReadSeek::new(plan, ctx.clone(), archive_size);
+    let mut src = BlobPlanReadSeek::new(plan.clone(), ctx.clone(), archive_size);
     let pw = make_password(password.as_deref());
-    let archive = Archive::read_with_memory_limit(&mut src, &pw, memory_limit_kb)
-        .map_err(map_sevenz_err)?;
+    let limits = ArchiveLimits::memory(memory_limit_bytes);
+    let archive = Archive::read_with_limits(&mut src, &pw, &limits).map_err(map_sevenz_err)?;
 
     let mut block_stream_counts = vec![0usize; archive.blocks.len()];
     for (file_index, entry) in archive.files.iter().enumerate() {
@@ -394,17 +678,53 @@ fn parse_7z_toc(
         rec.segment_index = file_to_seg.get(rec.file_index).copied().flatten();
     }
 
+    let archive = Arc::new(archive);
+    let mut read_at: Option<Arc<dyn ReadAt>> = None;
+    let positional_blocks: Vec<Option<PositionalBlockIndex>> = (0..archive.blocks.len())
+        .map(|bidx| {
+            if archive.blocks[bidx].get_unpack_size() < MIN_LZMA2_SEEK_BLOCK_BYTES {
+                return None;
+            }
+            let source = Arc::clone(read_at.get_or_insert_with(|| {
+                Arc::new(BlobPlanReadAt {
+                    plan: plan.clone(),
+                    size: archive_size,
+                })
+            }));
+            let folder = PositionalLzma2Folder::new(
+                Arc::clone(&archive),
+                Arc::clone(&source),
+                bidx,
+                limits.clone(),
+            )
+            .ok()
+            .flatten()?;
+            if folder.packed_range().size > MAX_LZMA2_SCAN_PACKED_BYTES {
+                return None;
+            }
+            Some(PositionalBlockIndex {
+                folder,
+                source,
+                runs: Mutex::new(LazyLzma2Runs::Unscanned),
+            })
+        })
+        .collect();
+
     let approx_bytes = tree.approx_bytes() + archive.files.len() * 96 + records.len() * 56;
 
     Ok(SevenzToc {
         fingerprint: fp,
-        archive: Arc::new(archive),
+        archive,
         tree,
         records,
         block_segments,
-        block_streams: SolidStreamPool::new(MAX_LIVE_BLOCK_STREAMS),
+        positional_blocks,
+        block_streams: SolidStreamPool::with_order_grace(
+            MAX_LIVE_BLOCK_STREAMS,
+            solid_order_grace,
+        ),
         password,
-        memory_limit_kb,
+        memory_limit_bytes,
         decode_pool,
         approx_bytes,
     })
@@ -412,7 +732,7 @@ fn parse_7z_toc(
 
 fn detect_zero_copy_offset(
     archive: &Archive,
-    entry: &sevenz_rust2::ArchiveEntry,
+    entry: &sevenz_turbo::ArchiveEntry,
     block_index: Option<usize>,
     block_stream_counts: &[usize],
     archive_size: u64,
@@ -486,9 +806,8 @@ impl ArchiveFormat for SevenzFormat {
     ) -> MaybeAsync<VfsResult<Arc<dyn ArchiveToc>>> {
         let password = opts.password.clone();
         let dup_policy = opts.duplicate_policy;
-        let memory_limit_kb = usize::try_from(opts.memory_limit_bytes.div_ceil(1024))
-            .unwrap_or(usize::MAX)
-            .max(1024);
+        let memory_limit_bytes = opts.memory_limit_bytes.max(1024 * 1024);
+        let solid_order_grace = opts.solid_order_grace;
         let decode_pool = Arc::clone(&opts.decode_pool);
         let ctx = ctx.clone();
 
@@ -501,7 +820,8 @@ impl ArchiveFormat for SevenzFormat {
                     input.fingerprint,
                     password,
                     dup_policy,
-                    memory_limit_kb,
+                    memory_limit_bytes,
+                    solid_order_grace,
                     decode_pool,
                     input.timestamps,
                 )

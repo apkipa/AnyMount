@@ -314,3 +314,104 @@ fn toml_graph_compiles_name_sanitizer() {
         CaseSemantics::CaseInsensitive
     );
 }
+
+#[test]
+fn mixed_case_upstream_still_disambiguates_case_collisions() {
+    #[derive(Debug)]
+    struct CaseInsensitiveEmpty;
+
+    impl FsNode for CaseInsensitiveEmpty {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                mutability: Mutability::ReadOnly,
+                case_semantics: CaseSemantics::CaseInsensitive,
+            }
+        }
+
+        fn lookup(&self, _ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
+            MaybeAsync::ready(Err(anymount_core::VfsError::not_found(path.as_str())))
+        }
+
+        fn list(
+            &self,
+            _ctx: &IoCtx,
+            _path: VfsPathRef<'_>,
+            _limit: Option<usize>,
+        ) -> MaybeAsync<VfsResult<Vec<NodeMeta>>> {
+            MaybeAsync::ready(Ok(Vec::new()))
+        }
+
+        fn open_read(
+            &self,
+            _ctx: &IoCtx,
+            path: VfsPathRef<'_>,
+        ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
+            MaybeAsync::ready(Err(anymount_core::VfsError::not_found(path.as_str())))
+        }
+    }
+
+    futures_lite::future::block_on(async {
+        let win_branch = Arc::new(CaseInsensitiveEmpty);
+        let cs_branch = Arc::new(MemFs::new(0x51));
+        cs_branch
+            .state()
+            .insert_file(p("Readme.md"), b"UPPER")
+            .unwrap();
+        cs_branch
+            .state()
+            .insert_file(p("readme.md"), b"LOWER")
+            .unwrap();
+
+        let combined = Arc::new(
+            anymount_ops::CombineNode::try_new(
+                vec![
+                    (
+                        anymount_core::VfsPath::parse_posix("/win").unwrap(),
+                        win_branch as Arc<dyn FsNode>,
+                        0x101,
+                    ),
+                    (
+                        anymount_core::VfsPath::parse_posix("/mem").unwrap(),
+                        cs_branch as Arc<dyn FsNode>,
+                        0x102,
+                    ),
+                ],
+                0x9005,
+            )
+            .unwrap(),
+        );
+        assert_eq!(combined.capabilities().case_semantics, CaseSemantics::Mixed);
+
+        let san = NameSanitizerNode::new(
+            combined,
+            NameSanitizerConfig {
+                profile: SanitizeProfile::Windows,
+                mode: SanitizeMode::Fullwidth,
+                disambiguate_case: true,
+                max_segment_len: 255,
+            },
+            0x9006,
+        );
+        assert_eq!(
+            san.capabilities().case_semantics,
+            CaseSemantics::CaseInsensitive
+        );
+
+        let ctx = IoCtx::default();
+        let items = san.list(&ctx, p("mem"), None).await.unwrap();
+        let names: Vec<&str> = items.iter().map(|m| m.canonical_name.as_ref()).collect();
+        assert_eq!(names.len(), 2);
+        assert_ne!(
+            names[0].to_lowercase(),
+            names[1].to_lowercase(),
+            "Mixed upstream must still disambiguate case-colliding entries: {names:?}"
+        );
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        for name in names {
+            let full = format!("mem/{name}");
+            payloads.push(read_all(&san, &ctx, &full).await);
+        }
+        payloads.sort();
+        assert_eq!(payloads, vec![b"LOWER".to_vec(), b"UPPER".to_vec()]);
+    });
+}

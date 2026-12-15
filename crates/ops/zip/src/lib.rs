@@ -1,7 +1,7 @@
-//! ZIP / ZIP64 / SFX [`ArchiveFormat`] driver powered by `rawzip` + `flate2` (`zlib-rs`),
+//! ZIP / ZIP64 / SFX [`ArchiveFormat`] driver powered by `rawzip` + `flate-seek` (`zlib-rs`),
 //! supporting Info-ZIP `0x7075` + Bit 11 + `0x5C`-safe legacy filename encoding detection via
-//! `path-charset`, zero-copy `subrange` for `STORE`, and reusable live-cursor streaming
-//! ([`FlateStreamReader`]) for `DEFLATE`.
+//! `path-charset`, zero-copy `subrange` for `STORE`, and reusable live-cursor + sparse seek
+//! checkpoint streaming ([`FlateStreamReader`]) for `DEFLATE`.
 
 use std::fmt;
 use std::io;
@@ -9,14 +9,14 @@ use std::sync::Arc;
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc,
-    ArchiveTree, ArchiveTreeBuilder, DuplicateEntryPolicy, FlateKind, FlateStreamReader,
+    ArchiveTree, ArchiveTreeBuilder, DecodedEntryCache, FlateKind, FlateStreamReader, SeekIndexKey,
     hash_encoding_tag,
 };
 use anymount_core::{
-    BlobExecutor, BlobPlan, Bytes, IoCtx, LogicalRange, MaybeAsync, NodeKey, Timestamps, VfsError,
-    VfsErrorKind, VfsResult,
+    BlobExecutor, BlobFingerprint, BlobPlan, Bytes, IoCtx, LogicalRange, MaybeAsync, NodeKey,
+    VfsError, VfsErrorKind, VfsResult,
 };
-use path_charset::{CharsetDetector, CharsetPolicy, RawPath, resolve_paths};
+use path_charset::{RawPath, resolve_paths};
 use parking_lot::Mutex;
 use rawzip::extra_fields::ExtraFieldId;
 use rawzip::{
@@ -61,6 +61,8 @@ struct ZipToc {
     tree: ArchiveTree,
     records: Vec<ZipEntryRecord>,
     approx_bytes: usize,
+    fingerprint: BlobFingerprint,
+    decode_pool: Arc<DecodedEntryCache>,
 }
 
 impl fmt::Debug for ZipToc {
@@ -127,12 +129,21 @@ impl ArchiveToc for ZipToc {
                     }
                     let compressed_plan =
                         archive_plan.subrange(LogicalRange::exact(data_offset, compressed_len))?;
-                    let reader = Arc::new(FlateStreamReader::new(
-                        compressed_plan,
-                        compressed_len,
-                        FlateKind::RawDeflate,
-                        rec.uncompressed_size,
-                    ));
+                    let reader = Arc::new(
+                        FlateStreamReader::new(
+                            compressed_plan,
+                            compressed_len,
+                            FlateKind::RawDeflate,
+                            rec.uncompressed_size,
+                        )
+                        .with_pooled_seek_index(
+                            &self.decode_pool,
+                            SeekIndexKey {
+                                fingerprint: self.fingerprint,
+                                stream_id: data_offset,
+                            },
+                        ),
+                    );
                     Ok(BlobPlan::from_reader(
                         reader,
                         LogicalRange::exact(0, rec.uncompressed_size),
@@ -235,14 +246,12 @@ struct StagedRawEntry {
 }
 
 async fn parse_zip_toc(
-    plan: &BlobPlan,
+    input: ArchiveInput,
+    opts: ArchiveParseOpts,
     ctx: &IoCtx,
-    archive_size: u64,
-    fallback_ts: Timestamps,
-    dup_policy: DuplicateEntryPolicy,
-    encoding_policy: CharsetPolicy,
-    detector: &dyn CharsetDetector,
 ) -> VfsResult<ZipToc> {
+    let archive_size = input.size;
+    let plan = &input.plan;
     if archive_size < 22 {
         return Err(VfsError::corrupt_archive("file too small to be a ZIP"));
     }
@@ -347,10 +356,10 @@ async fn parse_zip_toc(
             override_utf8: s.upath.as_deref(),
         })
         .collect();
-    let (decoded_names, _) = resolve_paths(&raw_descs, encoding_policy, detector)
+    let (decoded_names, _) = resolve_paths(&raw_descs, opts.encoding, opts.detector.as_ref())
         .map_err(|e| VfsError::corrupt_archive(e.to_string()))?;
 
-    let mut builder = ArchiveTreeBuilder::new(dup_policy);
+    let mut builder = ArchiveTreeBuilder::new(opts.duplicate_policy);
     let mut records = Vec::with_capacity(staged.len());
     for (raw_entry, decoded_name) in staged.into_iter().zip(decoded_names) {
         if decoded_name.ends_with('/') || decoded_name.ends_with('\\') {
@@ -359,7 +368,12 @@ async fn parse_zip_toc(
         }
         let rec_idx = records.len();
         if builder
-            .insert_file(&decoded_name, rec_idx, raw_entry.uncompressed_size, fallback_ts)?
+            .insert_file(
+                &decoded_name,
+                rec_idx,
+                raw_entry.uncompressed_size,
+                input.timestamps,
+            )?
             .is_some()
         {
             records.push(ZipEntryRecord {
@@ -378,6 +392,8 @@ async fn parse_zip_toc(
         tree,
         records,
         approx_bytes,
+        fingerprint: input.fingerprint,
+        decode_pool: opts.decode_pool,
     })
 }
 
@@ -424,21 +440,10 @@ impl ArchiveFormat for ZipFormat {
         opts: &ArchiveParseOpts,
         ctx: &IoCtx,
     ) -> MaybeAsync<VfsResult<Arc<dyn ArchiveToc>>> {
-        let dup_policy = opts.duplicate_policy;
-        let encoding = opts.encoding;
-        let detector = Arc::clone(&opts.detector);
+        let opts = opts.clone();
         let ctx = ctx.clone();
         MaybeAsync::pending(async move {
-            let toc = parse_zip_toc(
-                &input.plan,
-                &ctx,
-                input.size,
-                input.timestamps,
-                dup_policy,
-                encoding,
-                detector.as_ref(),
-            )
-            .await?;
+            let toc = parse_zip_toc(input, opts, &ctx).await?;
             Ok(Arc::new(toc) as Arc<dyn ArchiveToc>)
         })
     }

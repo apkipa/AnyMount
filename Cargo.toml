@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/path-charset",
     "crates/dokan2-dl",
+    "crates/flate-seek",
     "crates/core",
     "crates/graph",
     "crates/cli",
@@ -22,6 +23,7 @@ repository = "https://github.com/apkipa/AnyMount"
 # Standalone reusable workspace crates (no anymount- namespace)
 path-charset = { path = "crates/path-charset" }
 dokan2-dl = { path = "crates/dokan2-dl" }
+flate-seek = { path = "crates/flate-seek" }
 
 # Internal workspace crates
 anymount-core = { path = "crates/core" }
@@ -60,6 +62,7 @@ humantime = "2.4"
 hyper = { version = "1.11.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 libloading = "0.9"
+libz-rs-sys = "0.6"
 mimalloc = "0.1.52"
 moka = { version = "0.12", features = ["sync"] }
 oem_cp = "2.1"
@@ -71,7 +74,7 @@ rhai = { version = "1.27", default-features = false, features = ["std", "sync", 
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
-sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["aes256", "bzip2", "deflate", "lz4", "ppmd", "util", "zstd"] }
+sevenz-turbo = { version = "0.31.4", default-features = false, features = ["aes256", "native-crypto", "bzip2-permissive", "deflate", "lz4", "mzstd", "nt-time", "ppmd"] }
 sharded-slab = "0.1.7"
 tokio = "1.53.1"
 tokio-util = { version = "0.7", default-features = false }

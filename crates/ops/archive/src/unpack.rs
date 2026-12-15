@@ -3,14 +3,16 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anymount_core::{
-    BlobExecutor, BlobMeta, BlobPlan, Capabilities, FsNode, IoCtx, MaybeAsync, Mutability, NodeKey,
-    NodeKind, NodeMeta, VfsError, VfsErrorKind, VfsPath, VfsPathRef, VfsResult,
+    BlobExecutor, BlobMeta, BlobPlan, Capabilities, CaseSemantics, FsNode, IoCtx, MaybeAsync,
+    Mutability, NodeKey, NodeKind, NodeMeta, VfsError, VfsErrorKind, VfsPath, VfsPathRef,
+    VfsResult,
 };
 use path_charset::{CharsetPolicy, CrossEntropyDetector};
 
-use crate::DEFAULT_DECODE_MEMORY_LIMIT;
+use crate::{DEFAULT_DECODE_MEMORY_LIMIT, DEFAULT_SOLID_ORDER_GRACE_MS};
 use crate::cache::{ArchivePool, TocCacheKey, ends_with_suffix};
 use crate::format::{ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc};
 use crate::tree::{ArchiveEntryMeta, DetectMode, DuplicateEntryPolicy};
@@ -37,6 +39,11 @@ pub struct UnpackNode {
     recursive: bool,
     detect_mode: DetectMode,
     parse_opts: ArchiveParseOpts,
+    /// Content-affecting tag (formats + duplicate policy + encoding + password) mixed into
+    /// `BlobMeta::transform_hash` so runtime tuning knobs never invalidate downstream caches/ETags.
+    content_tag: u64,
+    /// Full TOC pool cache tag (includes `memory_limit_bytes` and `solid_order_grace`).
+    toc_cache_tag: u64,
     pool: Arc<ArchivePool>,
     scope_tag: u64,
 }
@@ -78,22 +85,28 @@ impl UnpackNode {
         }
 
         let decode_pool = Arc::clone(pool.decoded());
+        let parse_opts = ArchiveParseOpts {
+            duplicate_policy: DuplicateEntryPolicy::LastWins,
+            encoding: CharsetPolicy::Auto,
+            detector: CrossEntropyDetector::arc(),
+            password: None,
+            memory_limit_bytes: DEFAULT_DECODE_MEMORY_LIMIT,
+            solid_order_grace: Duration::from_millis(DEFAULT_SOLID_ORDER_GRACE_MS),
+            decode_pool,
+        };
+        let formats: Arc<[Arc<dyn ArchiveFormat>]> = Arc::from(formats);
+        let (content_tag, toc_cache_tag) = compute_node_tags(&formats, &parse_opts);
         Self {
             upstream,
-            formats: Arc::from(formats),
+            formats,
             format_default_suffixes: Arc::from(default_sufs),
             suffixes: Arc::from(union_sufs),
             match_case: false,
             recursive: true,
             detect_mode: DetectMode::Suffix,
-            parse_opts: ArchiveParseOpts {
-                duplicate_policy: DuplicateEntryPolicy::LastWins,
-                encoding: CharsetPolicy::Auto,
-                detector: CrossEntropyDetector::arc(),
-                password: None,
-                memory_limit_bytes: DEFAULT_DECODE_MEMORY_LIMIT,
-                decode_pool,
-            },
+            parse_opts,
+            content_tag,
+            toc_cache_tag,
             pool,
             scope_tag,
         }
@@ -132,24 +145,44 @@ impl UnpackNode {
         self
     }
 
+    fn refresh_tags(&mut self) {
+        let (content_tag, toc_cache_tag) = compute_node_tags(&self.formats, &self.parse_opts);
+        self.content_tag = content_tag;
+        self.toc_cache_tag = toc_cache_tag;
+    }
+
     pub fn with_duplicate_policy(mut self, policy: DuplicateEntryPolicy) -> Self {
         self.parse_opts.duplicate_policy = policy;
+        self.refresh_tags();
         self
     }
 
     pub fn with_encoding(mut self, encoding: CharsetPolicy) -> Self {
         self.parse_opts.encoding = encoding;
+        self.refresh_tags();
         self
     }
 
     pub fn with_password(mut self, password: Option<impl Into<Arc<str>>>) -> Self {
         self.parse_opts.password = password.map(Into::into).filter(|s| !s.is_empty());
+        self.refresh_tags();
         self
     }
 
     pub fn with_memory_limit_bytes(mut self, bytes: u64) -> Self {
         self.parse_opts.memory_limit_bytes = bytes.max(1024 * 1024);
+        self.refresh_tags();
         self
+    }
+
+    pub fn with_solid_order_grace(mut self, grace: Duration) -> Self {
+        self.parse_opts.solid_order_grace = grace;
+        self.refresh_tags();
+        self
+    }
+
+    fn is_case_insensitive(&self) -> bool {
+        self.upstream.capabilities().case_semantics == CaseSemantics::CaseInsensitive
     }
 
     fn matches_suffix(&self, name: &str) -> bool {
@@ -221,6 +254,19 @@ impl UnpackNode {
     }
 }
 
+fn compute_node_tags(formats: &[Arc<dyn ArchiveFormat>], opts: &ArchiveParseOpts) -> (u64, u64) {
+    let mut content = NodeKey::ROOT_SEED;
+    for f in formats {
+        content = content.derive_bytes(f.id().as_bytes()).derive(f.options_tag(opts));
+    }
+    let grace_ns = opts.solid_order_grace.as_nanos();
+    let toc_cache = content
+        .derive(opts.memory_limit_bytes)
+        .derive(grace_ns as u64)
+        .derive((grace_ns >> 64) as u64);
+    (content.as_u64(), toc_cache.as_u64())
+}
+
 fn join_remaining<'a>(iter: impl Iterator<Item = &'a str>) -> VfsResult<VfsPath> {
     let mut rest = VfsPath::root();
     for seg in iter {
@@ -247,7 +293,6 @@ struct ResolvedArchive {
     archive_meta: NodeMeta,
     archive_plan: BlobPlan,
     archive_size: u64,
-    options_tag: u64,
     toc: Arc<dyn ArchiveToc>,
     inner_path: VfsPath,
 }
@@ -257,7 +302,7 @@ async fn load_toc_for_blob(
     ctx: &IoCtx,
     archive_meta: &NodeMeta,
     archive_plan: &BlobPlan,
-) -> VfsResult<(u64, u64, Arc<dyn ArchiveToc>)> {
+) -> VfsResult<(u64, Arc<dyn ArchiveToc>)> {
     let fp = archive_meta.blob_fingerprint().ok_or_else(|| {
         VfsError::new(
             VfsErrorKind::NotADirectory,
@@ -268,6 +313,17 @@ async fn load_toc_for_blob(
         .blob_size()
         .ok_or_else(|| VfsError::corrupt_archive("unpack requires known archive size"))?;
 
+    // Check TOC cache BEFORE probing the archive header (avoids redundant 32-byte reads on
+    // hot outer archives and avoids re-decompressing solid outer archives when resolving paths
+    // inside nested archives!).
+    let cache_key = TocCacheKey {
+        fingerprint: fp,
+        options_tag: node.toc_cache_tag,
+    };
+    if let Some(cached) = node.pool.get_toc(cache_key) {
+        return Ok((archive_size, cached));
+    }
+
     let header = probe_header(archive_plan, ctx, Some(archive_size)).await?;
     let format = node
         .select_format(&archive_meta.canonical_name, &header)
@@ -277,14 +333,6 @@ async fn load_toc_for_blob(
                 archive_meta.canonical_name
             ))
         })?;
-    let options_tag = format.options_tag(&node.parse_opts);
-    let cache_key = TocCacheKey {
-        fingerprint: fp,
-        options_tag,
-    };
-    if let Some(cached) = node.pool.get_toc(cache_key) {
-        return Ok((archive_size, options_tag, cached));
-    }
 
     let toc = format
         .parse_toc(
@@ -300,7 +348,7 @@ async fn load_toc_for_blob(
         )
         .await?;
     node.pool.insert_toc(cache_key, Arc::clone(&toc));
-    Ok((archive_size, options_tag, toc))
+    Ok((archive_size, toc))
 }
 
 /// Resolves an initial `(archive_path, inner_path)` and descends through any nested archives
@@ -316,24 +364,37 @@ async fn resolve_archive_chain(
         .upstream
         .open_read(ctx, first_archive.as_ref())
         .await?;
-    let (mut cur_size, mut cur_opts_tag, mut cur_toc) =
-        load_toc_for_blob(node, ctx, &cur_meta, &cur_plan).await?;
+    let (mut cur_size, mut cur_toc) = load_toc_for_blob(node, ctx, &cur_meta, &cur_plan).await?;
     let mut rem = first_inner;
 
     if node.recursive {
+        let ci = node.is_case_insensitive();
         let mut depth = 0usize;
         while !rem.is_root() {
             let next_split = match node.detect_mode {
-                DetectMode::Suffix => node
-                    .split_first_suffix(rem.as_ref())
-                    .filter(|(cand, _)| cur_toc.tree().entries.contains_key(cand)),
+                DetectMode::Suffix => node.split_first_suffix(rem.as_ref()).and_then(
+                    |(cand, rest)| {
+                        cur_toc
+                            .tree()
+                            .get_entry(&cand, ci)
+                            .map(|rec| (rec.clone(), rest))
+                    },
+                ),
                 DetectMode::Magic => {
-                    find_magic_nested_split(node, ctx, &cur_toc, &cur_plan, cur_size, rem.as_ref())
-                        .await?
+                    find_magic_nested_split(
+                        node,
+                        ctx,
+                        &cur_toc,
+                        &cur_plan,
+                        cur_size,
+                        rem.as_ref(),
+                        ci,
+                    )
+                    .await?
                 }
             };
 
-            let Some((nested_entry_path, nested_rem)) = next_split else {
+            let Some((rec, nested_rem)) = next_split else {
                 break;
             };
             if nested_rem.is_root() && stop_at_nested_root {
@@ -347,7 +408,7 @@ async fn resolve_archive_chain(
                 ));
             }
 
-            let rec = cur_toc.tree().entries[&nested_entry_path].clone();
+            let nested_entry_path = &rec.path;
             let next_plan = Arc::clone(&cur_toc)
                 .open_entry(&rec, cur_plan.clone(), cur_size, ctx)
                 .await?;
@@ -363,18 +424,17 @@ async fn resolve_archive_chain(
                         size: Some(rec.size),
                         transform_hash: base_th,
                     }
-                    .with_transform_tag(cur_opts_tag),
+                    .with_transform_tag(node.content_tag),
                 ),
                 timestamps: rec.timestamps,
                 readonly_attr: true,
             };
 
-            let (next_size, next_opts_tag, next_toc) =
+            let (next_size, next_toc) =
                 load_toc_for_blob(node, ctx, &next_meta, &next_plan).await?;
             cur_meta = next_meta;
             cur_plan = next_plan;
             cur_size = next_size;
-            cur_opts_tag = next_opts_tag;
             cur_toc = next_toc;
             rem = nested_rem;
         }
@@ -384,7 +444,6 @@ async fn resolve_archive_chain(
         archive_meta: cur_meta,
         archive_plan: cur_plan,
         archive_size: cur_size,
-        options_tag: cur_opts_tag,
         toc: cur_toc,
         inner_path: rem,
     })
@@ -397,18 +456,19 @@ async fn find_magic_nested_split(
     archive_plan: &BlobPlan,
     archive_size: u64,
     rem: VfsPathRef<'_>,
-) -> VfsResult<Option<(VfsPath, VfsPath)>> {
+    case_insensitive: bool,
+) -> VfsResult<Option<(ArchiveEntryMeta, VfsPath)>> {
     let mut prefix = VfsPath::root();
     let mut iter = rem.segments();
     while let Some(seg) = iter.next() {
         prefix = prefix.join_segment(seg)?;
-        if let Some(rec) = toc.tree().entries.get(&prefix) {
+        if let Some(rec) = toc.tree().get_entry(&prefix, case_insensitive) {
             let entry_plan = Arc::clone(toc)
                 .open_entry(rec, archive_plan.clone(), archive_size, ctx)
                 .await?;
             let hdr = probe_header(&entry_plan, ctx, Some(rec.size)).await?;
             return if node.matches_any_magic(&hdr) {
-                Ok(Some((prefix, join_remaining(iter)?)))
+                Ok(Some((rec.clone(), join_remaining(iter)?)))
             } else {
                 Ok(None)
             };
@@ -462,7 +522,7 @@ fn entry_meta_to_node_meta(
                 size: Some(rec.size),
                 transform_hash: base_th,
             }
-            .with_transform_tag(resolved.options_tag),
+            .with_transform_tag(node.content_tag),
         )
     };
     NodeMeta {
@@ -692,14 +752,15 @@ async fn lookup_inside_resolved(
     resolved: &ResolvedArchive,
 ) -> VfsResult<NodeMeta> {
     let inner = &resolved.inner_path;
+    let ci = node.is_case_insensitive();
     let tree = resolved.toc.tree();
-    if let Some(rec) = tree.entries.get(inner) {
+    if let Some(rec) = tree.get_entry(inner, ci) {
         let as_tree = is_nested_entry_archive(node, ctx, resolved, rec).await;
         return Ok(entry_meta_to_node_meta(node, resolved, rec, as_tree));
     }
-    if tree.dirs.contains_key(inner) {
-        let name: Arc<str> = Arc::from(inner.as_ref().file_name().unwrap_or(""));
-        return Ok(dir_node_meta(node, resolved, inner.as_ref(), name));
+    if let Some((canonical_dir, _)) = tree.get_dir(inner, ci) {
+        let name: Arc<str> = Arc::from(canonical_dir.as_ref().file_name().unwrap_or(""));
+        return Ok(dir_node_meta(node, resolved, canonical_dir.as_ref(), name));
     }
     Err(VfsError::not_found(format!(
         "entry not found in archive: {inner}"
@@ -713,9 +774,10 @@ async fn list_inside_resolved(
     limit: Option<usize>,
 ) -> VfsResult<Vec<NodeMeta>> {
     let inner = &resolved.inner_path;
+    let ci = node.is_case_insensitive();
     let tree = resolved.toc.tree();
-    let Some(children) = tree.dirs.get(inner) else {
-        if tree.entries.contains_key(inner) {
+    let Some((canonical_dir, children)) = tree.get_dir(inner, ci) else {
+        if tree.get_entry(inner, ci).is_some() {
             return Err(VfsError::new(
                 VfsErrorKind::NotADirectory,
                 format!("archive entry is a file, not a directory: {inner}"),
@@ -732,7 +794,7 @@ async fn list_inside_resolved(
             break;
         }
         ctx.cancel.check()?;
-        let child_p = inner.join_segment(name)?;
+        let child_p = canonical_dir.join_segment(name)?;
         if is_dir {
             out.push(dir_node_meta(node, resolved, child_p.as_ref(), Arc::clone(name)));
         } else {
@@ -756,9 +818,10 @@ async fn open_inside_resolved(
             "nested archive root is projected as a directory",
         ));
     }
+    let ci = node.is_case_insensitive();
     let tree = resolved.toc.tree();
-    let Some(rec) = tree.entries.get(inner) else {
-        if tree.dirs.contains_key(inner) {
+    let Some(rec) = tree.get_entry(inner, ci) else {
+        if tree.get_dir(inner, ci).is_some() {
             return Err(VfsError::new(
                 VfsErrorKind::IsADirectory,
                 format!("archive path is a directory: {inner}"),

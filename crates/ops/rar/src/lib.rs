@@ -19,7 +19,7 @@ use anymount_archive::{
 };
 use anymount_core::{
     BlobFingerprint, BlobPlan, BlobReader, Bytes, CancelToken, IoCtx, LogicalRange, MaybeAsync,
-    NodeKey, Timestamp, Timestamps, VfsError, VfsErrorKind, VfsResult,
+    NodeKey, ReadIntoOut, Timestamp, Timestamps, VfsError, VfsErrorKind, VfsResult,
 };
 use path_charset::{CharsetDetector, CharsetPolicy, RawPath, resolve_paths};
 use rars::{
@@ -191,7 +191,99 @@ fn open_rar_solid_stream(toc: Arc<RarToc>, ctx: &IoCtx) -> VfsResult<RarStreamRe
     Ok(RarStreamReader::Solid(reader))
 }
 
+fn open_rar_member_stream(
+    toc: &RarToc,
+    member_index: usize,
+    ctx: &IoCtx,
+) -> VfsResult<(u64, RarStreamReader)> {
+    // `rars::Archive::open_member` cancels via `Drop` on `MemberReader`
+    // and explicitly rejects `.with_cancellation(...)`.
+    let mut opts = ArchiveReadOptions::with_optional_password(toc.password.as_deref());
+    opts.rar50_dictionary_size_limit = Some(toc.max_dictionary_bytes);
+    toc.archive
+        .open_member(member_index, opts)
+        .map(|r| (0, RarStreamReader::Member(r)))
+        .map_err(|e| {
+            if ctx.cancel.is_cancelled() {
+                VfsError::cancelled()
+            } else {
+                map_rar_err(e)
+            }
+        })
+}
+
+fn prepare_rar_reader(r: &mut RarStreamReader, ctx: &IoCtx) {
+    if let RarStreamReader::Solid(sr) = r {
+        sr.set_request_cancel(ctx.cancel.clone());
+    }
+}
+
+impl RarEntryReader {
+    fn target_key(&self) -> DecodedEntryKey {
+        DecodedEntryKey {
+            fingerprint: self.toc.fingerprint,
+            entry_index: self.member_index,
+        }
+    }
+
+    fn single_segment(member_index: usize, file_size: u64) -> [SolidStreamSegment; 1] {
+        [SolidStreamSegment {
+            entry_index: member_index,
+            stream_offset: 0,
+            size: file_size,
+            cacheable: true,
+        }]
+    }
+}
+
 impl BlobReader for RarEntryReader {
+    fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
+        ctx.cancel.check()?;
+        if dst.is_empty() || offset >= self.file_size {
+            return Ok(ReadIntoOut::Filled(0));
+        }
+
+        if let Some(cached) = self.toc.decode_pool.get(self.target_key()) {
+            let slice = slice_bytes(&cached, offset, dst.len());
+            dst[..slice.len()].copy_from_slice(&slice);
+            return Ok(ReadIntoOut::Filled(slice.len()));
+        }
+
+        let n = if self.toc.is_solid
+            && let Some(seg_idx) = self.solid_segment_index
+        {
+            self.toc.streams.read_entry_into(
+                0,
+                &self.toc.solid_segments,
+                seg_idx,
+                offset,
+                dst,
+                0,
+                &self.toc.decode_pool,
+                self.toc.fingerprint,
+                ctx,
+                || open_rar_solid_stream(Arc::clone(&self.toc), ctx).map(|r| (0, r)),
+                |r| prepare_rar_reader(r, ctx),
+            )?
+        } else {
+            let single_seg = Self::single_segment(self.member_index, self.file_size);
+            self.toc.streams.read_entry_into(
+                self.member_index as u64,
+                &single_seg,
+                0,
+                offset,
+                dst,
+                0,
+                &self.toc.decode_pool,
+                self.toc.fingerprint,
+                ctx,
+                || open_rar_member_stream(&self.toc, self.member_index, ctx),
+                |_| {},
+            )?
+        };
+        Ok(ReadIntoOut::Filled(n))
+    }
+
     fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
@@ -200,11 +292,7 @@ impl BlobReader for RarEntryReader {
             return MaybeAsync::ready(Ok(Bytes::new()));
         }
 
-        let target_key = DecodedEntryKey {
-            fingerprint: self.toc.fingerprint,
-            entry_index: self.member_index,
-        };
-        if let Some(cached) = self.toc.decode_pool.get(target_key) {
+        if let Some(cached) = self.toc.decode_pool.get(self.target_key()) {
             return MaybeAsync::ready(Ok(slice_bytes(&cached, offset, len)));
         }
 
@@ -217,10 +305,6 @@ impl BlobReader for RarEntryReader {
         MaybeAsync::pending(async move {
             blocking::unblock(move || {
                 ctx.cancel.check()?;
-                if let Some(cached) = toc.decode_pool.get(target_key) {
-                    return Ok(slice_bytes(&cached, offset, len));
-                }
-
                 if toc.is_solid
                     && let Some(seg_idx) = solid_seg_idx
                 {
@@ -230,50 +314,27 @@ impl BlobReader for RarEntryReader {
                         seg_idx,
                         offset,
                         len,
+                        0,
                         &toc.decode_pool,
                         toc.fingerprint,
                         &ctx,
-                        || open_rar_solid_stream(Arc::clone(&toc), &ctx),
-                        |r| {
-                            if let RarStreamReader::Solid(sr) = r {
-                                sr.set_request_cancel(ctx.cancel.clone());
-                            }
-                        },
+                        || open_rar_solid_stream(Arc::clone(&toc), &ctx).map(|r| (0, r)),
+                        |r| prepare_rar_reader(r, &ctx),
                     );
                 }
 
-                let single_seg = [SolidStreamSegment {
-                    entry_index: target_index,
-                    stream_offset: 0,
-                    size: file_size,
-                    cacheable: true,
-                }];
+                let single_seg = Self::single_segment(target_index, file_size);
                 toc.streams.read_entry_window(
                     target_index as u64,
                     &single_seg,
                     0,
                     offset,
                     len,
+                    0,
                     &toc.decode_pool,
                     toc.fingerprint,
                     &ctx,
-                    || {
-                        // `rars::Archive::open_member` cancels via `Drop` on `MemberReader`
-                        // and explicitly rejects `.with_cancellation(...)`.
-                        let mut opts =
-                            ArchiveReadOptions::with_optional_password(toc.password.as_deref());
-                        opts.rar50_dictionary_size_limit = Some(toc.max_dictionary_bytes);
-                        toc.archive
-                            .open_member(target_index, opts)
-                            .map(RarStreamReader::Member)
-                            .map_err(|e| {
-                                if ctx.cancel.is_cancelled() {
-                                    VfsError::cancelled()
-                                } else {
-                                    map_rar_err(e)
-                                }
-                            })
-                    },
+                    || open_rar_member_stream(&toc, target_index, &ctx),
                     |_| {},
                 )
             })
@@ -367,6 +428,7 @@ fn parse_rar_toc(
     encoding_policy: CharsetPolicy,
     detector: &dyn CharsetDetector,
     max_dictionary_bytes: u64,
+    solid_order_grace: std::time::Duration,
     decode_pool: Arc<DecodedEntryCache>,
     fallback_ts: Timestamps,
 ) -> VfsResult<RarToc> {
@@ -503,7 +565,7 @@ fn parse_rar_toc(
         archive: Arc::new(archive),
         is_solid,
         solid_segments,
-        streams: SolidStreamPool::new(MAX_LIVE_RAR_STREAMS),
+        streams: SolidStreamPool::with_order_grace(MAX_LIVE_RAR_STREAMS, solid_order_grace),
         tree,
         records,
         password,
@@ -562,6 +624,7 @@ impl ArchiveFormat for RarFormat {
         let encoding = opts.encoding;
         let detector = Arc::clone(&opts.detector);
         let max_dictionary_bytes = opts.memory_limit_bytes;
+        let solid_order_grace = opts.solid_order_grace;
         let decode_pool = Arc::clone(&opts.decode_pool);
         let ctx = ctx.clone();
 
@@ -579,6 +642,7 @@ impl ArchiveFormat for RarFormat {
                     encoding,
                     detector.as_ref(),
                     max_dictionary_bytes,
+                    solid_order_grace,
                     decode_pool,
                     input.timestamps,
                 )

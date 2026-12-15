@@ -2,7 +2,7 @@
 //! and [`DuplicateEntryPolicy`] uniformly across all archive formats.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anymount_core::{Timestamps, VfsError, VfsPath, VfsPathRef, VfsResult};
 
@@ -55,17 +55,83 @@ pub struct ArchiveEntryMeta {
     pub timestamps: Timestamps,
 }
 
+/// Lazily populated lowercase path index for `CaseInsensitive` lookups.
+#[derive(Debug, Clone)]
+struct CaseFoldIndex {
+    /// Folded lowercase `VfsPath::as_str()` -> canonical `VfsPath` in [`ArchiveTree::entries`].
+    entries: HashMap<String, VfsPath>,
+    /// Folded lowercase `VfsPath::as_str()` -> canonical `VfsPath` in [`ArchiveTree::dirs`].
+    dirs: HashMap<String, VfsPath>,
+}
+
 /// Normalized virtual directory tree built from any archive container.
 #[derive(Debug, Clone)]
 pub struct ArchiveTree {
     pub entries: BTreeMap<VfsPath, ArchiveEntryMeta>,
     /// Implicit + explicit directory children map (`dir_path -> [(child_name, is_dir)]`).
     pub dirs: HashMap<VfsPath, BTreeMap<Arc<str>, bool>>,
+    case_index: OnceLock<CaseFoldIndex>,
 }
 
 impl ArchiveTree {
     pub fn approx_bytes(&self) -> usize {
         self.entries.len() * 160 + self.dirs.len() * 64 + 256
+    }
+
+    fn case_index(&self) -> &CaseFoldIndex {
+        self.case_index.get_or_init(|| {
+            // `self.entries` is a `BTreeMap`, so iterating in key order deterministically chooses
+            // the lexicographically first canonical path if an archive contains case-colliding
+            // entries (e.g. `Foo.txt` and `foo.txt`).
+            let mut entries = HashMap::with_capacity(self.entries.len());
+            for path in self.entries.keys() {
+                entries
+                    .entry(path.as_ref().as_str().to_lowercase())
+                    .or_insert_with(|| path.clone());
+            }
+
+            let mut dir_keys: Vec<&VfsPath> = self.dirs.keys().collect();
+            dir_keys.sort();
+            let mut dirs = HashMap::with_capacity(dir_keys.len());
+            for path in dir_keys {
+                dirs.entry(path.as_ref().as_str().to_lowercase())
+                    .or_insert_with(|| path.clone());
+            }
+
+            CaseFoldIndex { entries, dirs }
+        })
+    }
+
+    /// Resolves a file entry by exact match first, falling back to lowercase-folded lookup only
+    /// when `case_insensitive` is `true`.
+    pub fn get_entry(&self, path: &VfsPath, case_insensitive: bool) -> Option<&ArchiveEntryMeta> {
+        if let Some(rec) = self.entries.get(path) {
+            return Some(rec);
+        }
+        if !case_insensitive {
+            return None;
+        }
+        let folded = path.as_ref().as_str().to_lowercase();
+        let canonical = self.case_index().entries.get(&folded)?;
+        self.entries.get(canonical)
+    }
+
+    /// Resolves a directory by exact match first, falling back to lowercase-folded lookup only
+    /// when `case_insensitive` is `true`. Returns the canonical directory path and its children.
+    pub fn get_dir(
+        &self,
+        path: &VfsPath,
+        case_insensitive: bool,
+    ) -> Option<(&VfsPath, &BTreeMap<Arc<str>, bool>)> {
+        if let Some(pair) = self.dirs.get_key_value(path) {
+            return Some(pair);
+        }
+        if !case_insensitive {
+            return None;
+        }
+        let folded = path.as_ref().as_str().to_lowercase();
+        let canonical = self.case_index().dirs.get(&folded)?;
+        self.dirs.get_key_value(canonical)
     }
 }
 
@@ -190,6 +256,7 @@ impl ArchiveTreeBuilder {
         ArchiveTree {
             entries: self.entries,
             dirs: self.dirs,
+            case_index: OnceLock::new(),
         }
     }
 }

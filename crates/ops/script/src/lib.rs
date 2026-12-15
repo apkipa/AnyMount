@@ -118,11 +118,14 @@ impl ArchiveFormat for ScriptFormat {
         ctx: &IoCtx,
     ) -> MaybeAsync<VfsResult<Arc<dyn ArchiveToc>>> {
         let ast = Arc::clone(&self.ast);
+        let script_hash = self.script_hash;
         let max_ops = self.max_ops;
         let dup = opts.duplicate_policy;
+        let decode_pool = Arc::clone(&opts.decode_pool);
         let ctx = ctx.clone();
         let archive_name = input.name.to_string();
         let archive_size = input.size;
+        let fingerprint = input.fingerprint;
         let plan = input.plan;
         let fallback_ts = input.timestamps;
 
@@ -171,7 +174,7 @@ impl ArchiveFormat for ScriptFormat {
                         )
                     })?
                     .into_inner();
-                Ok(inner.finish())
+                Ok(inner.finish(fingerprint, script_hash, decode_pool))
             })
             .await?;
             Ok(Arc::new(toc) as Arc<dyn ArchiveToc>)
@@ -184,7 +187,8 @@ mod graph_binding {
     use std::path::PathBuf;
 
     use anymount_archive::{
-        ArchivePool, DEFAULT_TOC_BUDGET, UnpackNode, duplicate_entry_param_descriptor,
+        ArchivePool, DEFAULT_DECODE_BUDGET, DEFAULT_TOC_BUDGET, UnpackNode,
+        duplicate_entry_param_descriptor,
     };
     use anymount_graph::{
         GraphError, GraphRegistry, NodeCategory, NodeDescriptor, NodeWiring, ParamDescriptor,
@@ -208,6 +212,8 @@ mod graph_binding {
         #[serde(default)]
         toc_budget: Option<String>,
         #[serde(default)]
+        decode_budget: Option<String>,
+        #[serde(default)]
         max_ops: Option<u64>,
         #[serde(default)]
         duplicate_entry: DuplicateEntryPolicy,
@@ -225,12 +231,19 @@ mod graph_binding {
                             "unpack_script.suffix must not be empty",
                         ));
                     }
-                    let budget = match p.toc_budget.as_deref() {
+                    let toc_budget = match p.toc_budget.as_deref() {
                         Some(s) => {
                             parse_byte_size(s).map_err(|d| GraphError::invalid_param(id, d))?
                                 as usize
                         }
                         None => DEFAULT_TOC_BUDGET,
+                    };
+                    let decode_budget = match p.decode_budget.as_deref() {
+                        Some(s) => {
+                            parse_byte_size(s).map_err(|d| GraphError::invalid_param(id, d))?
+                                as usize
+                        }
+                        None => DEFAULT_DECODE_BUDGET,
                     };
                     let src = match (&p.script, &p.script_file) {
                         (Some(s), None) => s.clone(),
@@ -257,12 +270,12 @@ mod graph_binding {
                         .map_err(|e| GraphError::invalid_param(id, e.to_string()))?
                         .with_max_ops(p.max_ops.unwrap_or(DEFAULT_MAX_SCRIPT_OPS));
                     let wiring = NodeWiring::single(&p.input);
-                    Ok((wiring, (p, format, budget)))
+                    Ok((wiring, (p, format, toc_budget, decode_budget)))
                 },
-                |ctx, (p, format, budget)| {
-                    let toc_pool = ctx
-                        .registry
-                        .get_or_init_observable(ctx.node_id, || ArchivePool::new(budget, 0));
+                |ctx, (p, format, toc_budget, decode_budget)| {
+                    let toc_pool = ctx.registry.get_or_init_observable(ctx.node_id, || {
+                        ArchivePool::new(toc_budget, decode_budget)
+                    });
                     let node = UnpackNode::new(
                         ctx.input(&p.input)?,
                         vec![Arc::new(format) as Arc<dyn ArchiveFormat>],
@@ -297,6 +310,9 @@ mod graph_binding {
                     ParamDescriptor::byte_size("toc_budget", "TOC budget")
                         .default_str("64 MiB")
                         .placeholder("64 MiB"),
+                    ParamDescriptor::byte_size("decode_budget", "Decode / seek budget")
+                        .default_str("128 MiB")
+                        .placeholder("128 MiB"),
                     ParamDescriptor::integer("max_ops", "Max operations")
                         .default_int(DEFAULT_MAX_SCRIPT_OPS as i64)
                         .placeholder("5000000"),

@@ -7,8 +7,8 @@ use anymount_graph::{GraphRegistry, LogicalGraph, StatefulRegistry};
 use anymount_op_7z::SevenzFormat;
 use anymount_ops::XorNode;
 use anymount_source_memfs::MemFs;
-use sevenz_rust2::encoder_options::AesEncoderOptions;
-use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password};
+use sevenz_turbo::encoder_options::{AesEncoderOptions, Lzma2Options};
+use sevenz_turbo::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password};
 
 fn build_7z(
     entries: &[(&str, &[u8])],
@@ -27,7 +27,7 @@ fn build_7z(
             .collect();
         let sources: Vec<_> = entries
             .iter()
-            .map(|(_, data)| sevenz_rust2::SourceReader::new(Cursor::new(data.to_vec())))
+            .map(|(_, data)| sevenz_turbo::SourceReader::new(Cursor::new(data.to_vec())))
             .collect();
         writer
             .push_archive_entries(sz_entries, sources)
@@ -332,5 +332,155 @@ fn large_7z_streaming_reuses_live_cursor_across_sequential_skip_and_backward_see
         let rewound = BlobExecutor::read_owned(&plan, &ctx, 123, 512).await.unwrap();
         assert_eq!(rewound, &payload[123..635]);
         assert_eq!(pool.stream_open_count(), 3);
+    });
+}
+
+#[test]
+fn nested_solid_7z_hits_toc_cache_without_reopening_outer_stream() {
+    futures_lite::future::block_on(async {
+        let inner_a: Vec<u8> = (0usize..300 * 1024)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+        let inner_b = b"second nested file inside inner.7z".repeat(100);
+        let inner_7z = build_7z(
+            &[("a.bin", &inner_a), ("sub/b.txt", &inner_b)],
+            true,
+            vec![EncoderConfiguration::new(EncoderMethod::LZMA2)],
+            false,
+        );
+        let prefix = vec![0x5Au8; 64 * 1024];
+        let outer_7z = build_7z(
+            &[("00_prefix.bin", &prefix), ("nested/inner.7z", &inner_7z)],
+            true,
+            vec![EncoderConfiguration::new(EncoderMethod::LZMA2)],
+            false,
+        );
+
+        let mem = Arc::new(MemFs::new(0x95));
+        mem.state().insert_file(p("outer.7z"), outer_7z).unwrap();
+        let pool = ArchivePool::with_default_budgets();
+        let reg = ArchiveRegistry::new().with_format(SevenzFormat::new());
+        let unpack = UnpackNode::from_registry(mem, &reg, Arc::clone(&pool), 0x96);
+        let ctx = IoCtx::default();
+
+        // First traversal parses outer + inner TOC (eagerly caching inner.7z on header probe)
+        // and reads both inner entries.
+        let list = unpack
+            .list(&ctx, p("outer.7z/nested/inner.7z"), None)
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            read_all(&unpack, &ctx, "outer.7z/nested/inner.7z/a.bin").await,
+            inner_a
+        );
+        assert_eq!(
+            read_all(&unpack, &ctx, "outer.7z/nested/inner.7z/sub/b.txt").await,
+            inner_b
+        );
+        let opens_after_first = pool.stream_open_count();
+        assert_eq!(
+            opens_after_first, 2,
+            "expected exactly 1 outer + 1 inner stream open, got {opens_after_first}"
+        );
+
+        // Repeated lookups/lists inside the nested archive must hit TOC cache with ZERO
+        // header probes and ZERO additional stream opens.
+        for _ in 0..10 {
+            let meta = unpack
+                .lookup(&ctx, p("outer.7z/nested/inner.7z/sub/b.txt"))
+                .await
+                .unwrap();
+            assert_eq!(meta.blob_size(), Some(inner_b.len() as u64));
+            let sub = unpack
+                .list(&ctx, p("outer.7z/nested/inner.7z/sub"), None)
+                .await
+                .unwrap();
+            assert_eq!(sub.len(), 1);
+        }
+        assert_eq!(pool.stream_open_count(), opens_after_first);
+        assert_eq!(pool.toc_misses(), 2);
+        assert!(pool.toc_hits() >= 20);
+    });
+}
+
+#[test]
+fn sevenz_turbo_uses_permissive_pure_rust_backends() {
+    assert_eq!(sevenz_turbo::crypto_backend(), "rustcrypto");
+    assert_eq!(sevenz_turbo::bzip2_backend(), "libbz2-rs-sys");
+}
+
+#[test]
+fn multi_run_lzma2_solid_7z_jumps_directly_to_reset_chunk_checkpoints() {
+    futures_lite::future::block_on(async {
+        let mut opts = Lzma2Options::from_level_mt(1, 2, 512 * 1024);
+        opts.set_dictionary_size(128 * 1024);
+
+        let part_a: Vec<u8> = (0usize..300 * 1024)
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 4)) & 0xFF) as u8)
+            .collect();
+        let part_mid: Vec<u8> = (0usize..1_600 * 1024)
+            .map(|i| ((i.wrapping_mul(53).wrapping_add(7) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let part_tail: Vec<u8> = (0usize..400 * 1024)
+            .map(|i| ((i.wrapping_mul(97) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+
+        let raw_7z = build_7z(
+            &[
+                ("00_head.bin", &part_a),
+                ("01_middle.bin", &part_mid),
+                ("02_tail.bin", &part_tail),
+            ],
+            true,
+            vec![opts.into()],
+            false,
+        );
+
+        let mem = Arc::new(MemFs::new(0xA1));
+        mem.state().insert_file(p("multi_run.7z"), raw_7z).unwrap();
+        // Zero decode cache so every read exercises stream/seek-jump paths directly.
+        let pool = ArchivePool::new(4 * 1024 * 1024, 0);
+        let reg = ArchiveRegistry::new().with_format(SevenzFormat::new());
+        let unpack = UnpackNode::from_registry(mem, &reg, Arc::clone(&pool), 0xA2);
+        let ctx = IoCtx::default();
+
+        // 1. Read first 64 KiB of head (parks cursor at 64 KiB, inside run 0).
+        let (_, head_plan) = unpack
+            .open_read(&ctx, p("multi_run.7z/00_head.bin"))
+            .await
+            .unwrap();
+        let head_c0 = BlobExecutor::read_owned(&head_plan, &ctx, 0, 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(head_c0.as_ref(), &part_a[..64 * 1024]);
+        assert_eq!(pool.stream_open_count(), 1);
+        assert_eq!(pool.seek_hit_count(), 0);
+
+        // 2. Jump directly to tail (~1.9 MiB into the solid block): must scan LZMA2 Reset-Chunks
+        // and jump straight to a non-zero Reset-Chunk checkpoint, leaving the 64 KiB cursor intact!
+        assert_eq!(
+            read_all(&unpack, &ctx, "multi_run.7z/02_tail.bin").await,
+            part_tail
+        );
+        assert_eq!(pool.stream_open_count(), 2);
+        assert!(
+            pool.seek_hit_count() >= 1,
+            "expected LZMA2 Reset-Chunk seek checkpoint hit, got {}",
+            pool.seek_hit_count()
+        );
+
+        // 3. Resume reading head at 64 KiB..end -> must reuse the preserved low cursor (0 new opens)!
+        let head_rest = BlobExecutor::read_owned(&head_plan, &ctx, 64 * 1024, part_a.len())
+            .await
+            .unwrap();
+        assert_eq!(head_rest.as_ref(), &part_a[64 * 1024..]);
+        assert_eq!(pool.stream_open_count(), 2);
+
+        // 4. Read middle file spanning multiple Reset-Chunks end-to-end and verify byte equality.
+        assert_eq!(
+            read_all(&unpack, &ctx, "multi_run.7z/01_middle.bin").await,
+            part_mid
+        );
     });
 }

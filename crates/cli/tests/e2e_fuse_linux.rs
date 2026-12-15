@@ -23,7 +23,7 @@ use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rars::{ArchiveVersion, Builder as RarBuilder};
-use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, SourceReader};
+use sevenz_turbo::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, SourceReader};
 use tokio::net::TcpStream;
 
 static FUSE_SEQ: AtomicU64 = AtomicU64::new(1);

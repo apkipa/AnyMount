@@ -340,9 +340,11 @@ fn start_at_mountpoint(
     let caps = root.capabilities();
     let read_only = cfg.write_protect || caps.mutability == Mutability::ReadOnly;
     let case_sensitive = caps.case_semantics == CaseSemantics::CaseSensitive;
+    let debug = cfg.debug || std::env::var_os("ANYMOUNT_DOKAN_DEBUG").is_some();
+    let mount_manager = !(cfg.current_session && is_drive_letter);
 
     let mut opt_flags = 0u32;
-    if std::env::var_os("ANYMOUNT_DOKAN_DEBUG").is_some() {
+    if debug {
         opt_flags |= DOKAN_OPTION_DEBUG | DOKAN_OPTION_STDERR;
     }
     if read_only {
@@ -351,10 +353,10 @@ fn start_at_mountpoint(
     if case_sensitive {
         opt_flags |= DOKAN_OPTION_CASE_SENSITIVE;
     }
-    if cfg.current_session && is_drive_letter {
-        opt_flags |= DOKAN_OPTION_CURRENT_SESSION;
-    } else {
+    if mount_manager {
         opt_flags |= DOKAN_OPTION_MOUNT_MANAGER;
+    } else {
+        opt_flags |= DOKAN_OPTION_CURRENT_SESSION;
     }
 
     let volume_serial = {
@@ -498,9 +500,12 @@ fn wait_volume_ready(running: &mut RunningDokany, deadline: Instant) -> VfsResul
             ));
         }
         if std::fs::metadata(&mp).is_ok_and(|m| m.is_dir()) {
+            let flags = running.state.options.options;
             info!(
                 mount_point = %running.mount_point,
                 read_only = running.state.read_only,
+                mount_manager = (flags & DOKAN_OPTION_MOUNT_MANAGER) != 0,
+                debug = (flags & DOKAN_OPTION_DEBUG) != 0,
                 "Dokany sink mounted and ready"
             );
             return Ok(());

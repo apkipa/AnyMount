@@ -1,0 +1,19 @@
+[package]
+name = "flate-seek"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe Sans-I/O seekable DEFLATE/Zlib inflate primitives with zran block-boundary checkpoints and inflateCopy fallback powered by zlib-rs"
+
+[dependencies]
+libz-rs-sys.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+
+[lints.rust]
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

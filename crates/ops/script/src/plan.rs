@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use anymount_archive::{
-    ArchiveEntryMeta, ArchiveToc, ArchiveTree, ArchiveTreeBuilder, DuplicateEntryPolicy, FlateKind,
-    FlateStreamReader,
+    ArchiveEntryMeta, ArchiveToc, ArchiveTree, ArchiveTreeBuilder, DecodedEntryCache,
+    DuplicateEntryPolicy, FlateKind, FlateStreamReader, SeekIndexKey,
 };
 use anymount_core::{
-    BlobPlan, Bytes, ExtentSegment, ExtentTable, IoCtx, LogicalRange, MaybeAsync, Timestamps,
-    VfsError, VfsPath, VfsResult, XorRepeatingKeyKernel,
+    BlobFingerprint, BlobPlan, Bytes, ExtentSegment, ExtentTable, IoCtx, LogicalRange, MaybeAsync,
+    NodeKey, Timestamps, VfsError, VfsPath, VfsResult, XorRepeatingKeyKernel,
 };
 use rhai::{Array, EvalAltResult};
 
@@ -49,6 +49,15 @@ pub(crate) enum PlanKind {
         parts: Vec<PlanKind>,
         total_len: u64,
     },
+}
+
+pub(crate) struct MaterializeCtx<'a> {
+    pub(crate) archive_plan: &'a BlobPlan,
+    pub(crate) decode_pool: &'a Arc<DecodedEntryCache>,
+    pub(crate) fingerprint: BlobFingerprint,
+    pub(crate) script_hash: u64,
+    pub(crate) entry_id: usize,
+    pub(crate) flate_seq: u64,
 }
 
 impl PlanKind {
@@ -156,10 +165,10 @@ impl PlanKind {
         }
     }
 
-    pub(crate) fn materialize(&self, archive_plan: &BlobPlan) -> VfsResult<BlobPlan> {
+    pub(crate) fn materialize(&self, mctx: &mut MaterializeCtx<'_>) -> VfsResult<BlobPlan> {
         match self {
             Self::Slice { offset, len } => {
-                archive_plan.subrange(LogicalRange::exact(*offset, *len))
+                mctx.archive_plan.subrange(LogicalRange::exact(*offset, *len))
             }
             Self::Memory(bytes) => Ok(BlobPlan::from_memory(bytes.clone())),
             Self::Sparse { len } => Ok(BlobPlan::from_extents(ExtentTable::try_new(vec![
@@ -174,19 +183,36 @@ impl PlanKind {
                 compressed_len,
                 uncompressed_size,
             } => {
-                let upstream_plan = compressed.materialize(archive_plan)?;
+                let seq = mctx.flate_seq;
+                mctx.flate_seq = mctx.flate_seq.wrapping_add(1);
+                let upstream_plan = compressed.materialize(mctx)?;
+                let stream_id = NodeKey::ROOT_SEED
+                    .derive_bytes(b"script")
+                    .derive(mctx.script_hash)
+                    .derive(mctx.entry_id as u64)
+                    .derive(seq)
+                    .as_u64();
                 Ok(BlobPlan::from_reader(
-                    Arc::new(FlateStreamReader::new(
-                        upstream_plan,
-                        *compressed_len,
-                        *kind,
-                        *uncompressed_size,
-                    )),
+                    Arc::new(
+                        FlateStreamReader::new(
+                            upstream_plan,
+                            *compressed_len,
+                            *kind,
+                            *uncompressed_size,
+                        )
+                        .with_pooled_seek_index(
+                            mctx.decode_pool,
+                            SeekIndexKey {
+                                fingerprint: mctx.fingerprint,
+                                stream_id,
+                            },
+                        ),
+                    ),
                     LogicalRange::exact(0, *uncompressed_size),
                 ))
             }
             Self::Xor { inner, key } => {
-                let base = inner.materialize(archive_plan)?;
+                let base = inner.materialize(mctx)?;
                 let kernel = Arc::new(XorRepeatingKeyKernel::try_new(Arc::clone(key))?);
                 Ok(base.with_kernel(kernel))
             }
@@ -202,7 +228,7 @@ impl PlanKind {
                         }
                         other => {
                             let len = other.logical_size();
-                            let sub = other.materialize(archive_plan)?;
+                            let sub = other.materialize(mctx)?;
                             segments.push(ExtentSegment {
                                 len,
                                 source: Some(sub),
@@ -221,6 +247,9 @@ pub(crate) struct ScriptToc {
     tree: ArchiveTree,
     plans: Vec<PlanKind>,
     approx_bytes: usize,
+    fingerprint: BlobFingerprint,
+    script_hash: u64,
+    decode_pool: Arc<DecodedEntryCache>,
 }
 
 impl ArchiveToc for ScriptToc {
@@ -245,7 +274,15 @@ impl ArchiveToc for ScriptToc {
                 entry.path
             ))));
         };
-        MaybeAsync::ready(plan_kind.materialize(&archive_plan))
+        let mut mctx = MaterializeCtx {
+            archive_plan: &archive_plan,
+            decode_pool: &self.decode_pool,
+            fingerprint: self.fingerprint,
+            script_hash: self.script_hash,
+            entry_id: entry.entry_id,
+            flate_seq: 0,
+        };
+        MaybeAsync::ready(plan_kind.materialize(&mut mctx))
     }
 }
 
@@ -309,7 +346,12 @@ impl TocCollector {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> ScriptToc {
+    pub(crate) fn finish(
+        self,
+        fingerprint: BlobFingerprint,
+        script_hash: u64,
+        decode_pool: Arc<DecodedEntryCache>,
+    ) -> ScriptToc {
         let tree = self.builder.finish();
         let plan_bytes: usize = self.plans.iter().map(PlanKind::approx_bytes).sum();
         let approx_bytes = tree.approx_bytes() + plan_bytes;
@@ -317,6 +359,9 @@ impl TocCollector {
             tree,
             plans: self.plans,
             approx_bytes,
+            fingerprint,
+            script_hash,
+            decode_pool,
         }
     }
 }

@@ -95,7 +95,7 @@ impl NameSanitizerNode {
 
     fn effective_case_fold(&self) -> bool {
         self.cfg.disambiguate_case
-            && self.upstream.capabilities().case_semantics == CaseSemantics::CaseSensitive
+            && self.upstream.capabilities().case_semantics != CaseSemantics::CaseInsensitive
     }
 
     fn map_meta(&self, mut meta: NodeMeta, display_name: Option<Arc<str>>) -> NodeMeta {

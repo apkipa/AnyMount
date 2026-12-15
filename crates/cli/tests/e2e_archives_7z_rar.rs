@@ -14,8 +14,8 @@ use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rars::{ArchiveVersion, Builder as RarBuilder};
-use sevenz_rust2::encoder_options::AesEncoderOptions;
-use sevenz_rust2::{
+use sevenz_turbo::encoder_options::AesEncoderOptions;
+use sevenz_turbo::{
     ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password, SourceReader,
 };
 use tokio::net::TcpStream;

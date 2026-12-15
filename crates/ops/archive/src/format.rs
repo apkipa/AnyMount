@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anymount_core::{BlobFingerprint, BlobPlan, IoCtx, MaybeAsync, Timestamps, VfsResult};
 use path_charset::{CharsetDetector, CharsetPolicy};
@@ -18,6 +19,7 @@ pub struct ArchiveParseOpts {
     pub detector: Arc<dyn CharsetDetector>,
     pub password: Option<Arc<str>>,
     pub memory_limit_bytes: u64,
+    pub solid_order_grace: Duration,
     pub decode_pool: Arc<DecodedEntryCache>,
 }
 
@@ -28,6 +30,7 @@ impl fmt::Debug for ArchiveParseOpts {
             .field("encoding", &self.encoding)
             .field("has_password", &self.password.is_some())
             .field("memory_limit_bytes", &self.memory_limit_bytes)
+            .field("solid_order_grace", &self.solid_order_grace)
             .finish()
     }
 }

@@ -9,15 +9,16 @@ workspace = true
 
 [features]
 default = []
-flate = ["dep:flate2"]
+flate = ["dep:flate-seek"]
 graph = ["dep:anymount-graph", "dep:serde"]
 
 [dependencies]
 anymount-core.workspace = true
 path-charset.workspace = true
 anymount-graph = { workspace = true, optional = true }
-flate2 = { workspace = true, optional = true }
+flate-seek = { workspace = true, optional = true }
 futures-lite.workspace = true
 moka.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, optional = true }
+tracing.workspace = true

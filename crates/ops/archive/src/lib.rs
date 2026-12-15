@@ -12,8 +12,13 @@
 pub const DEFAULT_TOC_BUDGET: usize = 64 * 1024 * 1024;
 pub const DEFAULT_DECODE_BUDGET: usize = 128 * 1024 * 1024;
 pub const DEFAULT_DECODE_MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
+/// Default grace window (ms) for coalescing out-of-order overlapped mid-entry reads on solid
+/// streams (covers microsecond-to-low-millisecond `CopyFileEx` / `block_cache` tile gaps without
+/// penalizing genuine random seeks).
+pub const DEFAULT_SOLID_ORDER_GRACE_MS: u64 = 3;
+pub const MAX_SOLID_ORDER_GRACE_MS: u64 = 10_000;
 pub const READ_AHEAD_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_SOLID_PREFETCH_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_SOLID_PREFETCH_BYTES: usize = 64 * 1024 * 1024;
 
 mod cache;
 #[cfg(feature = "flate")]
@@ -30,13 +35,15 @@ pub use cache::{
     hash_password_tag,
 };
 #[cfg(feature = "flate")]
-pub use flate::{FlateKind, FlateStreamReader, decompress_flate_bytes};
+pub use cache::SeekIndexKey;
+#[cfg(feature = "flate")]
+pub use flate::{DeflateSeekIndex, FlateKind, FlateStreamReader, decompress_flate_bytes};
 pub use format::{ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc};
 #[cfg(feature = "graph")]
 pub use graph_binding::{duplicate_entry_param_descriptor, register};
 pub use stream::{
     BlobPlanReadSeek, ChannelStreamReader, ChannelStreamWriter, SolidStreamPool,
-    SolidStreamSegment, slice_bytes, stream_read_window,
+    SolidStreamSegment, read_plan_blocking, slice_bytes,
 };
 pub use tree::{
     ArchiveEntryMeta, ArchiveTree, ArchiveTreeBuilder, DetectMode, DuplicateEntryPolicy,

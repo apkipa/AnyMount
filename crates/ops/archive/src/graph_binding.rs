@@ -1,6 +1,7 @@
 //! `anymount-graph` factory registration for the fused `"unpack"` operator.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use path_charset::CharsetPolicy;
 use anymount_graph::{
@@ -12,7 +13,8 @@ use serde::Deserialize;
 
 use crate::{
     ArchiveFormat, ArchivePool, ArchiveRegistry, DEFAULT_DECODE_BUDGET,
-    DEFAULT_DECODE_MEMORY_LIMIT, DEFAULT_TOC_BUDGET, DetectMode, DuplicateEntryPolicy, UnpackNode,
+    DEFAULT_DECODE_MEMORY_LIMIT, DEFAULT_SOLID_ORDER_GRACE_MS, DEFAULT_TOC_BUDGET, DetectMode,
+    DuplicateEntryPolicy, MAX_SOLID_ORDER_GRACE_MS, UnpackNode,
 };
 
 impl NodeMetrics for ArchivePool {
@@ -48,6 +50,14 @@ impl NodeMetrics for ArchivePool {
                 "Stream opens",
                 dec.stream_opens(),
             ));
+            let seek_hits = dec.seek_hits();
+            if seek_hits > 0 {
+                out.push(NodeMetric::count(
+                    "seek_hits",
+                    "Seek checkpoint hits",
+                    seek_hits,
+                ));
+            }
             if let Some(rate) = hit_rate_percent(dec_hits, dec_misses) {
                 out.push(NodeMetric::percent("decode_hit_rate", "Decode hit rate", rate));
             }
@@ -78,6 +88,10 @@ fn default_encoding() -> String {
     "auto".to_string()
 }
 
+fn default_solid_order_grace_ms() -> u64 {
+    DEFAULT_SOLID_ORDER_GRACE_MS
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnpackParams {
@@ -104,6 +118,8 @@ struct UnpackParams {
     decode_budget: Option<String>,
     #[serde(default)]
     memory_limit: Option<String>,
+    #[serde(default = "default_solid_order_grace_ms")]
+    solid_order_grace_ms: u64,
 }
 
 struct ParsedUnpack {
@@ -201,6 +217,14 @@ pub fn register(registry: &mut GraphRegistry, archives: ArchiveRegistry) {
                         as usize;
                 let memory_limit_bytes =
                     parse_opt_size(id, p.memory_limit.as_deref(), DEFAULT_DECODE_MEMORY_LIMIT)?;
+                if p.solid_order_grace_ms > MAX_SOLID_ORDER_GRACE_MS {
+                    return Err(GraphError::invalid_param(
+                        id,
+                        format!(
+                            "unpack.solid_order_grace_ms must be <= {MAX_SOLID_ORDER_GRACE_MS} ms"
+                        ),
+                    ));
+                }
 
                 let wiring = NodeWiring::single(&p.input);
                 Ok((
@@ -232,7 +256,8 @@ pub fn register(registry: &mut GraphRegistry, archives: ArchiveRegistry) {
                 .with_duplicate_policy(p.duplicate_entry)
                 .with_encoding(parsed.encoding)
                 .with_password(p.password.as_deref())
-                .with_memory_limit_bytes(parsed.memory_limit_bytes);
+                .with_memory_limit_bytes(parsed.memory_limit_bytes)
+                .with_solid_order_grace(Duration::from_millis(p.solid_order_grace_ms));
                 if let Some(sufs) = p.suffixes {
                     node = node.with_suffixes(sufs);
                 }
@@ -287,6 +312,12 @@ pub fn register(registry: &mut GraphRegistry, archives: ArchiveRegistry) {
                 ParamDescriptor::byte_size("memory_limit", "Memory limit")
                     .default_str("256 MiB")
                     .placeholder("256 MiB"),
+                ParamDescriptor::integer("solid_order_grace_ms", "Solid read coalesce grace (ms)")
+                    .default_int(DEFAULT_SOLID_ORDER_GRACE_MS as i64)
+                    .placeholder("3")
+                    .description(
+                        "Coalescing window (ms) for out-of-order overlapped reads on solid 7z/RAR streams (0 disables).",
+                    ),
                 ParamDescriptor::boolean("match_case", "Case-sensitive suffix", false),
             ]),
         );
