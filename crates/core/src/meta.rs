@@ -279,6 +279,18 @@ pub struct VolumeSpace {
     pub available_bytes: u64,
 }
 
+impl VolumeSpace {
+    /// Preserves `total_bytes` while reporting zero free/available space for read-only views.
+    #[inline]
+    pub const fn as_read_only(self) -> Self {
+        Self {
+            total_bytes: self.total_bytes,
+            free_bytes: 0,
+            available_bytes: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mutability {
     ReadOnly,

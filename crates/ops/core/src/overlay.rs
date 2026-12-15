@@ -759,7 +759,12 @@ impl FsNode for OverlayNode {
     fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
         match &self.upper {
             Some(u) => u.volume_space_hint(ctx),
-            None => MaybeAsync::ready(None),
+            None => match self.layers.first() {
+                Some(layer) => layer
+                    .volume_space_hint(ctx)
+                    .map(|opt| opt.map(VolumeSpace::as_read_only)),
+                None => MaybeAsync::ready(None),
+            },
         }
     }
 

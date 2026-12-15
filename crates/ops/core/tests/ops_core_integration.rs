@@ -479,3 +479,152 @@ fn filter_glob_and_regex_whitelist_and_blacklist() {
         .is_err()
     );
 }
+
+#[test]
+fn operators_propagate_volume_space_hint_with_read_only_and_combine_semantics() {
+    use anymount_ops::{
+        CombineNode, NameSanitizerConfig, NameSanitizerNode, ReadOnlyNode, SubRangeNode, XorNode,
+    };
+
+    futures_lite::future::block_on(async {
+        let ctx = IoCtx::default();
+        let small = Arc::new(MemFs::from_state(anymount_source_memfs::MemFsState::new(
+            1001,
+            Some(4096),
+        )));
+        let big = Arc::new(MemFs::from_state(anymount_source_memfs::MemFsState::new(
+            1002,
+            Some(16384),
+        )));
+        big.state()
+            .insert_file(VfsPath::parse_posix("/a.bin").unwrap().as_ref(), vec![0u8; 1024])
+            .unwrap();
+
+        let big_space = big.volume_space_hint(&ctx).await.unwrap();
+        assert_eq!(big_space.total_bytes, 16384);
+        assert_eq!(big_space.free_bytes, 15360);
+
+        // Read-only single-upstream operators preserve `total_bytes` and zero `free`/`available`.
+        let ro = ReadOnlyNode::new(Arc::clone(&big) as Arc<dyn FsNode>);
+        let ro_space = ro.volume_space_hint(&ctx).await.unwrap();
+        assert_eq!(ro_space.total_bytes, 16384);
+        assert_eq!(ro_space.free_bytes, 0);
+        assert_eq!(ro_space.available_bytes, 0);
+
+        let xor = XorNode::try_new(
+            Arc::clone(&big) as Arc<dyn FsNode>,
+            Arc::from([0xAAu8]),
+            10,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(xor.volume_space_hint(&ctx).await, Some(ro_space));
+
+        let sub = SubRangeNode::new(
+            Arc::clone(&big) as Arc<dyn FsNode>,
+            anymount_core::LogicalRange::exact(0, 512),
+            11,
+        );
+        assert_eq!(sub.volume_space_hint(&ctx).await, Some(ro_space));
+
+        let san = NameSanitizerNode::new(
+            Arc::clone(&big) as Arc<dyn FsNode>,
+            NameSanitizerConfig::default(),
+            12,
+        );
+        assert_eq!(san.volume_space_hint(&ctx).await, Some(ro_space));
+
+        // Read-only overlay (no upper) preserves first layer's total with 0 free.
+        let ro_overlay = OverlayNode::try_new(
+            vec![Arc::clone(&big) as Arc<dyn FsNode>],
+            None,
+            OverlayState::new(),
+            WhiteoutMode::None,
+            CasePolicy::Shadow,
+            13,
+        )
+        .unwrap();
+        assert_eq!(ro_overlay.volume_space_hint(&ctx).await, Some(ro_space));
+
+        // Combine with 1 writable branch (`/rw`) and 1 read-only branch (`/ro`) reports `/rw`'s space.
+        let comb_mixed = CombineNode::try_new(
+            vec![
+                (
+                    VfsPath::parse_posix("/rw").unwrap(),
+                    Arc::clone(&small) as Arc<dyn FsNode>,
+                    20,
+                ),
+                (
+                    VfsPath::parse_posix("/ro").unwrap(),
+                    Arc::new(ro.clone()) as Arc<dyn FsNode>,
+                    21,
+                ),
+            ],
+            22,
+        )
+        .unwrap();
+        let comb_mixed_space = comb_mixed.volume_space_hint(&ctx).await.unwrap();
+        assert_eq!(comb_mixed_space.total_bytes, 4096);
+        assert_eq!(comb_mixed_space.free_bytes, 4096);
+
+        // Combine with 2 writable branches picks the one with largest available_bytes (never double-counting).
+        let comb_two_rw = CombineNode::try_new(
+            vec![
+                (
+                    VfsPath::parse_posix("/a").unwrap(),
+                    Arc::clone(&small) as Arc<dyn FsNode>,
+                    23,
+                ),
+                (
+                    VfsPath::parse_posix("/b").unwrap(),
+                    Arc::clone(&big) as Arc<dyn FsNode>,
+                    24,
+                ),
+            ],
+            25,
+        )
+        .unwrap();
+        assert_eq!(comb_two_rw.volume_space_hint(&ctx).await, Some(big_space));
+
+        // Combine with read-only root (`/`) and writable sub-mount (`/mods`) still reports `/mods`'s space.
+        let comb_ro_root_rw_child = CombineNode::try_new(
+            vec![
+                (
+                    VfsPath::root(),
+                    Arc::new(ro.clone()) as Arc<dyn FsNode>,
+                    29,
+                ),
+                (
+                    VfsPath::parse_posix("/mods").unwrap(),
+                    Arc::clone(&small) as Arc<dyn FsNode>,
+                    30,
+                ),
+            ],
+            31,
+        )
+        .unwrap();
+        let ro_root_space = comb_ro_root_rw_child.volume_space_hint(&ctx).await.unwrap();
+        assert_eq!(ro_root_space.total_bytes, 4096);
+        assert_eq!(ro_root_space.free_bytes, 4096);
+
+        // Combine with all read-only branches picks largest total_bytes with 0 free.
+        let comb_all_ro = CombineNode::try_new(
+            vec![
+                (
+                    VfsPath::parse_posix("/a").unwrap(),
+                    Arc::new(ReadOnlyNode::new(small as Arc<dyn FsNode>)) as Arc<dyn FsNode>,
+                    26,
+                ),
+                (
+                    VfsPath::parse_posix("/b").unwrap(),
+                    Arc::new(ro) as Arc<dyn FsNode>,
+                    27,
+                ),
+            ],
+            28,
+        )
+        .unwrap();
+        assert_eq!(comb_all_ro.volume_space_hint(&ctx).await, Some(ro_space));
+    });
+}

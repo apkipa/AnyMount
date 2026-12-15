@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anymount_core::{
     BlobPlan, Capabilities, FsNode, IoCtx, LogicalRange, MaybeAsync, Mutability, NodeKey, NodeKind,
-    NodeMeta, RangeLen, VfsPathRef, VfsResult,
+    NodeMeta, RangeLen, VfsPathRef, VfsResult, VolumeSpace,
 };
 
 /// Zero-copy fixed-offset slicing operator (`LogicalRange` composition + automatic `offset_bias` shift).
@@ -101,5 +101,11 @@ impl FsNode for SubRangeNode {
                 Ok((meta, sliced))
             })
         })
+    }
+
+    fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
+        self.upstream
+            .volume_space_hint(ctx)
+            .map(|opt| opt.map(VolumeSpace::as_read_only))
     }
 }

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anymount_core::{
     BlobPlan, Capabilities, FsNode, IoCtx, MaybeAsync, Mutability, NodeMeta, VfsPathRef, VfsResult,
+    VolumeSpace,
 };
 
 /// Explicitly strips write capability from an upstream `FsNode`.
@@ -49,5 +50,11 @@ impl FsNode for ReadOnlyNode {
         path: VfsPathRef<'_>,
     ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
         self.upstream.open_read(ctx, path)
+    }
+
+    fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
+        self.upstream
+            .volume_space_hint(ctx)
+            .map(|opt| opt.map(VolumeSpace::as_read_only))
     }
 }

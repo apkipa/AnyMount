@@ -558,3 +558,45 @@ fn nt_single_syscall_junction_follow_by_default_and_obj_dont_reparse_opt_in() {
     // Clean up junction explicitly before TempDirGuard::drop so remove_dir_all doesn't delete outside_dir.
     let _ = std::fs::remove_dir(&junc_path);
 }
+
+#[test]
+fn windows_local_volume_space_hint_reports_real_ntfs_capacity() {
+    let temp = TempDirGuard::new("vol_space");
+    let ctx = IoCtx::default();
+
+    let sync_rw = LocalSource::bind(
+        LocalConfig {
+            root: temp.path().to_path_buf(),
+            scope_tag: 500,
+            writable: true,
+            block_symlinks: false,
+        },
+        SinkExecModel::SyncThreadPool,
+        None,
+    )
+    .unwrap();
+    let rw_space = sync_rw
+        .volume_space_hint(&ctx)
+        .unwrap_ready()
+        .expect("Windows NtQueryVolumeInformationFile must return real volume space");
+    assert!(rw_space.total_bytes > 0);
+    assert!(rw_space.free_bytes <= rw_space.total_bytes);
+    assert!(rw_space.available_bytes <= rw_space.total_bytes);
+
+    let async_ro = LocalSource::bind(
+        LocalConfig {
+            root: temp.path().to_path_buf(),
+            scope_tag: 501,
+            writable: false,
+            block_symlinks: false,
+        },
+        SinkExecModel::AsyncEventLoop,
+        None,
+    )
+    .unwrap();
+    let ro_space = futures_lite::future::block_on(async_ro.volume_space_hint(&ctx))
+        .expect("read-only async LocalSource must still report real total_bytes");
+    assert_eq!(ro_space.total_bytes, rw_space.total_bytes);
+    assert_eq!(ro_space.free_bytes, 0);
+    assert_eq!(ro_space.available_bytes, 0);
+}

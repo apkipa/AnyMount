@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 
 use anymount_core::{
     BasicAttrPatch, BlobReader, Bytes, IoCtx, MaybeAsync, SyncBlobReader, Timestamp, Timestamps,
-    VfsError, VfsErrorKind, VfsPathRef, VfsResult, WriteOffset,
+    VfsError, VfsErrorKind, VfsPathRef, VfsResult, VolumeSpace, WriteOffset,
 };
 use parking_lot::Mutex;
 use windows_sys::Wdk::Foundation::{NtClose, OBJECT_ATTRIBUTES};
@@ -24,15 +24,16 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF, FILE_OVERWRITE, FILE_OVERWRITE_IF,
     FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
     FILE_STANDARD_INFORMATION, FileBasicInformation, FileDispositionInformation,
-    FileDispositionInformationEx, FileEndOfFileInformation, FileIdBothDirectoryInformation,
-    FileIdInformation, FileIoCompletionNotificationInformation, FileRenameInformation,
-    FileRenameInformationEx, FileStandardInformation, NtCancelIoFileEx, NtCreateEvent,
-    NtCreateFile, NtFlushBuffersFileEx, NtQueryDirectoryFileEx, NtQueryInformationFile,
-    NtReadFile, NtSetInformationFile, NtWriteFile,
+    FileDispositionInformationEx, FileEndOfFileInformation, FileFsFullSizeInformation,
+    FileFsSizeInformation, FileIdBothDirectoryInformation, FileIdInformation,
+    FileIoCompletionNotificationInformation, FileRenameInformation, FileRenameInformationEx,
+    FileStandardInformation, NtCancelIoFileEx, NtCreateEvent, NtCreateFile, NtFlushBuffersFileEx,
+    NtQueryDirectoryFileEx, NtQueryInformationFile, NtQueryVolumeInformationFile, NtReadFile,
+    NtSetInformationFile, NtWriteFile,
 };
 use windows_sys::Wdk::System::SystemServices::{
-    FILE_END_OF_FILE_INFORMATION, FILE_IO_COMPLETION_NOTIFICATION_INFORMATION,
-    FILE_WRITE_TO_END_OF_FILE, SL_RESTART_SCAN,
+    FILE_END_OF_FILE_INFORMATION, FILE_FS_FULL_SIZE_INFORMATION, FILE_FS_SIZE_INFORMATION,
+    FILE_IO_COMPLETION_NOTIFICATION_INFORMATION, FILE_WRITE_TO_END_OF_FILE, SL_RESTART_SCAN,
 };
 use windows_sys::Wdk::System::Threading::NtWaitForSingleObject;
 use windows_sys::Win32::Foundation::{
@@ -467,6 +468,64 @@ pub(crate) fn nt_flush_buffers(handle: &OwnedNtHandle) -> VfsResult<()> {
         return Err(map_ntstatus(status, "NtFlushBuffersFileEx failed"));
     }
     Ok(())
+}
+
+/// Queries volume capacity and free space directly on an open NT handle via
+/// `NtQueryVolumeInformationFile` (`FileFsFullSizeInformation`, with `FileFsSizeInformation`
+/// fallback for filesystems that do not support quota-aware full-size queries).
+pub(crate) fn nt_query_volume_space(handle: &OwnedNtHandle) -> Option<VolumeSpace> {
+    unsafe fn query_vol<T>(handle: &OwnedNtHandle, class: i32) -> Option<T> {
+        let mut info: T = unsafe { std::mem::zeroed() };
+        let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        let status = unsafe {
+            NtQueryVolumeInformationFile(
+                handle.raw(),
+                &mut iosb,
+                (&mut info as *mut T).cast(),
+                std::mem::size_of::<T>() as u32,
+                class,
+            )
+        };
+        nt_success(status).then_some(info)
+    }
+
+    let make_space = |total: i64, free: i64, avail: i64, sectors: u32, bps: u32| {
+        let unit_bytes = u128::from(sectors) * u128::from(bps);
+        (unit_bytes > 0).then(|| {
+            let scale = |units: i64| {
+                u128::from(units.max(0) as u64)
+                    .saturating_mul(unit_bytes)
+                    .min(u128::from(u64::MAX)) as u64
+            };
+            VolumeSpace {
+                total_bytes: scale(total),
+                free_bytes: scale(free),
+                available_bytes: scale(avail),
+            }
+        })
+    };
+
+    if let Some(full) =
+        unsafe { query_vol::<FILE_FS_FULL_SIZE_INFORMATION>(handle, FileFsFullSizeInformation) }
+        && let Some(space) = make_space(
+            full.TotalAllocationUnits,
+            full.ActualAvailableAllocationUnits,
+            full.CallerAvailableAllocationUnits,
+            full.SectorsPerAllocationUnit,
+            full.BytesPerSector,
+        )
+    {
+        return Some(space);
+    }
+
+    let basic = unsafe { query_vol::<FILE_FS_SIZE_INFORMATION>(handle, FileFsSizeInformation) }?;
+    make_space(
+        basic.TotalAllocationUnits,
+        basic.AvailableAllocationUnits,
+        basic.AvailableAllocationUnits,
+        basic.SectorsPerAllocationUnit,
+        basic.BytesPerSector,
+    )
 }
 
 pub(crate) fn nt_set_basic_attrs(handle: &OwnedNtHandle, patch: BasicAttrPatch) -> VfsResult<()> {

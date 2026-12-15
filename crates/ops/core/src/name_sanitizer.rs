@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anymount_core::{
     BlobPlan, Capabilities, CaseSemantics, FsNode, IoCtx, MaybeAsync, Mutability, NodeKey,
-    NodeMeta, VfsError, VfsErrorKind, VfsPath, VfsPathRef, VfsResult,
+    NodeMeta, VfsError, VfsErrorKind, VfsPath, VfsPathRef, VfsResult, VolumeSpace,
 };
 
 pub(crate) const DEFAULT_MAX_SEGMENT_LEN: usize = 255;
@@ -762,5 +762,11 @@ impl FsNode for NameSanitizerNode {
             )));
         }
         self.execute_path_query::<OpenReadQuery>(ctx, path)
+    }
+
+    fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
+        self.upstream
+            .volume_space_hint(ctx)
+            .map(|opt| opt.map(VolumeSpace::as_read_only))
     }
 }

@@ -8,7 +8,7 @@ use std::time::Duration;
 use anymount_core::{
     BlobExecutor, BlobMeta, BlobPlan, Capabilities, CaseSemantics, FsNode, IoCtx, MaybeAsync,
     Mutability, NodeKey, NodeKind, NodeMeta, VfsError, VfsErrorKind, VfsPath, VfsPathRef,
-    VfsResult,
+    VfsResult, VolumeSpace,
 };
 use path_charset::{CharsetPolicy, CrossEntropyDetector};
 
@@ -711,6 +711,12 @@ impl FsNode for UnpackNode {
                 resolve_archive_chain(&this, &ctx, archive_path, inner_path, false).await?;
             open_inside_resolved(&this, &ctx, &resolved).await
         })
+    }
+
+    fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
+        self.upstream
+            .volume_space_hint(ctx)
+            .map(|opt| opt.map(VolumeSpace::as_read_only))
     }
 }
 

@@ -44,7 +44,8 @@ use nt_io::{
     NtIocpLeaf, NtSyncLeaf, OwnedNtHandle, nt_access_for_delete, nt_access_for_mkdir,
     nt_access_for_open, nt_delete_posix, nt_disposition_from_create, nt_flush_buffers,
     nt_list_directory, nt_open_path, nt_open_root, nt_query_basic_info, nt_query_file_id_128,
-    nt_query_standard_info, nt_rename_posix, nt_set_basic_attrs, nt_set_end_of_file,
+    nt_query_standard_info, nt_query_volume_space, nt_rename_posix, nt_set_basic_attrs,
+    nt_set_end_of_file,
 };
 
 #[cfg(any(windows, unix))]
@@ -216,6 +217,17 @@ impl LocalSource {
     {
         let this = self.clone();
         MaybeAsync::pending(blocking::unblock(move || work(&this)))
+    }
+
+    fn query_volume_space_sync(&self) -> Option<VolumeSpace> {
+        #[cfg(windows)]
+        let raw = nt_query_volume_space(&self.root_handle);
+        #[cfg(unix)]
+        let raw = unix_statvfs(&self.root_fd);
+        #[cfg(not(any(windows, unix)))]
+        let raw: Option<VolumeSpace> = None;
+
+        raw.map(|s| if self.cfg.writable { s } else { s.as_read_only() })
     }
 
     fn dispatch_path<T, F>(
@@ -726,17 +738,10 @@ impl FsNode for LocalSource {
     }
 
     fn volume_space_hint(&self, _ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
-        #[cfg(unix)]
-        {
-            if !self.is_async() {
-                MaybeAsync::ready(unix_statvfs(&self.root_fd))
-            } else {
-                self.spawn_meta(|this| unix_statvfs(&this.root_fd))
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            MaybeAsync::ready(None)
+        if !self.is_async() {
+            MaybeAsync::ready(self.query_volume_space_sync())
+        } else {
+            self.spawn_meta(Self::query_volume_space_sync)
         }
     }
 

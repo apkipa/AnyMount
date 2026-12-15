@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anymount_core::{
     BasicAttrPatch, BlobPlan, Capabilities, CaseSemantics, CreateDisposition, DeleteKind, FsNode,
     IoCtx, MaybeAsync, Mutability, MutableBlobHandle, NodeKey, NodeKind, NodeMeta, Timestamps,
-    VfsError, VfsErrorKind, VfsPath, VfsPathRef, VfsResult,
+    VfsError, VfsErrorKind, VfsPath, VfsPathRef, VfsResult, VolumeSpace,
 };
 
 #[derive(Clone)]
@@ -277,6 +277,54 @@ impl FsNode for CombineNode {
             )));
         }
         MaybeAsync::ready(Err(VfsError::not_found(format!("path not found: {path}"))))
+    }
+
+    fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
+        let mut writable = self
+            .mounts
+            .iter()
+            .filter(|m| m.node.capabilities().mutability != Mutability::ReadOnly);
+        let (all_ro, first, second) = match (writable.next(), writable.next()) {
+            (Some(a), b) => (false, a, b),
+            (None, _) => {
+                let mut all = self.mounts.iter();
+                let Some(a) = all.next() else {
+                    return MaybeAsync::ready(None);
+                };
+                (true, a, all.next())
+            }
+        };
+
+        if second.is_none() {
+            let fut = first.node.volume_space_hint(ctx);
+            return if all_ro {
+                fut.map(|opt| opt.map(VolumeSpace::as_read_only))
+            } else {
+                fut
+            };
+        }
+
+        let nodes: Vec<Arc<dyn FsNode>> = self
+            .mounts
+            .iter()
+            .filter(|m| all_ro || m.node.capabilities().mutability != Mutability::ReadOnly)
+            .map(|m| Arc::clone(&m.node))
+            .collect();
+        let ctx = ctx.clone();
+        MaybeAsync::pending(async move {
+            let mut best: Option<VolumeSpace> = None;
+            for node in nodes {
+                if let Some(raw) = node.volume_space_hint(&ctx).await {
+                    let s = if all_ro { raw.as_read_only() } else { raw };
+                    if best.is_none_or(|b| {
+                        (s.available_bytes, s.total_bytes) > (b.available_bytes, b.total_bytes)
+                    }) {
+                        best = Some(s);
+                    }
+                }
+            }
+            best
+        })
     }
 
     fn open_mutable(

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anymount_core::{
     BlobPlan, Capabilities, FsNode, InPlaceKernel, IoCtx, MaybeAsync, Mutability, NodeKey,
-    NodeKind, NodeMeta, VfsPathRef, VfsResult, XorRepeatingKeyKernel,
+    NodeKind, NodeMeta, VfsPathRef, VfsResult, VolumeSpace, XorRepeatingKeyKernel,
 };
 
 /// Repeating-key XOR operator supporting both single-Blob roots and Tree broadcasting.
@@ -136,5 +136,11 @@ impl FsNode for XorNode {
                 (meta, transformed)
             })
         })
+    }
+
+    fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
+        self.upstream
+            .volume_space_hint(ctx)
+            .map(|opt| opt.map(VolumeSpace::as_read_only))
     }
 }
