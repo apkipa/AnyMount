@@ -87,9 +87,52 @@
   let sortAsc = $state(true);
   let pickerInputEl: HTMLInputElement | null = $state(null);
   let listContainerEl: HTMLDivElement | null = $state(null);
+  let editingPath = $state(false);
+  let pathDraft = $state("");
+  let pathInputEl: HTMLInputElement | null = $state(null);
 
   export function getVisibleEntries(): LsEntry[] {
     return visibleEntries;
+  }
+
+  export function startPathEdit() {
+    if (!graph || !node) return;
+    onActivate();
+    pathDraft = path || "/";
+    editingPath = true;
+    queueMicrotask(() => {
+      pathInputEl?.focus();
+      pathInputEl?.select();
+    });
+  }
+
+  function normalizeEditablePath(raw: string, currentPath: string): string {
+    const cleaned = raw.trim().replaceAll("\\", "/");
+    if (!cleaned || cleaned === "/") return "/";
+    const isAbs = cleaned.startsWith("/");
+    const baseSegs = isAbs ? [] : currentPath.split("/").filter(Boolean);
+    for (const seg of cleaned.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        baseSegs.pop();
+      } else {
+        baseSegs.push(seg);
+      }
+    }
+    return baseSegs.length === 0 ? "/" : `/${baseSegs.join("/")}`;
+  }
+
+  function commitPathEdit() {
+    if (!editingPath) return;
+    const target = normalizeEditablePath(pathDraft, path || "/");
+    editingPath = false;
+    if (target !== (path || "/")) {
+      onNavigate(target);
+    }
+  }
+
+  function cancelPathEdit() {
+    editingPath = false;
   }
 
   $effect(() => {
@@ -122,13 +165,14 @@
     }
   });
 
-  // Clear directory quick-filter when navigating to a new folder
+  // Clear directory quick-filter & exit path edit mode when navigating to a new folder
   let prevPath = "";
   $effect(() => {
     const key = `${graph}:${node}:${path}`;
     if (key !== prevPath) {
       prevPath = key;
       quickFilter = "";
+      editingPath = false;
     }
   });
 
@@ -399,7 +443,7 @@
     </div>
   </div>
 
-  <!-- Breadcrumb & Up Navigation Bar -->
+  <!-- Editable Address Bar (Breadcrumbs <-> Direct Path Input, Ctrl+L) -->
   <div class="flex h-8 shrink-0 items-center gap-1 border-b border-border bg-muted/20 px-2 text-xs">
     <Button
       variant="ghost"
@@ -410,29 +454,84 @@
     >
       <ArrowUp class="h-3.5 w-3.5" />
     </Button>
-    <div class="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto font-mono text-[11px]">
-      {#each breadcrumbs as crumb, idx (crumb.target)}
-        {#if idx > 0}
-          <ChevronRight class="h-3 w-3 shrink-0 text-muted-foreground/60" />
-        {/if}
-        <button
-          type="button"
-          onclick={() => onNavigate(crumb.target)}
-          class={cn(
-            "inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors cursor-pointer whitespace-nowrap",
-            idx === breadcrumbs.length - 1
-              ? "font-semibold text-foreground"
-              : "text-muted-foreground hover:bg-accent hover:text-foreground",
-          )}
+    {#if editingPath}
+      <input
+        bind:this={pathInputEl}
+        bind:value={pathDraft}
+        spellcheck="false"
+        placeholder="/path/to/folder"
+        onkeydown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commitPathEdit();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            cancelPathEdit();
+          }
+        }}
+        onblur={cancelPathEdit}
+        class="h-6 min-w-0 flex-1 rounded-md border border-ring bg-background px-2 font-mono text-[11px] text-foreground outline-none ring-1 ring-ring/40"
+      />
+    {:else}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <div
+        onclick={(e) => {
+          if (e.target === e.currentTarget) startPathEdit();
+        }}
+        ondblclick={startPathEdit}
+        title="Click empty area or press Ctrl+L to edit path"
+        class={cn(
+          "group/addr flex h-6 min-w-0 flex-1 items-center gap-0.5 rounded-md border border-transparent px-1 font-mono text-[11px] transition-colors",
+          graph && node && "cursor-text hover:border-border/80 hover:bg-background/70",
+        )}
+      >
+        <div
+          onclick={(e) => {
+            if (e.target === e.currentTarget) startPathEdit();
+          }}
+          class="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto"
         >
-          {#if idx === 0}
-            <Home class="h-3 w-3" />
-          {:else}
-            {crumb.label}
-          {/if}
-        </button>
-      {/each}
-    </div>
+          {#each breadcrumbs as crumb, idx (crumb.target)}
+            {#if idx > 0}
+              <ChevronRight class="h-3 w-3 shrink-0 text-muted-foreground/60" />
+            {/if}
+            <button
+              type="button"
+              onclick={(e) => {
+                e.stopPropagation();
+                onNavigate(crumb.target);
+              }}
+              class={cn(
+                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors cursor-pointer whitespace-nowrap",
+                idx === breadcrumbs.length - 1
+                  ? "font-semibold text-foreground hover:bg-accent"
+                  : "text-muted-foreground hover:bg-accent hover:text-foreground",
+              )}
+            >
+              {#if idx === 0}
+                <Home class="h-3 w-3" />
+              {:else}
+                {crumb.label}
+              {/if}
+            </button>
+          {/each}
+        </div>
+        {#if graph && node}
+          <button
+            type="button"
+            onclick={(e) => {
+              e.stopPropagation();
+              startPathEdit();
+            }}
+            title="Edit path (Ctrl+L)"
+            class="ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground/60 opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/addr:opacity-100 focus:opacity-100 cursor-pointer"
+          >
+            <PenLine class="h-3 w-3" />
+          </button>
+        {/if}
+      </div>
+    {/if}
   </div>
 
   <!-- High-Density File Table -->

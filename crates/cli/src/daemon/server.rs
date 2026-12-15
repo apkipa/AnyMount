@@ -155,7 +155,16 @@ async fn handle_request(req: Request<Incoming>, state: Arc<DaemonState>) -> Resp
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
 
-    // WebUI entry
+    // WebUI entry & raw SVG favicon (served directly from assets/icon.svg without URI encoding)
+    if method == Method::GET && path == "/favicon.svg" {
+        const FAVICON_SVG: &[u8] = include_bytes!("../../../../assets/icon.svg");
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/svg+xml")
+            .header(header::CACHE_CONTROL, "public, max-age=86400")
+            .body(full_body(Bytes::from_static(FAVICON_SVG)))
+            .unwrap();
+    }
     if method == Method::GET && (path == "/" || path == "/index.html") {
         let accepts_gzip = req
             .headers()
@@ -547,6 +556,7 @@ fn json_ok<T: Serialize>(val: &T) -> Response<RespBody> {
                 HeaderValue::from_static("application/json; charset=utf-8"),
             )
             .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+            .header("x-anymount-daemon", HeaderValue::from_static("1"))
             .body(full_body(Bytes::from(buf)))
             .unwrap(),
         Err(e) => {

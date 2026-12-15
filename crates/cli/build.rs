@@ -8,13 +8,34 @@ use std::time::SystemTime;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
+#[cfg(windows)]
+#[path = "../app/build_ico.rs"]
+mod build_ico;
+
 fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let svg_path = manifest_dir.join("..").join("..").join("assets").join("icon.svg");
+    println!("cargo:rerun-if-changed={}", svg_path.display());
+    println!("cargo:rerun-if-changed=../app/build_ico.rs");
+    #[cfg(windows)]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+        let ico_path = out_dir.join("icon.ico");
+        build_ico::generate_ico(&svg_path, &ico_path, &[16, 20, 24, 32, 48, 256], false);
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon_with_id(ico_path.to_str().unwrap(), "1");
+        res.set_manifest(build_ico::WINDOWS_MANIFEST);
+        res.set("ProductName", "AnyMount");
+        res.set("FileDescription", "AnyMount Composable Graph VFS Engine");
+        res.compile()
+            .expect("failed to compile Windows icon resources for anymount");
+    }
+
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_WEBUI");
     if env::var_os("CARGO_FEATURE_WEBUI").is_none() {
         return;
     }
 
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let webui_dir = manifest_dir.join("..").join("..").join("webui");
     let dist_html = webui_dir.join("dist").join("index.html");
     let out_gz = PathBuf::from(env::var("OUT_DIR").unwrap()).join("webui_index.html.gz");

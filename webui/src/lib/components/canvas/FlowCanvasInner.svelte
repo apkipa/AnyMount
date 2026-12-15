@@ -12,6 +12,9 @@
     type Edge,
     type Connection,
     type NodeTypes,
+    type Viewport,
+    type OnConnectStart,
+    type OnConnectEnd,
   } from "@xyflow/svelte";
   import {
     ArrowLeft,
@@ -52,6 +55,7 @@
     summarizeNodeParams,
     summarizeSinkParams,
     wouldCreateCycleInNodes,
+    type PendingLink,
   } from "$lib/schema";
   import { cn } from "$lib/utils";
 
@@ -63,8 +67,7 @@
     sinksRuntime: SinkRuntime[];
     exclusiveNodes: Record<string, string>;
     nodeWritableMap: Record<string, boolean>;
-    errorNode: string | null;
-    errorText: string | null;
+    highlightedIssueIds: Set<string>;
     selectedId: string | null;
     dark: boolean;
     busy: boolean;
@@ -84,7 +87,12 @@
     onDeleteItems: (nodeFlowIds: string[], edges: Edge[]) => void;
     onDuplicateItems: (nodeFlowIds: string[]) => void;
     onLayoutChange: (positions: Record<string, NodePos>) => void;
-    onAddKind: (kind: string, position: NodePos, subgraphDefId?: string) => void;
+    onAddKind: (
+      kind: string,
+      position: NodePos,
+      subgraphDefId?: string,
+      linkFrom?: PendingLink,
+    ) => void;
     onStartSink: (sinkId: string) => void;
     onStopSink: (sinkId: string) => void;
     onEnterSubgraph: (subgraphId: string) => void;
@@ -109,8 +117,7 @@
     sinksRuntime,
     exclusiveNodes,
     nodeWritableMap,
-    errorNode,
-    errorText,
+    highlightedIssueIds,
     selectedId,
     dark,
     busy,
@@ -142,7 +149,7 @@
     onRedo,
   }: Props = $props();
 
-  const { fitView, screenToFlowPosition } = useSvelteFlow();
+  const { fitView, screenToFlowPosition, getViewport, setViewport } = useSvelteFlow();
   const FIT_OPTS = { padding: 0.24, maxZoom: 1.02 } as const;
   const fitCanvas = (duration = 200) => fitView({ ...FIT_OPTS, duration });
   const nodeTypes: NodeTypes = {
@@ -156,12 +163,19 @@
   let nodes = $state.raw<Node[]>([]);
   let edges = $state.raw<Edge[]>([]);
   let isDragging = false;
+  let dragStartPos = new Map<string, NodePos>();
   let quickAddOpen = $state(false);
   let quickAddScreen = $state({ x: 240, y: 180 });
   let quickAddFlow = $state<NodePos>({ x: 180, y: 120 });
+  let quickAddLink = $state<PendingLink | null>(null);
+  let quickAddOpenedAt = 0;
+  let quickAddEl: HTMLDivElement | null = $state(null);
   let quickSearch = $state("");
+  let quickHighlightIdx = $state(0);
   let quickInputEl: HTMLInputElement | null = $state(null);
+  let connectStartPt: { x: number; y: number } | null = null;
   let lastScopeKey = "";
+  const savedViewports = new Map<string, Viewport>();
   let lastAppliedSelectedId: string | null | undefined = undefined;
   let ctxMenu = $state<{ open: boolean; x: number; y: number; items: ContextMenuItem[] }>({
     open: false,
@@ -213,6 +227,45 @@
     return { x: Math.round(pos.x - 105), y: Math.round(pos.y - 34) };
   }
 
+  export function focusNode(flowId: string) {
+    setTimeout(() => {
+      fitView({ nodes: [{ id: flowId }], duration: 240, padding: 0.65, maxZoom: 1.15 });
+    }, 30);
+  }
+
+  function initialViewportForNodes(nodeList: Node[]): Viewport {
+    if (nodeList.length === 0 || !containerEl) {
+      return { x: 0, y: 0, zoom: 1 };
+    }
+    const rect = containerEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return { x: 0, y: 0, zoom: 1 };
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const n of nodeList) {
+      const w = n.measured?.width ?? (n.type === "sink" ? 270 : 220);
+      const h = n.measured?.height ?? 86;
+      if (n.position.x < minX) minX = n.position.x;
+      if (n.position.y < minY) minY = n.position.y;
+      if (n.position.x + w > maxX) maxX = n.position.x + w;
+      if (n.position.y + h > maxY) maxY = n.position.y + h;
+    }
+    const graphW = maxX - minX;
+    const graphH = maxY - minY;
+    const x =
+      graphW > rect.width - 120
+        ? Math.round(60 - minX)
+        : Math.round(rect.width / 2 - (minX + maxX) / 2);
+    const y =
+      graphH > rect.height - 120
+        ? Math.round(60 - minY)
+        : Math.round(rect.height / 2 - (minY + maxY) / 2);
+    return { x, y, zoom: 1 };
+  }
+
   // Reconcile SvelteFlow nodes & edges cleanly without nuking live positions/measured dimensions.
   $effect(() => {
     const currentGraphName = graphName;
@@ -222,8 +275,7 @@
     const currentSinks = sinksRuntime;
     const currentExcl = exclusiveNodes;
     const currentWritable = nodeWritableMap;
-    const currentErrNode = errorNode;
-    const currentErrText = errorText;
+    const currentHighlighted = highlightedIssueIds;
     const currentSelected = selectedId;
     const currentBusy = busy;
 
@@ -250,11 +302,17 @@
     const runtimeById = new Map(currentSinks.map((s) => [s.id, s]));
 
     const nextNodes: Node[] = [];
+    const resolvePos = (id: string, prev: Node | undefined, fallback: NodePos): NodePos => {
+      const saved = scopeUi[id];
+      if (saved) return { x: saved.x, y: saved.y };
+      if (prev) return prev.position;
+      const auto = computedFallback[id] ?? fallback;
+      return { x: auto.x, y: auto.y };
+    };
 
     // Virtual Inputs boundary node inside a Subgraph
     if (currentSgDef) {
       const prevIn = switchedScope ? undefined : existingById.get("sg:inputs");
-      const fallbackIn = scopeUi["sg:inputs"] ?? computedFallback["sg:inputs"] ?? { x: 40, y: 180 };
       const inData: BoundaryNodeData = {
         role: "inputs",
         ports: currentSgDef.inputs,
@@ -265,7 +323,7 @@
         ...(prevIn ?? {}),
         id: "sg:inputs",
         type: "boundary",
-        position: prevIn ? prevIn.position : { x: fallbackIn.x, y: fallbackIn.y },
+        position: resolvePos("sg:inputs", prevIn, { x: 40, y: 180 }),
         deletable: false,
         selected: false,
         data: inData,
@@ -275,9 +333,8 @@
     // Concrete VFS nodes + Subgraph instance nodes in this scope
     for (const [id, spec] of Object.entries(scopeNodes)) {
       const prev = switchedScope ? undefined : existingById.get(id);
-      const fallbackPos = scopeUi[id] ?? computedFallback[id] ?? { x: 240, y: 120 };
-      const pos = prev ? prev.position : { x: fallbackPos.x, y: fallbackPos.y };
-      const hasErr = !currentSgDef && currentErrNode === id;
+      const pos = resolvePos(id, prev, { x: 240, y: 120 });
+      const isHighlighted = currentHighlighted.has(id);
 
       if (spec.kind === "subgraph") {
         const sgRef = String(spec.params.subgraph ?? "");
@@ -288,8 +345,7 @@
           inputs: refDef?.inputs ?? [],
           innerNodeCount: refDef ? Object.keys(refDef.nodes).length : 0,
           promotedCount: refDef ? Object.keys(refDef.params).length : 0,
-          hasError: hasErr,
-          errorText: hasErr ? currentErrText : null,
+          issueHighlighted: isHighlighted,
           onEnterSubgraph,
         };
         nextNodes.push({
@@ -309,10 +365,9 @@
           category: meta.category === "source" ? "source" : "operator",
           portModel: meta.portModel,
           summary: summarizeNodeParams(spec),
-          writable: Boolean(currentWritable[id]),
+          writable: spec.kind === "local" ? Boolean(spec.params.writable) : Boolean(currentWritable[id]),
           exclusiveOwner: !currentSgDef ? (currentExcl[id] ?? null) : null,
-          hasError: hasErr,
-          errorText: hasErr ? currentErrText : null,
+          issueHighlighted: isHighlighted,
         };
         nextNodes.push({
           ...(prev ?? {}),
@@ -328,8 +383,6 @@
     // Virtual Output boundary node inside a Subgraph OR real Mount Sinks at root level
     if (currentSgDef) {
       const prevOut = switchedScope ? undefined : existingById.get("sg:output");
-      const fallbackOut =
-        scopeUi["sg:output"] ?? computedFallback["sg:output"] ?? { x: 640, y: 180 };
       const outData: BoundaryNodeData = {
         role: "output",
         ports: [],
@@ -339,7 +392,7 @@
         ...(prevOut ?? {}),
         id: "sg:output",
         type: "boundary",
-        position: prevOut ? prevOut.position : { x: fallbackOut.x, y: fallbackOut.y },
+        position: resolvePos("sg:output", prevOut, { x: 640, y: 180 }),
         deletable: false,
         selected: false,
         data: outData,
@@ -349,17 +402,15 @@
         const flowId = `sink:${id}`;
         const meta = getNodeMeta(spec.kind);
         const prev = switchedScope ? undefined : existingById.get(flowId);
-        const fallbackPos = scopeUi[flowId] ?? computedFallback[flowId] ?? { x: 480, y: 120 };
-        const pos = prev ? prev.position : { x: fallbackPos.x, y: fallbackPos.y };
-        const hasErr = currentErrNode === id;
+        const pos = resolvePos(flowId, prev, { x: 480, y: 120 });
         const data: SinkNodeData = {
           sinkId: id,
           kind: spec.kind,
           label: meta.label,
           configSummary: summarizeSinkParams(spec),
+          connected: Boolean(spec.root && scopeNodes[spec.root]),
           runtime: runtimeById.get(id) ?? null,
-          hasError: hasErr,
-          errorText: hasErr ? currentErrText : null,
+          issueHighlighted: currentHighlighted.has(flowId),
           busy: currentBusy,
           onStartSink,
           onStopSink,
@@ -448,8 +499,15 @@
     edges = nextEdges;
 
     if (switchedScope) {
+      if (lastScopeKey) {
+        savedViewports.set(lastScopeKey, getViewport());
+      }
       lastScopeKey = scopeKey;
-      setTimeout(() => fitCanvas(180), 120);
+      const targetVp = savedViewports.get(scopeKey) ?? initialViewportForNodes(nextNodes);
+      savedViewports.set(scopeKey, targetVp);
+      queueMicrotask(() => {
+        setViewport(targetVp, { duration: 0 });
+      });
     }
   });
 
@@ -473,20 +531,72 @@
     onConnect(conn.source, conn.sourceHandle, conn.target, conn.targetHandle);
   }
 
+  function pointerClientXY(event: MouseEvent | TouchEvent): { x: number; y: number } | null {
+    if ("changedTouches" in event && event.changedTouches.length > 0) {
+      const t = event.changedTouches[0];
+      return { x: t.clientX, y: t.clientY };
+    }
+    if ("clientX" in event) {
+      return { x: event.clientX, y: event.clientY };
+    }
+    return null;
+  }
+
+  const handleConnectStart: OnConnectStart = (event) => {
+    connectStartPt = pointerClientXY(event);
+  };
+
+  const handleConnectEnd: OnConnectEnd = (event, connectionState) => {
+    const startPt = connectStartPt;
+    connectStartPt = null;
+    if (connectionState.isValid || connectionState.toNode) return;
+    if (!connectionState.fromNode || !connectionState.fromHandle) return;
+    const endPt = pointerClientXY(event);
+    if (!endPt) return;
+    // Ignore accidental short clicks on a handle
+    if (startPt && Math.hypot(endPt.x - startPt.x, endPt.y - startPt.y) < 12) return;
+    if (containerEl) {
+      const rect = containerEl.getBoundingClientRect();
+      if (
+        endPt.x < rect.left ||
+        endPt.x > rect.right ||
+        endPt.y < rect.top ||
+        endPt.y > rect.bottom
+      ) {
+        return;
+      }
+    }
+    openQuickAdd(endPt.x, endPt.y, {
+      nodeId: connectionState.fromNode.id,
+      handleId: connectionState.fromHandle.id ?? null,
+      handleType: connectionState.fromHandle.type,
+    });
+  };
+
   function handleNodeDragStart() {
     isDragging = true;
+    dragStartPos = new Map(
+      nodes.map((n) => [n.id, { x: Math.round(n.position.x), y: Math.round(n.position.y) }]),
+    );
   }
 
   function handleNodeDragStop() {
     isDragging = false;
+    let moved = false;
     const nextPos: Record<string, NodePos> = {};
     for (const n of nodes) {
-      nextPos[n.id] = {
-        x: Math.round(n.position.x),
-        y: Math.round(n.position.y),
-      };
+      const x = Math.round(n.position.x);
+      const y = Math.round(n.position.y);
+      nextPos[n.id] = { x, y };
+      const start = dragStartPos.get(n.id);
+      if (!start || start.x !== x || start.y !== y) {
+        moved = true;
+      }
     }
-    onLayoutChange(nextPos);
+    dragStartPos = new Map();
+    if (moved) {
+      onLayoutChange(nextPos);
+    }
   }
 
   function handleAutoLayout() {
@@ -498,15 +608,71 @@
     setTimeout(() => fitCanvas(220), 50);
   }
 
-  function openQuickAdd(clientX: number, clientY: number) {
+  function closeQuickAdd() {
+    quickAddOpen = false;
+    quickAddLink = null;
+  }
+
+  function openQuickAdd(clientX: number, clientY: number, link: PendingLink | null = null) {
+    closeContextMenu();
+    const pad = 8;
     quickAddScreen = {
-      x: Math.min(clientX, window.innerWidth - 280),
-      y: Math.min(clientY, window.innerHeight - 340),
+      x: Math.max(pad, Math.min(clientX, window.innerWidth - 268 - pad)),
+      y: Math.max(pad, Math.min(clientY, window.innerHeight - 360 - pad)),
     };
     quickAddFlow = screenToFlowPosition({ x: clientX, y: clientY });
+    quickAddLink = link;
+    quickAddOpenedAt = performance.now();
     quickSearch = "";
+    quickHighlightIdx = 0;
     quickAddOpen = true;
-    setTimeout(() => quickInputEl?.focus(), 20);
+    queueMicrotask(() => {
+      if (quickAddEl) {
+        const rect = quickAddEl.getBoundingClientRect();
+        quickAddScreen = {
+          x: Math.max(pad, Math.min(clientX, window.innerWidth - rect.width - pad)),
+          y: Math.max(pad, Math.min(clientY, window.innerHeight - rect.height - pad)),
+        };
+      }
+      quickInputEl?.focus();
+    });
+  }
+
+  $effect(() => {
+    if (!quickAddOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (quickAddEl && e.target instanceof globalThis.Node && quickAddEl.contains(e.target)) {
+        return;
+      }
+      closeQuickAdd();
+    };
+    const onResize = () => closeQuickAdd();
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("resize", onResize);
+    };
+  });
+
+  function describePendingLink(link: PendingLink): string {
+    if (link.nodeId === "sg:inputs") {
+      return `From $${link.handleId?.slice(3) ?? "in"} →`;
+    }
+    if (link.nodeId === "sg:output") {
+      return "← Connect to Subgraph Output";
+    }
+    if (link.nodeId.startsWith("sink:")) {
+      return `← Mount into ${link.nodeId.slice(5)}`;
+    }
+    if (link.handleType === "source") {
+      return `From ${link.nodeId} →`;
+    }
+    const suffix =
+      link.handleId && link.handleId !== "input"
+        ? ` (${link.handleId.replace(/^port:/, "")})`
+        : "";
+    return `← Into ${link.nodeId}${suffix}`;
   }
 
   function handlePaneDoubleClick(e: MouseEvent) {
@@ -519,9 +685,13 @@
 
   const filteredCatalog = $derived.by(() => {
     const q = quickSearch.trim().toLowerCase();
+    const link = quickAddLink;
     return NODE_CATALOG.filter((m) => {
       // Sinks (OS mounts) only live at root graph level, not inside macro subgraphs.
       if (activeSubgraphDef && m.category === "sink") return false;
+      // When released from a handle, show only direction-compatible targets.
+      if (link?.handleType === "source" && m.category === "source") return false;
+      if (link?.handleType === "target" && m.category === "sink") return false;
       if (!q) return true;
       return (
         m.kind.toLowerCase().includes(q) ||
@@ -533,18 +703,68 @@
 
   const filteredSubgraphDefs = $derived.by(() => {
     const q = quickSearch.trim().toLowerCase();
-    return Object.keys(doc.subgraphs ?? {}).filter(
-      (id) => id !== activeSubgraphId && (!q || id.toLowerCase().includes(q)),
-    );
+    const link = quickAddLink;
+    return Object.keys(doc.subgraphs ?? {}).filter((id) => {
+      if (id === activeSubgraphId) return false;
+      if (link?.handleType === "source" && (doc.subgraphs?.[id]?.inputs.length ?? 0) === 0) {
+        return false;
+      }
+      return !q || id.toLowerCase().includes(q);
+    });
+  });
+
+  interface QuickFlatItem {
+    key: string;
+    kind: string;
+    subgraphDefId?: string;
+    available: boolean;
+  }
+
+  const quickFlatItems = $derived.by(() => {
+    const out: QuickFlatItem[] = [];
+    for (const sgId of filteredSubgraphDefs) {
+      out.push({ key: `sg:${sgId}`, kind: "subgraph", subgraphDefId: sgId, available: true });
+    }
+    for (const cat of ["source", "operator", "sink"] as const) {
+      for (const item of filteredCatalog) {
+        if (item.category !== cat) continue;
+        const avail = isKindAvailable(item, platform, nodeKinds, sinkKinds);
+        out.push({ key: item.kind, kind: item.kind, available: avail.available });
+      }
+    }
+    return out;
+  });
+
+  const quickIndexByKey = $derived(
+    new Map(quickFlatItems.map((it, idx) => [it.key, idx])),
+  );
+
+  const quickAvailableIndices = $derived(
+    quickFlatItems
+      .map((it, idx) => ({ it, idx }))
+      .filter(({ it }) => it.available)
+      .map(({ idx }) => idx),
+  );
+
+  $effect(() => {
+    const avail = quickAvailableIndices;
+    if (avail.length === 0) {
+      quickHighlightIdx = -1;
+    } else if (!avail.includes(quickHighlightIdx)) {
+      quickHighlightIdx = avail[0];
+    }
   });
 
   function pickQuickKind(kind: string, subgraphDefId?: string) {
-    quickAddOpen = false;
-    onAddKind(
-      kind,
-      { x: Math.round(quickAddFlow.x - 105), y: Math.round(quickAddFlow.y - 34) },
-      subgraphDefId,
-    );
+    const link = quickAddLink;
+    closeQuickAdd();
+    const dropPos: NodePos =
+      link?.handleType === "source"
+        ? { x: Math.round(quickAddFlow.x), y: Math.round(quickAddFlow.y - 34) }
+        : link?.handleType === "target"
+          ? { x: Math.round(quickAddFlow.x - 216), y: Math.round(quickAddFlow.y - 34) }
+          : { x: Math.round(quickAddFlow.x - 105), y: Math.round(quickAddFlow.y - 34) };
+    onAddKind(kind, dropPos, subgraphDefId, link ?? undefined);
   }
 
   function closeContextMenu() {
@@ -552,7 +772,7 @@
   }
 
   function openContextMenu(x: number, y: number, items: ContextMenuItem[]) {
-    quickAddOpen = false;
+    closeQuickAdd();
     ctxMenu = { open: true, x, y, items };
   }
 
@@ -911,7 +1131,7 @@
     if (e.key === "Escape") {
       if (quickAddOpen) {
         e.preventDefault();
-        quickAddOpen = false;
+        closeQuickAdd();
       } else if (selectedFlowIds.length > 0 || selectedEdges.length > 0 || selectedId) {
         e.preventDefault();
         clearCanvasSelection();
@@ -1046,7 +1266,6 @@
     bind:edges
     {nodeTypes}
     colorMode={dark ? "dark" : "light"}
-    fitView
     fitViewOptions={FIT_OPTS}
     minZoom={0.25}
     maxZoom={2}
@@ -1055,7 +1274,12 @@
     selectionKey="Shift"
     deleteKey={null}
     {isValidConnection}
+    onmoveend={(_ev, vp) => {
+      if (lastScopeKey) savedViewports.set(lastScopeKey, vp);
+    }}
     onconnect={handleConnect}
+    onconnectstart={handleConnectStart}
+    onconnectend={handleConnectEnd}
     onnodedragstart={handleNodeDragStart}
     onnodedragstop={handleNodeDragStop}
     onnodeclick={({ node }) => {
@@ -1074,7 +1298,9 @@
     onedgecontextmenu={({ edge, event }) => handleEdgeContextMenu(edge, event)}
     onpaneclick={() => {
       closeContextMenu();
-      quickAddOpen = false;
+      if (performance.now() - quickAddOpenedAt >= 150) {
+        closeQuickAdd();
+      }
       onSelect(null);
     }}
     onpanecontextmenu={({ event }) => handlePaneContextMenu(event)}
@@ -1192,22 +1418,44 @@
 
   {#if quickAddOpen}
     <div
-      class="fixed z-50 w-64 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-xl"
+      bind:this={quickAddEl}
+      class="fixed z-50 w-66 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-xl"
       style={`left: ${quickAddScreen.x}px; top: ${quickAddScreen.y}px;`}
     >
+      {#if quickAddLink}
+        <div class="flex items-center justify-between gap-2 border-b border-border/70 bg-muted/50 px-2.5 py-1.5 text-[10.5px] font-medium text-foreground">
+          <span class="truncate font-mono">{describePendingLink(quickAddLink)}</span>
+          <span class="shrink-0 text-[10px] text-muted-foreground">Esc to cancel</span>
+        </div>
+      {/if}
       <div class="flex items-center gap-2 border-b border-border px-2.5 py-2">
         <Search class="h-3.5 w-3.5 text-muted-foreground" />
         <input
           bind:this={quickInputEl}
           bind:value={quickSearch}
-          placeholder="Add node or subgraph..."
+          placeholder={quickAddLink ? "Search compatible node..." : "Add node or subgraph..."}
           onkeydown={(e) => {
-            if (e.key === "Escape") quickAddOpen = false;
-            if (e.key === "Enter" && filteredCatalog.length > 0) {
-              const first = filteredCatalog.find(
-                (m) => isKindAvailable(m, platform, nodeKinds, sinkKinds).available,
-              );
-              if (first) pickQuickKind(first.kind);
+            if (e.key === "Escape") {
+              e.preventDefault();
+              closeQuickAdd();
+            } else if (e.key === "ArrowDown" && quickAvailableIndices.length > 0) {
+              e.preventDefault();
+              const pos = quickAvailableIndices.indexOf(quickHighlightIdx);
+              quickHighlightIdx =
+                quickAvailableIndices[(pos + 1) % quickAvailableIndices.length];
+            } else if (e.key === "ArrowUp" && quickAvailableIndices.length > 0) {
+              e.preventDefault();
+              const pos = quickAvailableIndices.indexOf(quickHighlightIdx);
+              quickHighlightIdx =
+                quickAvailableIndices[
+                  (pos - 1 + quickAvailableIndices.length) % quickAvailableIndices.length
+                ];
+            } else if (e.key === "Enter" && quickHighlightIdx >= 0) {
+              e.preventDefault();
+              const chosen = quickFlatItems[quickHighlightIdx];
+              if (chosen?.available) {
+                pickQuickKind(chosen.kind, chosen.subgraphDefId);
+              }
             }
           }}
           class="w-full bg-transparent text-xs outline-none placeholder:text-muted-foreground"
@@ -1219,10 +1467,15 @@
             Subgraphs
           </div>
           {#each filteredSubgraphDefs as sgId (sgId)}
+            {@const flatIdx = quickIndexByKey.get(`sg:${sgId}`) ?? -1}
             <button
               type="button"
+              onmouseenter={() => (quickHighlightIdx = flatIdx)}
               onclick={() => pickQuickKind("subgraph", sgId)}
-              class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent cursor-pointer"
+              class={cn(
+                "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors cursor-pointer",
+                quickHighlightIdx === flatIdx ? "bg-accent" : "hover:bg-accent",
+              )}
             >
               <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-violet-500/12">
                 <NodeKindIcon kind="subgraph" colored class="h-3.5 w-3.5" />
@@ -1243,14 +1496,16 @@
             </div>
             {#each items as item (item.kind)}
               {@const avail = isKindAvailable(item, platform, nodeKinds, sinkKinds)}
+              {@const flatIdx = quickIndexByKey.get(item.kind) ?? -1}
               <button
                 type="button"
                 disabled={!avail.available}
+                onmouseenter={() => avail.available && (quickHighlightIdx = flatIdx)}
                 onclick={() => pickQuickKind(item.kind)}
                 class={cn(
                   "flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors",
                   avail.available
-                    ? "hover:bg-accent cursor-pointer"
+                    ? cn("cursor-pointer", quickHighlightIdx === flatIdx ? "bg-accent" : "hover:bg-accent")
                     : "opacity-45 cursor-not-allowed",
                 )}
               >

@@ -1,7 +1,24 @@
-import type { GraphDoc, NodePos, RawNodeSpec, RawSinkSpec, SubgraphDef } from "./api";
+import type { GraphDoc, NodePos, RawNodeSpec, RawSinkSpec, SinkRuntime, SubgraphDef } from "./api";
 
 type NodeCategory = "source" | "operator" | "sink" | "subgraph";
 export type PortModel = "none" | "single" | "overlay" | "combine" | "sink" | "subgraph";
+
+export interface PendingLink {
+  nodeId: string;
+  handleId: string | null;
+  handleType: "source" | "target";
+}
+
+export interface GraphIssue {
+  id: string;
+  severity: "error" | "warning";
+  scope: "root" | "subgraph" | "toml" | "runtime";
+  subgraphId?: string;
+  flowId?: string;
+  targetId?: string;
+  kind?: string;
+  message: string;
+}
 
 type FieldType =
   | "text"
@@ -385,8 +402,10 @@ export function summarizeNodeParams(spec: RawNodeSpec): string {
   const p = spec.params;
   switch (spec.kind) {
     case "local": {
-      const path = String(p.path ?? ".");
-      return p.writable ? `${path} · RW` : path;
+      const raw = String(p.path ?? "").trim();
+      if (!raw) return "No path set";
+      if (raw === ".") return "./ (cwd)";
+      return raw;
     }
     case "memfs":
       return p.quota ? `Quota ${p.quota}` : "Unlimited RAM";
@@ -1250,4 +1269,165 @@ export function removeSubgraphPortInDoc(
     pruneInstances(sg.nodes);
   }
   return next;
+}
+
+/**
+ * Collects all human-readable graph issues (runtime mount errors, missing connections across
+ * root & subgraphs, plus any compiler/TOML validation error not already covered).
+ */
+export function collectGraphIssues(
+  doc: GraphDoc | null,
+  backendError: string | null,
+  backendErrorNode: string | null,
+  sinksRuntime: SinkRuntime[] = [],
+): GraphIssue[] {
+  const issues: GraphIssue[] = [];
+  const coveredTargets = new Set<string>();
+
+  for (const rt of sinksRuntime) {
+    if (rt.status === "failed" && rt.error) {
+      issues.push({
+        id: `rt:${rt.id}`,
+        severity: "error",
+        scope: "runtime",
+        flowId: `sink:${rt.id}`,
+        targetId: rt.id,
+        kind: rt.kind,
+        message: rt.error,
+      });
+    }
+  }
+
+  if (doc) {
+    const checkNodes = (
+      scopeNodes: Record<string, RawNodeSpec>,
+      subgraphId?: string,
+      sgInputs?: string[],
+    ) => {
+      const validRef = (ref: string) =>
+        subgraphId && ref.startsWith("$")
+          ? Boolean(sgInputs?.includes(ref.slice(1)))
+          : Boolean(scopeNodes[ref]);
+      const scope: "root" | "subgraph" = subgraphId ? "subgraph" : "root";
+      const keyPrefix = subgraphId ? `sg:${subgraphId}:` : "root:";
+      const pushNode = (
+        id: string,
+        suffix: string,
+        severity: "error" | "warning",
+        kind: string,
+        message: string,
+      ) => {
+        issues.push({
+          id: `${keyPrefix}${id}:${suffix}`,
+          severity,
+          scope,
+          subgraphId,
+          flowId: id,
+          targetId: id,
+          kind,
+          message,
+        });
+        if (!subgraphId) coveredTargets.add(id);
+      };
+
+      for (const [id, spec] of Object.entries(scopeNodes)) {
+        const meta = getNodeMeta(spec.kind);
+        if (spec.kind === "subgraph") {
+          const refId = String(spec.params.subgraph ?? "");
+          const def = doc.subgraphs?.[refId];
+          if (!def) {
+            pushNode(id, "missing_sg", "error", "subgraph", `References unknown subgraph '${refId || "(empty)"}'`);
+            continue;
+          }
+          const bound =
+            spec.params.inputs && typeof spec.params.inputs === "object"
+              ? (spec.params.inputs as Record<string, unknown>)
+              : {};
+          for (const port of def.inputs) {
+            const target = typeof bound[port] === "string" ? (bound[port] as string) : "";
+            if (!target || !validRef(target)) {
+              pushNode(id, `port:${port}`, "warning", "subgraph", `Input '${port}' is not connected`);
+            }
+          }
+        } else if (meta.portModel === "single") {
+          const inp = typeof spec.params.input === "string" ? spec.params.input : "";
+          if (!inp) {
+            pushNode(id, "missing_input", "warning", spec.kind, "Missing required input VFS");
+          } else if (!validRef(inp)) {
+            pushNode(id, "bad_input", "error", spec.kind, `Input '${inp}' does not exist`);
+          }
+        } else if (meta.portModel === "overlay") {
+          const layers = Array.isArray(spec.params.layers)
+            ? (spec.params.layers as string[]).filter((x) => typeof x === "string" && x.length > 0)
+            : [];
+          if (layers.length === 0) {
+            pushNode(id, "no_layers", "warning", spec.kind, "Overlay needs at least one lower layer");
+          }
+        } else if (meta.portModel === "combine") {
+          const mounts =
+            spec.params.mounts && typeof spec.params.mounts === "object"
+              ? Object.keys(spec.params.mounts as Record<string, unknown>)
+              : [];
+          if (mounts.length === 0) {
+            pushNode(id, "no_mounts", "warning", spec.kind, "Combine needs at least one mounted path");
+          }
+        }
+      }
+    };
+
+    checkNodes(doc.nodes);
+
+    for (const [sgId, def] of Object.entries(doc.subgraphs ?? {})) {
+      checkNodes(def.nodes, sgId, def.inputs);
+      if (!def.output || !def.nodes[def.output]) {
+        issues.push({
+          id: `sg:${sgId}:no_output`,
+          severity: "warning",
+          scope: "subgraph",
+          subgraphId: sgId,
+          flowId: "sg:output",
+          targetId: sgId,
+          kind: "subgraph",
+          message: `Subgraph '${sgId}' has no connected output node`,
+        });
+      }
+    }
+
+    for (const [sid, spec] of Object.entries(doc.sinks)) {
+      if (!spec.root || !doc.nodes[spec.root]) {
+        issues.push({
+          id: `sink:${sid}:${spec.root ? "bad_root" : "no_root"}`,
+          severity: spec.root ? "error" : "warning",
+          scope: "root",
+          flowId: `sink:${sid}`,
+          targetId: sid,
+          kind: spec.kind,
+          message: spec.root
+            ? `Connected VFS node '${spec.root}' does not exist`
+            : "Mount has no connected VFS node",
+        });
+        coveredTargets.add(sid);
+      }
+    }
+  }
+
+  if (backendError && !(backendErrorNode && coveredTargets.has(backendErrorNode))) {
+    const isSink = Boolean(doc && backendErrorNode && doc.sinks[backendErrorNode]);
+    const isNode = Boolean(doc && backendErrorNode && doc.nodes[backendErrorNode]);
+    issues.push({
+      id: `backend:${backendErrorNode ?? "toml"}`,
+      severity: "error",
+      scope: isSink || isNode ? "root" : "toml",
+      flowId: isSink ? `sink:${backendErrorNode}` : isNode ? backendErrorNode! : undefined,
+      targetId: backendErrorNode ?? "TOML",
+      kind: isSink
+        ? doc!.sinks[backendErrorNode!].kind
+        : isNode
+          ? doc!.nodes[backendErrorNode!].kind
+          : undefined,
+      message: backendError,
+    });
+  }
+
+  return issues;
 }

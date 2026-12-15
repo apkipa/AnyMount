@@ -3,11 +3,13 @@
   import type { Edge } from "@xyflow/svelte";
   import { toast } from "svelte-sonner";
   import {
+    AlertCircle,
     AlertTriangle,
     ArrowUpRight,
     Blocks,
     Box,
     Check,
+    CheckCircle2,
     Code2,
     Copy,
     Download,
@@ -24,6 +26,7 @@
     RotateCcw,
     Save,
     Search,
+    SlidersHorizontal,
     Sparkles,
     Square,
     Trash2,
@@ -53,6 +56,7 @@
     NODE_CATALOG,
     autoLayoutSubgraph,
     cloneDoc,
+    collectGraphIssues,
     connectEdgeInScope,
     deleteFlowItemFromScope,
     disconnectEdgeInScope,
@@ -63,6 +67,8 @@
     packNodesIntoSubgraph,
     removeSubgraphPortInDoc,
     unpackSubgraphInstance,
+    type GraphIssue,
+    type PendingLink,
   } from "$lib/schema";
   import { GRAPH_TEMPLATES } from "$lib/templates";
   import { cn, copyToClipboard } from "$lib/utils";
@@ -107,14 +113,21 @@
 
   let drawerOpen = $state(true);
   let drawerTab = $state<"graphs" | "nodes">("graphs");
+  let rightPanelOpen = $state(false);
+  let rightTab = $state<"properties" | "issues">("properties");
+  let hoveredIssueFlowId = $state<string | null>(null);
   let graphFilter = $state<"all" | "active">("all");
   let graphSearch = $state("");
   let nodeSearch = $state("");
 
   let openTabs = $state<string[]>([]);
+  let tabStripEl: HTMLDivElement | null = $state(null);
+  let tabDrag = $state<{ name: string; offsetX: number } | null>(null);
+  let suppressTabClick = false;
   let drafts = $state<Record<string, TabDraft>>({});
   let newGraphOpen = $state(false);
   let deleteConfirmTarget = $state<string | null>(null);
+  let discardTabTarget = $state<string | null>(null);
   let busy = $state(false);
   let copiedKey = $state<string | null>(null);
   let graphCtxMenu = $state<{ open: boolean; x: number; y: number; items: ContextMenuItem[] }>({
@@ -126,6 +139,7 @@
   let flowCanvasRef = $state<{
     dropPointToFlow: (x: number, y: number) => NodePos | null;
     viewportCenterFlow: (offsetIndex?: number) => NodePos;
+    focusNode: (flowId: string) => void;
   } | null>(null);
 
   // Smooth custom pointer-based palette drag (replaces clunky browser HTML5 drag ghost!)
@@ -139,6 +153,70 @@
     overCanvas: boolean;
   } | null>(null);
   let clickAddCounter = 0;
+
+  function startTabPointerDrag(tabName: string, e: PointerEvent) {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button")) return;
+
+    openGraphTab(tabName);
+
+    let anchorX = e.clientX;
+    let dragging = false;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - anchorX;
+      if (!dragging) {
+        if (Math.abs(dx) < 5) return;
+        dragging = true;
+        suppressTabClick = true;
+        document.body.style.userSelect = "none";
+        document.body.style.cursor = "grabbing";
+      }
+
+      if (tabStripEl && dx !== 0) {
+        const dir = dx > 0 ? 1 : -1;
+        const curIdx = openTabs.indexOf(tabName);
+        const nextIdx = curIdx + dir;
+        if (curIdx >= 0 && nextIdx >= 0 && nextIdx < openTabs.length) {
+          const neighbor = tabStripEl.querySelectorAll<HTMLElement>("[data-graph-tab]")[nextIdx];
+          if (neighbor) {
+            const rect = neighbor.getBoundingClientRect();
+            const crossed =
+              dir > 0
+                ? ev.clientX > rect.left + rect.width / 2
+                : ev.clientX < rect.left + rect.width / 2;
+            if (crossed) {
+              const reordered = [...openTabs];
+              [reordered[curIdx], reordered[nextIdx]] = [reordered[nextIdx], reordered[curIdx]];
+              openTabs = reordered;
+              anchorX += dir * (rect.width + 4);
+            }
+          }
+        }
+      }
+
+      tabDrag = { name: tabName, offsetX: ev.clientX - anchorX };
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      tabDrag = null;
+      if (dragging) {
+        queueMicrotask(() => {
+          suppressTabClick = false;
+        });
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+  }
 
   function startPalettePointerDrag(
     e: PointerEvent,
@@ -205,7 +283,6 @@
   }
 
   let validateTimer: ReturnType<typeof setTimeout> | null = null;
-  let layoutTimer: ReturnType<typeof setTimeout> | null = null;
 
   const activeDraft = $derived(activeGraphName ? drafts[activeGraphName] ?? null : null);
   const activeSummary = $derived(
@@ -225,6 +302,75 @@
   const hasSinks = $derived(
     Boolean(activeDraft?.doc && Object.keys(activeDraft.doc.sinks).length > 0),
   );
+  const activeIssues = $derived.by(() =>
+    activeDraft
+      ? collectGraphIssues(
+          activeDraft.doc,
+          activeDraft.valid ? null : activeDraft.error,
+          activeDraft.valid ? null : activeDraft.errorNode,
+          activeSummary?.sinks ?? [],
+        )
+      : [],
+  );
+  const activeHardErrors = $derived(
+    activeIssues.filter((i) => i.severity === "error").length,
+  );
+  const hasInspectableSelection = $derived(
+    Boolean(
+      activeGraphName &&
+        activeDraft?.mode === "canvas" &&
+        activeDraft.doc &&
+        activeDraft.selectedFlowId &&
+        !activeDraft.selectedFlowId.startsWith("sg:"),
+    ),
+  );
+  const highlightedIssueIds = $derived.by(() => {
+    const ids = new Set<string>();
+    if (!rightPanelOpen || rightTab !== "issues") return ids;
+    if (hoveredIssueFlowId) {
+      ids.add(hoveredIssueFlowId);
+      return ids;
+    }
+    for (const issue of activeIssues) {
+      if (!issue.flowId) continue;
+      if ((issue.subgraphId ?? null) === activeSubgraphId) {
+        ids.add(issue.flowId);
+      }
+    }
+    return ids;
+  });
+
+  function openIssuesAndFocus(issues: GraphIssue[] = activeIssues) {
+    rightPanelOpen = true;
+    rightTab = "issues";
+    const first = issues[0];
+    if (first) {
+      focusIssue(first);
+    }
+  }
+
+  function focusIssue(issue: GraphIssue) {
+    if (!activeGraphName || !activeDraft) return;
+    if (issue.scope === "toml") {
+      drafts[activeGraphName] = { ...activeDraft, mode: "toml" };
+      return;
+    }
+    const nextStack = issue.subgraphId ? [issue.subgraphId] : [];
+    const nextSel =
+      issue.flowId && !issue.flowId.startsWith("sg:")
+        ? issue.flowId
+        : activeDraft.selectedFlowId;
+    drafts[activeGraphName] = {
+      ...activeDraft,
+      mode: "canvas",
+      subgraphStack: nextStack,
+      selectedFlowId: nextSel,
+    };
+    if (issue.flowId) {
+      const targetId = issue.flowId;
+      queueMicrotask(() => flowCanvasRef?.focusNode(targetId));
+    }
+  }
 
   // Open the first graph automatically when graphs arrive and nothing is open yet.
   $effect(() => {
@@ -315,8 +461,24 @@
     }
   }
 
-  function closeTab(name: string, e?: MouseEvent) {
+  const hasAnyDirtyDraft = $derived(Object.values(drafts).some((d) => d.dirty));
+
+  $effect(() => {
+    if (!hasAnyDirtyDraft) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  });
+
+  function closeTab(name: string, e?: MouseEvent, force = false) {
     e?.stopPropagation();
+    if (!force && drafts[name]?.dirty) {
+      discardTabTarget = name;
+      return;
+    }
     const idx = openTabs.indexOf(name);
     openTabs = openTabs.filter((t) => t !== name);
     const next = { ...drafts };
@@ -372,7 +534,7 @@
       const { toml } = await api.renderToml(nextDoc);
       const latest = drafts[name];
       if (!latest) return;
-      drafts[name] = { ...latest, toml };
+      drafts[name] = { ...latest, toml, dirty: toml !== latest.serverToml };
       scheduleValidateToml(name, toml);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -524,8 +686,8 @@
     if (!active) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
-      if (activeDraft?.dirty && activeDraft.valid && !busy) {
-        saveActive({ reload: isActiveRunning });
+      if (activeDraft?.dirty && !busy) {
+        saveActive({ reload: isActiveRunning && activeDraft.valid });
       }
     }
   }
@@ -573,44 +735,31 @@
     }
   }
 
-  /** Layout-only drag persistence: saves `[ui.positions]` (or subgraph positions) WITHOUT triggering hot-reload! */
+  /** Layout changes (node drag / auto-layout) go through the same manual-save + undo flow as all other graph edits (ComfyUI paradigm). */
   function handleLayoutChange(positions: Record<string, NodePos>) {
     if (!activeGraphName || !activeDraft?.doc) return;
-    const name = activeGraphName;
     const sgId = activeSubgraphId;
-    // Update ui positions cleanly without forcing a full canvas rebuild during/after drag.
-    if (sgId && activeDraft.doc.subgraphs?.[sgId]) {
-      activeDraft.doc.subgraphs[sgId].ui = positions;
+    const next = cloneDoc(activeDraft.doc);
+    if (sgId && next.subgraphs?.[sgId]) {
+      next.subgraphs[sgId].ui = positions;
     } else {
-      activeDraft.doc.ui = positions;
+      next.ui = positions;
     }
-
-    // If the graph isn't dirty (logic unchanged), persist positions quietly in background.
-    if (!activeDraft.dirty) {
-      if (layoutTimer) clearTimeout(layoutTimer);
-      layoutTimer = setTimeout(async () => {
-        try {
-          await api.saveLayout(name, positions, sgId ?? undefined);
-          const fresh = await api.getGraph(name);
-          const cur = drafts[name];
-          if (cur && !cur.dirty) {
-            cur.serverToml = fresh.toml;
-            cur.toml = fresh.toml;
-          }
-        } catch {
-          // non-fatal layout save error
-        }
-      }, 450);
-    }
+    handleDocMutation(next);
   }
 
-  function handleAddKind(kind: string, pos?: NodePos, subgraphDefId?: string) {
+  function handleAddKind(
+    kind: string,
+    pos?: NodePos,
+    subgraphDefId?: string,
+    linkFrom?: PendingLink,
+  ) {
     if (!activeGraphName || !activeDraft?.doc) return;
     const sgId = activeSubgraphId;
     const meta = getNodeMeta(kind);
     if (sgId && meta.category === "sink") return;
 
-    const next = cloneDoc(activeDraft.doc);
+    let next = cloneDoc(activeDraft.doc);
     const scopeNodes = sgId ? next.subgraphs[sgId]?.nodes : next.nodes;
     const scopeUi = sgId ? next.subgraphs[sgId]?.ui : next.ui;
     if (!scopeNodes || !scopeUi) return;
@@ -620,6 +769,9 @@
       y: 120 + Object.keys(scopeNodes).length * 30,
     };
 
+    let createdFlowId: string;
+    let defaultTargetHandle: string | null = null;
+
     if (kind === "subgraph") {
       if (!subgraphDefId || !next.subgraphs[subgraphDefId]) return;
       if (sgId && subgraphDefId === sgId) {
@@ -628,65 +780,61 @@
       }
       const def = next.subgraphs[subgraphDefId];
       const nid = generateUniqueId(subgraphDefId, scopeNodes);
-      const inputs: Record<string, string> = {};
-      if (
-        def.inputs.length === 1 &&
-        activeDraft.selectedFlowId &&
-        !activeDraft.selectedFlowId.startsWith("sink:") &&
-        !activeDraft.selectedFlowId.startsWith("sg:") &&
-        scopeNodes[activeDraft.selectedFlowId]
-      ) {
-        inputs[def.inputs[0]] = activeDraft.selectedFlowId;
-      }
       scopeNodes[nid] = {
         kind: "subgraph",
-        params: {
-          subgraph: subgraphDefId,
-          ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
-        },
+        params: { subgraph: subgraphDefId },
       };
       scopeUi[nid] = dropPos;
-      if (sgId && !next.subgraphs[sgId].output) {
-        next.subgraphs[sgId].output = nid;
+      createdFlowId = nid;
+      if (def.inputs.length > 0) {
+        defaultTargetHandle = `port:${def.inputs[0]}`;
       }
-      handleDocMutation(next);
-      drafts[activeGraphName] = { ...drafts[activeGraphName], selectedFlowId: nid };
-      return;
-    }
-
-    if (meta.category === "sink") {
+    } else if (meta.category === "sink") {
       const sid = generateUniqueId(kind, next.sinks);
-      const existingNodes = Object.keys(next.nodes);
-      const defaultRoot = existingNodes[existingNodes.length - 1] ?? "";
       next.sinks[sid] = {
         kind,
-        root: defaultRoot,
+        root: "",
         params: JSON.parse(JSON.stringify(meta.defaults)),
       };
-      next.ui[`sink:${sid}`] = dropPos;
-      handleDocMutation(next);
-      drafts[activeGraphName] = { ...drafts[activeGraphName], selectedFlowId: `sink:${sid}` };
+      createdFlowId = `sink:${sid}`;
+      next.ui[createdFlowId] = dropPos;
+      defaultTargetHandle = "root";
     } else {
       const nid = generateUniqueId(kind, scopeNodes);
       const params = JSON.parse(JSON.stringify(meta.defaults)) as Record<string, unknown>;
-      // Convenience: if single-input operator and a VFS node is currently selected, auto-wire!
-      if (
-        meta.portModel === "single" &&
-        activeDraft.selectedFlowId &&
-        !activeDraft.selectedFlowId.startsWith("sink:") &&
-        !activeDraft.selectedFlowId.startsWith("sg:") &&
-        scopeNodes[activeDraft.selectedFlowId]
-      ) {
-        params.input = activeDraft.selectedFlowId;
-      }
       scopeNodes[nid] = { kind, params };
       scopeUi[nid] = dropPos;
-      if (sgId && !next.subgraphs[sgId].output) {
-        next.subgraphs[sgId].output = nid;
-      }
-      handleDocMutation(next);
-      drafts[activeGraphName] = { ...drafts[activeGraphName], selectedFlowId: nid };
+      createdFlowId = nid;
+      if (meta.portModel === "single") defaultTargetHandle = "input";
+      else if (meta.portModel === "overlay") defaultTargetHandle = "layers";
+      else if (meta.portModel === "combine") defaultTargetHandle = "mounts";
     }
+
+    // Only auto-wire when created explicitly via dragging a wire from a handle onto empty canvas.
+    if (linkFrom) {
+      if (linkFrom.handleType === "source" && defaultTargetHandle) {
+        next = connectEdgeInScope(
+          next,
+          sgId,
+          linkFrom.nodeId,
+          linkFrom.handleId,
+          createdFlowId,
+          defaultTargetHandle,
+        );
+      } else if (linkFrom.handleType === "target" && !createdFlowId.startsWith("sink:")) {
+        next = connectEdgeInScope(
+          next,
+          sgId,
+          createdFlowId,
+          "vfs",
+          linkFrom.nodeId,
+          linkFrom.handleId,
+        );
+      }
+    }
+
+    handleDocMutation(next);
+    drafts[activeGraphName] = { ...drafts[activeGraphName], selectedFlowId: createdFlowId };
   }
 
   function handleConnectEdge(
@@ -867,21 +1015,39 @@
 
   async function saveActive(opts: { reload?: boolean; start?: boolean } = {}) {
     if (!activeGraphName || !activeDraft) return;
+    if ((opts.reload || opts.start) && !activeDraft.valid) {
+      openIssuesAndFocus();
+      toast.error(
+        activeIssues[0]?.message ?? activeDraft.error ?? "Resolve graph issues before mounting",
+      );
+      return;
+    }
+    const name = activeGraphName;
+    const savedToml = activeDraft.toml;
     busy = true;
     try {
-      await api.saveGraph(activeGraphName, {
-        toml: activeDraft.toml,
+      await api.saveGraph(name, {
+        toml: savedToml,
         reload: Boolean(opts.reload),
         start: Boolean(opts.start),
       });
+      const cur = drafts[name];
+      if (cur && cur.toml === savedToml) {
+        // Update saved baseline in place: preserves undo stack and avoids header/canvas flicker.
+        drafts[name] = {
+          ...cur,
+          serverToml: savedToml,
+          dirty: false,
+          diskChanged: false,
+        };
+      }
       await onRefreshGraphs();
-      await loadGraphFromServer(activeGraphName);
       toast.success(
         opts.reload
-          ? `Applied changes to '${activeGraphName}'`
+          ? `Applied changes to '${name}'`
           : opts.start
-            ? `Saved & mounted '${activeGraphName}'`
-            : `Saved '${activeGraphName}'`,
+            ? `Saved & mounted '${name}'`
+            : `Saved '${name}'`,
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -897,15 +1063,26 @@
   }
 
   async function startGraph(name: string, sinks: string[] = []) {
+    if (name === activeGraphName && activeDraft && !activeDraft.valid) {
+      openIssuesAndFocus();
+      toast.error(
+        activeIssues[0]?.message ?? activeDraft.error ?? "Resolve graph issues before mounting",
+      );
+      return;
+    }
     busy = true;
     try {
       // If active graph has unsaved edits and user clicks Mount, save first cleanly.
       if (name === activeGraphName && activeDraft?.dirty && activeDraft.valid) {
-        await api.saveGraph(name, { toml: activeDraft.toml, start: sinks.length === 0 });
+        const savedToml = activeDraft.toml;
+        await api.saveGraph(name, { toml: savedToml, start: sinks.length === 0 });
         if (sinks.length > 0) {
           await api.startGraph(name, sinks);
         }
-        await loadGraphFromServer(name);
+        const cur = drafts[name];
+        if (cur && cur.toml === savedToml) {
+          drafts[name] = { ...cur, serverToml: savedToml, dirty: false, diskChanged: false };
+        }
       } else {
         await api.startGraph(name, sinks);
       }
@@ -961,7 +1138,7 @@
     busy = true;
     try {
       await api.deleteGraph(target);
-      closeTab(target);
+      closeTab(target, undefined, true);
       await onRefreshGraphs();
       toast.success(`Deleted graph '${target}'`);
     } catch (err) {
@@ -1041,7 +1218,7 @@
 <div class="flex h-full min-h-0 w-full flex-col">
   <!-- Single unified 44px top header bar: Open Graph Tabs + Mode Toggle + Single Primary Action -->
   <header class="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-2">
-    <div class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+    <div bind:this={tabStripEl} class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
       <Button
         variant="ghost"
         size="icon-sm"
@@ -1062,17 +1239,34 @@
         {@const d = drafts[tabName]}
         {@const active = activeGraphName === tabName}
         {@const running = sum?.status === "running" || sum?.status === "partial"}
+        {@const isDraggingTab = tabDrag?.name === tabName}
         <div
+          data-graph-tab={tabName}
           role="tab"
           tabindex="0"
           aria-selected={active}
-          onclick={() => openGraphTab(tabName)}
+          onpointerdown={(e) => startTabPointerDrag(tabName, e)}
+          onclick={() => {
+            if (!suppressTabClick) openGraphTab(tabName);
+          }}
+          onauxclick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              closeTab(tabName);
+            }
+          }}
           onkeydown={(e) => e.key === "Enter" && openGraphTab(tabName)}
+          style={isDraggingTab ? `transform: translateX(${tabDrag!.offsetX}px);` : undefined}
           class={cn(
-            "group flex h-8 max-w-44 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors select-none",
-            active
-              ? "bg-accent font-medium text-foreground"
-              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+            "group relative flex h-8 max-w-44 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs select-none",
+            isDraggingTab
+              ? "z-10 bg-accent font-medium text-foreground shadow-sm ring-1 ring-ring/45 cursor-grabbing"
+              : cn(
+                  "transition-colors",
+                  active
+                    ? "bg-accent font-medium text-foreground"
+                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                ),
           )}
         >
           <span
@@ -1086,16 +1280,28 @@
             )}
           ></span>
           <span class="truncate font-mono">{tabName}</span>
-          {#if d?.dirty}
-            <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" title="Unsaved changes"></span>
-          {/if}
           <button
             type="button"
             onclick={(e) => closeTab(tabName, e)}
             aria-label={`Close ${tabName}`}
-            class="ml-0.5 rounded p-0.5 opacity-0 transition-opacity hover:bg-background/80 group-hover:opacity-100 cursor-pointer"
+            title={d?.dirty ? "Unsaved changes — click to close" : `Close ${tabName}`}
+            class="relative ml-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded transition-colors hover:bg-background/80 cursor-pointer"
           >
-            <X class="h-3 w-3" />
+            {#if d?.dirty}
+              <span
+                class="h-1.5 w-1.5 rounded-full bg-amber-500 transition-opacity group-hover:opacity-0"
+              ></span>
+            {/if}
+            <X
+              class={cn(
+                "absolute h-3 w-3 transition-opacity",
+                d?.dirty
+                  ? "opacity-0 group-hover:opacity-100"
+                  : active
+                    ? "opacity-55 group-hover:opacity-100"
+                    : "opacity-0 group-hover:opacity-100",
+              )}
+            />
           </button>
         </div>
       {/each}
@@ -1146,18 +1352,14 @@
 
         <div class="mx-0.5 h-4 w-px bg-border"></div>
 
-        {#if activeDraft.dirty}
-          <Button variant="ghost" size="sm" onclick={revertActive} disabled={busy} title="Revert changes">
-            <RotateCcw class="h-3.5 w-3.5" />
-            Revert
-          </Button>
-        {/if}
-
+        <!-- Single fixed-width primary mount action (no Save/Revert layout shift in header) -->
         {#if isActiveRunning && activeDraft.dirty}
           <Button
             size="sm"
-            disabled={busy || !activeDraft.valid}
+            class="w-[96px]"
+            disabled={busy}
             onclick={() => saveActive({ reload: true })}
+            title="Save and hot-reload running mounts"
           >
             <Check class="h-3.5 w-3.5" />
             Apply
@@ -1166,44 +1368,67 @@
           <Button
             variant="outline"
             size="sm"
+            class="w-[96px]"
             disabled={busy}
             onclick={() => stopGraph(activeGraphName!)}
           >
             <Square class="h-3 w-3 fill-current" />
             Unmount
           </Button>
-        {:else if activeDraft.dirty}
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={busy || !activeDraft.valid}
-            onclick={() => saveActive({ reload: false })}
-          >
-            <Save class="h-3.5 w-3.5" />
-            Save
-          </Button>
-          {#if hasSinks}
-            <Button
-              size="sm"
-              disabled={busy || !activeDraft.valid}
-              onclick={() => saveActive({ start: true })}
-            >
-              <Play class="h-3 w-3 fill-current" />
-              Mount
-            </Button>
-          {/if}
         {:else if hasSinks}
           <Button
             size="sm"
-            disabled={busy || !activeDraft.valid}
-            onclick={() => startGraph(activeGraphName!)}
+            class="w-[96px]"
+            disabled={busy}
+            onclick={() =>
+              activeDraft.dirty
+                ? saveActive({ start: true })
+                : startGraph(activeGraphName!)}
           >
             <Play class="h-3 w-3 fill-current" />
             Mount
           </Button>
         {/if}
 
-        <!-- Graph overflow menu -->
+        <!-- Right Panel / Issues Toggle (fixed icon width + corner badge, zero shift) -->
+        <button
+          type="button"
+          onclick={() => {
+            if (rightPanelOpen && rightTab === "issues") {
+              rightPanelOpen = false;
+            } else {
+              rightPanelOpen = true;
+              rightTab = "issues";
+            }
+          }}
+          title={activeIssues.length > 0
+            ? `${activeIssues.length} graph issue${activeIssues.length === 1 ? "" : "s"} (click to inspect)`
+            : "Graph issues"}
+          class={cn(
+            "relative inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors cursor-pointer",
+            rightPanelOpen && rightTab === "issues"
+              ? "bg-accent text-foreground"
+              : activeIssues.length > 0
+                ? activeHardErrors > 0
+                  ? "text-destructive hover:bg-destructive/10"
+                  : "text-amber-600 hover:bg-amber-500/10 dark:text-amber-400"
+                : "text-muted-foreground hover:bg-accent hover:text-foreground",
+          )}
+        >
+          <AlertCircle class="h-4 w-4" />
+          {#if activeIssues.length > 0}
+            <span
+              class={cn(
+                "absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 font-mono text-[9px] font-semibold leading-none text-white",
+                activeHardErrors > 0 ? "bg-destructive" : "bg-amber-500",
+              )}
+            >
+              {activeIssues.length > 9 ? "9+" : activeIssues.length}
+            </span>
+          {/if}
+        </button>
+
+        <!-- Graph menu (ComfyUI-style: Save / Revert live here + Ctrl+S) -->
         <DropdownMenu>
           {#snippet trigger({ props })}
             <Button variant="ghost" size="icon-sm" {...props} title="Graph actions">
@@ -1211,6 +1436,36 @@
             </Button>
           {/snippet}
 
+          <Menu.Item
+            disabled={!activeDraft.dirty || busy}
+            onSelect={() => saveActive({ reload: false })}
+            class="flex cursor-pointer items-center justify-between gap-4 rounded-sm px-2 py-1.5 text-xs outline-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45 data-[highlighted]:bg-accent"
+          >
+            <span class="inline-flex items-center gap-2">
+              <Save class="h-3.5 w-3.5 text-muted-foreground" />
+              Save
+            </span>
+            <span class="font-mono text-[10px] text-muted-foreground">Ctrl+S</span>
+          </Menu.Item>
+          <Menu.Item
+            disabled={!activeDraft.dirty || busy}
+            onSelect={revertActive}
+            class="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45 data-[highlighted]:bg-accent"
+          >
+            <RotateCcw class="h-3.5 w-3.5 text-muted-foreground" />
+            Revert unsaved changes
+          </Menu.Item>
+          {#if isActiveRunning}
+            <Menu.Item
+              disabled={busy}
+              onSelect={() => activeGraphName && stopGraph(activeGraphName)}
+              class="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45 data-[highlighted]:bg-accent"
+            >
+              <Square class="h-3 w-3 fill-current text-muted-foreground" />
+              Unmount all
+            </Menu.Item>
+          {/if}
+          <Menu.Separator class="my-1 h-px bg-border" />
           <div class="flex items-center justify-between gap-3 px-2 py-1.5 text-xs">
             <span class="inline-flex items-center gap-1.5">
               <Zap class="h-3.5 w-3.5 text-muted-foreground" />
@@ -1256,8 +1511,8 @@
     {#if drawerOpen}
       <aside class="flex h-full w-64 shrink-0 flex-col border-r border-border bg-card">
         <!-- Drawer Switcher -->
-        <div class="flex items-center gap-1 border-b border-border p-2">
-          <div class="grid flex-1 grid-cols-2 rounded-md bg-muted p-0.5">
+        <div class="border-b border-border p-2">
+          <div class="grid grid-cols-2 rounded-md bg-muted p-0.5">
             <button
               type="button"
               onclick={() => (drawerTab = "graphs")}
@@ -1285,28 +1540,28 @@
               Nodes
             </button>
           </div>
-          {#if drawerTab === "graphs"}
-            <Button
-              variant="outline"
-              size="icon-sm"
-              onclick={() => (newGraphOpen = true)}
-              title="New Graph"
-            >
-              <Plus class="h-3.5 w-3.5" />
-            </Button>
-          {/if}
         </div>
 
         {#if drawerTab === "graphs"}
           <!-- Graphs list + Active Mounts filter -->
           <div class="space-y-2 border-b border-border px-2.5 py-2">
-            <div class="relative">
-              <Search class="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                bind:value={graphSearch}
-                placeholder="Filter graphs..."
-                class="h-7 pl-7 text-xs"
-              />
+            <div class="flex items-center gap-1.5">
+              <div class="relative flex-1">
+                <Search class="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  bind:value={graphSearch}
+                  placeholder="Filter graphs..."
+                  class="h-7 pl-7 text-xs"
+                />
+              </div>
+              <Button
+                variant="outline"
+                size="icon-sm"
+                onclick={() => (newGraphOpen = true)}
+                title="New Graph"
+              >
+                <Plus class="h-3.5 w-3.5" />
+              </Button>
             </div>
             <div class="flex items-center gap-1">
               <button
@@ -1676,31 +1931,6 @@
         </div>
       {/if}
 
-      {#if activeDraft && !activeDraft.valid && activeDraft.error}
-        <div class="flex items-center justify-between gap-3 border-b border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs text-destructive">
-          <span class="truncate">{activeDraft.error}</span>
-          {#if activeDraft.errorNode && activeDraft.mode === "canvas"}
-            <button
-              type="button"
-              onclick={() => {
-                if (!activeGraphName || !activeDraft.errorNode) return;
-                const fid = activeDraft.doc?.sinks[activeDraft.errorNode]
-                  ? `sink:${activeDraft.errorNode}`
-                  : activeDraft.errorNode;
-                drafts[activeGraphName] = {
-                  ...activeDraft,
-                  subgraphStack: [],
-                  selectedFlowId: fid,
-                };
-              }}
-              class="shrink-0 font-medium underline cursor-pointer"
-            >
-              Inspect {activeDraft.errorNode}
-            </button>
-          {/if}
-        </div>
-      {/if}
-
       {#if graphs.length === 0 && !activeDraft}
         <!-- Clean First-Run Empty State -->
         <div class="flex h-full flex-col items-center justify-center p-8">
@@ -1757,7 +1987,7 @@
             {dark}
             onchange={handleTomlEdit}
             onsave={() =>
-              saveActive({ reload: isActiveRunning })}
+              saveActive({ reload: isActiveRunning && activeDraft.valid })}
           />
         </div>
       {:else if activeDraft.doc && activeGraphName}
@@ -1771,8 +2001,7 @@
             sinksRuntime={activeSummary?.sinks ?? []}
             exclusiveNodes={activeDraft.exclusiveNodes}
             {nodeWritableMap}
-            errorNode={activeDraft.errorNode}
-            errorText={activeDraft.error}
+            {highlightedIssueIds}
             selectedId={activeDraft.selectedFlowId}
             {dark}
             {busy}
@@ -1785,6 +2014,12 @@
             onSelect={(fid) => {
               if (activeGraphName) {
                 drafts[activeGraphName] = { ...activeDraft, selectedFlowId: fid };
+              }
+              if (fid && !fid.startsWith("sg:")) {
+                rightPanelOpen = true;
+                rightTab = "properties";
+              } else if (rightTab === "properties") {
+                rightPanelOpen = false;
               }
             }}
             onConnect={handleConnectEdge}
@@ -1812,31 +2047,168 @@
       {/if}
     </main>
 
-    <!-- Right Contextual Inspector (ONLY shown when a Node or Sink is selected on Canvas) -->
-    {#if activeGraphName && activeDraft?.mode === "canvas" && activeDraft.doc && activeDraft.selectedFlowId && !activeDraft.selectedFlowId.startsWith("sg:")}
-      <InspectorPanel
-        doc={activeDraft.doc}
-        subgraphId={activeSubgraphId}
-        selectedFlowId={activeDraft.selectedFlowId}
-        sinksRuntime={activeSummary?.sinks ?? []}
-        exclusiveNodes={activeDraft.exclusiveNodes}
-        errorNode={activeDraft.errorNode}
-        errorText={activeDraft.error}
-        {busy}
-        onChangeDoc={handleDocMutation}
-        onSelectId={(fid) => {
-          if (activeGraphName) {
-            drafts[activeGraphName] = { ...activeDraft, selectedFlowId: fid };
-          }
-        }}
-        onDelete={(fid) => handleDeleteItems([fid], [])}
-        onStartSink={(sid) => activeGraphName && startGraph(activeGraphName, [sid])}
-        onStopSink={(sid) => activeGraphName && stopGraph(activeGraphName, sid)}
-        onOpenInCommander={(nid, upstreamId) =>
-          activeGraphName && onOpenInCommander(activeGraphName, nid, upstreamId)}
-        onEnterSubgraph={handleEnterSubgraph}
-        onUnpackSubgraph={handleUnpackSubgraph}
-      />
+    <!-- Right Side Panel (ComfyUI-style Properties | Issues tabs; zero canvas layout jump) -->
+    {#if activeGraphName && activeDraft && rightPanelOpen}
+      <aside class="flex h-full w-76 shrink-0 flex-col border-l border-border bg-card">
+        <div class="flex items-center justify-between gap-2 border-b border-border px-2 py-1.5">
+          <div class="grid flex-1 grid-cols-2 rounded-md bg-muted p-0.5">
+            <button
+              type="button"
+              onclick={() => (rightTab = "properties")}
+              class={cn(
+                "inline-flex items-center justify-center gap-1.5 rounded py-1 text-xs font-medium transition-colors cursor-pointer",
+                rightTab === "properties"
+                  ? "bg-background text-foreground shadow-2xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <SlidersHorizontal class="h-3 w-3" />
+              Properties
+            </button>
+            <button
+              type="button"
+              onclick={() => (rightTab = "issues")}
+              class={cn(
+                "inline-flex items-center justify-center gap-1.5 rounded py-1 text-xs font-medium transition-colors cursor-pointer",
+                rightTab === "issues"
+                  ? "bg-background text-foreground shadow-2xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <AlertCircle
+                class={cn(
+                  "h-3 w-3",
+                  activeHardErrors > 0
+                    ? "text-destructive"
+                    : activeIssues.length > 0
+                      ? "text-amber-500"
+                      : "",
+                )}
+              />
+              Issues
+              {#if activeIssues.length > 0}
+                <span
+                  class={cn(
+                    "rounded-full px-1.5 py-0.2 font-mono text-[10px] leading-tight",
+                    activeHardErrors > 0
+                      ? "bg-destructive/15 text-destructive"
+                      : "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+                  )}
+                >
+                  {activeIssues.length}
+                </span>
+              {/if}
+            </button>
+          </div>
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            onclick={() => {
+              rightPanelOpen = false;
+              hoveredIssueFlowId = null;
+            }}
+            title="Close panel"
+          >
+            <X class="h-3.5 w-3.5" />
+          </Button>
+        </div>
+
+        {#if rightTab === "properties"}
+          {#if hasInspectableSelection && activeDraft.doc && activeDraft.selectedFlowId}
+            <InspectorPanel
+              doc={activeDraft.doc}
+              subgraphId={activeSubgraphId}
+              selectedFlowId={activeDraft.selectedFlowId}
+              sinksRuntime={activeSummary?.sinks ?? []}
+              exclusiveNodes={activeDraft.exclusiveNodes}
+              {busy}
+              onChangeDoc={handleDocMutation}
+              onSelectId={(fid) => {
+                if (activeGraphName) {
+                  drafts[activeGraphName] = { ...activeDraft, selectedFlowId: fid };
+                }
+                if (!fid) {
+                  rightPanelOpen = false;
+                }
+              }}
+              onDelete={(fid) => handleDeleteItems([fid], [])}
+              onStartSink={(sid) => activeGraphName && startGraph(activeGraphName, [sid])}
+              onStopSink={(sid) => activeGraphName && stopGraph(activeGraphName, sid)}
+              onOpenInCommander={(nid, upstreamId) =>
+                activeGraphName && onOpenInCommander(activeGraphName, nid, upstreamId)}
+              onEnterSubgraph={handleEnterSubgraph}
+              onUnpackSubgraph={handleUnpackSubgraph}
+            />
+          {:else}
+            <div class="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground">
+              <SlidersHorizontal class="h-5 w-5 opacity-40" />
+              <span>Select a node or mount on the canvas to inspect its properties.</span>
+            </div>
+          {/if}
+        {:else}
+          <!-- Issues Tab -->
+          <div class="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-2.5">
+            {#if activeIssues.length === 0}
+              <div class="flex h-full flex-col items-center justify-center gap-2 py-12 text-center text-xs text-muted-foreground">
+                <CheckCircle2 class="h-6 w-6 text-emerald-500/80" />
+                <div class="font-medium text-foreground">No issues detected</div>
+                <p class="max-w-[200px] text-[11px] text-muted-foreground">
+                  This graph is valid and ready to mount.
+                </p>
+              </div>
+            {:else}
+              {#each activeIssues as issue (issue.id)}
+                <button
+                  type="button"
+                  onmouseenter={() => (hoveredIssueFlowId = issue.flowId ?? null)}
+                  onmouseleave={() => (hoveredIssueFlowId = null)}
+                  onclick={() => focusIssue(issue)}
+                  class={cn(
+                    "group flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer",
+                    issue.severity === "error"
+                      ? "border-destructive/30 bg-destructive/5 hover:border-destructive/55 hover:bg-destructive/10"
+                      : "border-amber-500/30 bg-amber-500/5 hover:border-amber-500/55 hover:bg-amber-500/10",
+                  )}
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-1.5">
+                      {#if issue.kind}
+                        <NodeKindIcon kind={issue.kind} colored class="h-3.5 w-3.5 shrink-0" />
+                      {:else if issue.scope === "toml"}
+                        <Code2 class="h-3.5 w-3.5 shrink-0 text-destructive" />
+                      {:else}
+                        <AlertCircle
+                          class={cn(
+                            "h-3.5 w-3.5 shrink-0",
+                            issue.severity === "error" ? "text-destructive" : "text-amber-500",
+                          )}
+                        />
+                      {/if}
+                      <span class="truncate font-mono text-xs font-semibold text-foreground">
+                        {issue.targetId ?? "Graph"}
+                      </span>
+                      {#if issue.subgraphId}
+                        <span class="truncate rounded bg-violet-500/12 px-1 py-0.5 font-mono text-[9.5px] text-violet-700 dark:text-violet-300">
+                          {issue.subgraphId}
+                        </span>
+                      {/if}
+                    </div>
+                    <span
+                      class={cn(
+                        "h-1.5 w-1.5 shrink-0 rounded-full",
+                        issue.severity === "error" ? "bg-destructive" : "bg-amber-500",
+                      )}
+                    ></span>
+                  </div>
+                  <p class="text-[11px] leading-snug text-muted-foreground break-words">
+                    {issue.message}
+                  </p>
+                </button>
+              {/each}
+            {/if}
+          </div>
+        {/if}
+      </aside>
     {/if}
   </div>
 </div>
@@ -1849,12 +2221,33 @@
 
 <AlertDialog
   open={deleteConfirmTarget !== null}
+  onOpenChange={(o) => {
+    if (!o) deleteConfirmTarget = null;
+  }}
   title={`Delete '${deleteConfirmTarget ?? ""}'?`}
   description="This stops any active mounts for this graph and permanently deletes its .toml file."
   confirmLabel="Delete"
   destructive
   {busy}
   onConfirm={confirmDeleteGraph}
+/>
+
+<AlertDialog
+  open={discardTabTarget !== null}
+  onOpenChange={(o) => {
+    if (!o) discardTabTarget = null;
+  }}
+  title={`Discard unsaved changes to '${discardTabTarget ?? ""}'?`}
+  description="Closing this tab will discard your unsaved edits. Save first if you want to keep them."
+  confirmLabel="Discard & Close"
+  destructive
+  onConfirm={() => {
+    if (discardTabTarget) {
+      const target = discardTabTarget;
+      discardTabTarget = null;
+      closeTab(target, undefined, true);
+    }
+  }}
 />
 
 <ContextMenu

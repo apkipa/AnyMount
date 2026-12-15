@@ -73,8 +73,8 @@
   let rightPickerOpen = $state(false);
   let leftFilterEl: HTMLInputElement | null = $state(null);
   let rightFilterEl: HTMLInputElement | null = $state(null);
-  let leftPaneRef = $state<{ getVisibleEntries: () => LsEntry[] } | null>(null);
-  let rightPaneRef = $state<{ getVisibleEntries: () => LsEntry[] } | null>(null);
+  let leftPaneRef = $state<{ getVisibleEntries: () => LsEntry[]; startPathEdit: () => void } | null>(null);
+  let rightPaneRef = $state<{ getVisibleEntries: () => LsEntry[]; startPathEdit: () => void } | null>(null);
   let uploadInput: HTMLInputElement | null = $state(null);
   let ctxMenu = $state<{ open: boolean; x: number; y: number; items: ContextMenuItem[] }>({
     open: false,
@@ -623,6 +623,11 @@
     const mod = e.ctrlKey || e.metaKey;
     const visible = getVisibleEntriesForSide(activeSide);
 
+    if (mod && e.key.toLowerCase() === "l") {
+      e.preventDefault();
+      (activeSide === "left" ? leftPaneRef : rightPaneRef)?.startPathEdit();
+      return;
+    }
     if (mod && e.key.toLowerCase() === "a") {
       e.preventDefault();
       selectAllInSide(activeSide);

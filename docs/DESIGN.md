@@ -99,7 +99,8 @@ AnyMount/
 │   │   ├── webdav/                # anymount-sink-webdav：基于 dav-server + hyper 的异步流式 WebDAV 出口 [forbid(unsafe)]
 │   │   ├── dokany/                # anymount-sink-dokany：Windows Dokany 2.x 出口（基于独立 crate dokan2-dl + sharded-slab 句柄表；跨平台校验编译）[出口回调 unsafe 边界]
 │   │   └── fuse/                  # anymount-sink-fuse：Linux 异步 FUSE3 出口（fuse3::raw::Filesystem + NodeKey InodeTable + sharded-slab + 无特权 fusermount3）[forbid(unsafe)]
-│   └── cli/                       # anymount-cli：按 Cargo feature 按需装配的 CLI（validate / explain / ls / run）[forbid(unsafe)]
+│   ├── cli/                       # anymount-cli：按 Cargo feature 按需装配的 CLI + adbd 风格后台 daemon + 内嵌 WebUI [forbid(unsafe)]
+│   └── app/                       # anymount-app：Windows 无黑框桌面入口与托盘遥控薄壳（平级通过 HTTP 控制面调度 daemon，零引擎依赖）[Win32 托盘 unsafe 边界]
 │   # 规划中独立 crate：sources/opendal、sinks/winfsp、sinks/nfs、ops/wasm、daemon
 └── Cargo.toml                     # Workspace 根清单（glob members + [workspace.dependencies] + [workspace.lints]）
 ```
@@ -108,7 +109,7 @@ AnyMount/
 
 ## 3. 核心对象模型与 Rust 接口规范
 
-> 本章全部核心类型、Trait 与不变式均由仓库内 **`crates/core`**（`anymount-core`，Rust Edition 2024、`#![forbid(unsafe_code)]`、零 `std::fs` / Tokio 依赖）实装并通过 `cargo test` 编译与单测验证；全工作区 17 个 crate 中有 14 个继承 `[workspace.lints]` `unsafe_code = "forbid"`，仅 `crates/sources/local`（Windows NT FFI，`unix_io` 子模块仍严格 `forbid(unsafe_code)`）、`crates/dokan2-dl`（`dokan2.dll` 动态加载 FFI）与 `crates/sinks/dokany`（Dokan C 回调桥接）三处 OS/FFI 边界显式隔离 `unsafe`。
+> 本章全部核心类型、Trait 与不变式均由仓库内 **`crates/core`**（`anymount-core`，Rust Edition 2024、`#![forbid(unsafe_code)]`、零 `std::fs` / Tokio 依赖）实装并通过 `cargo test` 编译与单测验证；全工作区 18 个 crate 中有 14 个继承 `[workspace.lints]` `unsafe_code = "forbid"`，仅 `crates/sources/local`（Windows NT FFI，`unix_io` 子模块仍严格 `forbid(unsafe_code)`）、`crates/dokan2-dl`（`dokan2.dll` 动态加载 FFI）、`crates/sinks/dokany`（Dokan C 回调桥接）与 `crates/app`（Win32 托盘启动器）四处 OS/FFI 边界显式隔离 `unsafe`。
 
 ### 3.1 强类型规范路径（`VfsPathRef<'a>` 与 `VfsPath`）
 核心引擎内部**禁止传递裸 `&str` 或 `std::path::Path`**；Trait 参数统一接收零分配借用视图 `VfsPathRef<'a>`，并按**路径段（segment-wise）**实现 `Ord`（彻底修复直接对字符串派生的 `'-'(45) < '/'(47)` 前缀树排序 Bug）：
@@ -545,6 +546,9 @@ pub trait MutableBlobHandle: Send + Sync {
   6. **纯 Sans-I/O 流式算子归位、独立通用 crate 抽离（TODO / v0.2）与 7z 后端演进**：
      * **纯 Sans-I/O 可随机定位压缩流独立 crate（TODO / 暂缓抽离）**：当前 `crates/ops/archive/src/flate.rs` 仅含单一 `flate2::Decompress` 的 `SansIoFlateState`（顺序/重放游标）；待 v0.2 补齐多算法统一 `SansIoCodec`（Deflate / Zlib / Gzip / Zstd / LZ4 / BZip2，`feed(&[u8])` + `step(dst) -> Done | NeedInput`）与低内存后向随机 seek 检查点索引（如 Deflate 32 KiB 滑窗 `inflateCopy` 快照 / Zstd Seekable Frame 索引）后，再抽离为无 `anymount-` 命名空间的独立通用 crate（零 `anymount-core` 与零 async runtime 依赖，供 sync 与 async 上游共用），并由 `BlobExecutor` 统一驱动；未来待 Rust 稳定双向 `Coroutine` 后可进一步降低复杂 Sans-I/O 状态机手写成本；
      * **跨平台文件名清洗投影算法独立 crate（可选 TODO / 暂缓抽离）**：`crates/ops/core/src/name_sanitizer.rs` 中的 `fullwidth` / `percent` 非法字符映射、Windows 保留设备名转义与保留扩展名 `~<4hex>` 碰撞消歧规则本身与 VFS 无关，待外部复用需求明确或扩展精确 `NtfsUpCase` 折叠表后再评估抽离；
+     * **`anymount-app` 跨平台补齐与极致体积优化（TODO）**：
+       - **Linux 桌面支持**：在 `crates/app` 补齐 Unix 守护进程拉起与 `xdg-open` 启动器、`.desktop` 模板，并按需以纯 Rust `ksni 0.3`（`zbus` 零 `libdbus`/GTK 依赖）提供 StatusNotifierItem 托盘（检测到无托盘宿主如原生 GNOME/无头环境时自动降级为打开 WebUI 后退出）；
+       - **极致体积优化**：当前 `crates/app` 为免引入第二套构建链先以 Rust `std` + `windows-sys` + `serde_json` 实现（零 `anymount-*` 引擎与 `tokio`/`hyper` 依赖）；后续若追求几十 KB 级极致体积，可评估移除 `std` unwinding/格式化与 `serde_json` 开销（如 `panic = "abort"` + `build-std` / `#![no_std]` 裸 Win32 入口，或纯 C/WinHTTP 薄壳）；
      * 7z 保持默认 `sevenz-rust2`（纯 Rust / Apache-2.0 / 加密与限额完备；已源码排除 `zesven 3.2.0` 因流式/异步整块进内存且未实装 AES 加密；v0.1 已落地基于 `SolidStreamPool` 的 7z 固实块级 / RAR 固实整包级单一活流游标），v0.2 评估将 `sevenz-turbo`（需 `default-features = false` + `native-crypto` + `bzip2-permissive` 避开 LGPL / `aws-lc-rs`）作为可选高速解码后端。
 * **Stage 2（TODO / v0.3）：运行期脚本生态扩展、用户自定义热路径与安全 JIT 融合**
   1. **L1 `subgraph` 宏节点**：子图打包复用，构图期完全内联，0 开销；

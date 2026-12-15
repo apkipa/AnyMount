@@ -6,9 +6,9 @@
     kind: string;
     label: string;
     configSummary: string;
+    connected: boolean;
     runtime: SinkRuntime | null;
-    hasError: boolean;
-    errorText: string | null;
+    issueHighlighted: boolean;
     busy: boolean;
     onStartSink?: (sinkId: string) => void;
     onStopSink?: (sinkId: string) => void;
@@ -33,7 +33,7 @@
   const d = $derived(data as SinkNodeData);
   const status = $derived(d.runtime?.status ?? "stopped");
   const isRunning = $derived(status === "running");
-  const isFailed = $derived(status === "failed" || d.hasError);
+  const isRuntimeFailed = $derived(status === "failed");
   const endpoint = $derived(d.runtime?.endpoint ?? null);
   const isHttp = $derived(Boolean(endpoint?.startsWith("http://") || endpoint?.startsWith("https://")));
 
@@ -53,7 +53,7 @@
     if (d.busy) return;
     if (isRunning) {
       d.onStopSink?.(d.sinkId);
-    } else {
+    } else if (d.connected) {
       d.onStartSink?.(d.sinkId);
     }
   }
@@ -63,9 +63,9 @@
   class={cn(
     "relative min-w-[260px] max-w-[300px] rounded-xl border-2 bg-card text-card-foreground shadow-sm transition-shadow",
     selected && "ring-2 ring-ring shadow-md",
-    isFailed && "border-destructive",
-    !isFailed && isRunning && "border-emerald-500/60",
-    !isFailed && !isRunning && "border-amber-500/40 hover:border-amber-500/70",
+    (isRuntimeFailed || d.issueHighlighted) && "border-destructive ring-2 ring-destructive/45",
+    !isRuntimeFailed && !d.issueHighlighted && isRunning && "border-emerald-500/60",
+    !isRuntimeFailed && !d.issueHighlighted && !isRunning && "border-amber-500/40 hover:border-amber-500/70",
   )}
 >
   <!-- Mount Header -->
@@ -106,6 +106,10 @@
             <span class="h-2 w-2 shrink-0 rounded-full bg-amber-500"></span>
             <span>Unmounted externally</span>
           </div>
+        {:else if !d.connected}
+          <div class="truncate text-[11px] italic text-muted-foreground" title={d.configSummary}>
+            Connect a VFS node
+          </div>
         {:else}
           <div class="truncate font-mono text-[11px] text-muted-foreground" title={d.configSummary}>
             {d.configSummary}
@@ -144,10 +148,14 @@
         <button
           type="button"
           onclick={handleToggle}
-          disabled={d.busy}
-          title={isRunning ? "Unmount" : "Mount"}
+          disabled={d.busy || (!isRunning && !d.connected)}
+          title={isRunning
+            ? "Unmount"
+            : d.connected
+              ? "Mount"
+              : "Connect a VFS node before mounting"}
           class={cn(
-            "inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-45",
+            "inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45",
             isRunning
               ? "bg-secondary text-secondary-foreground hover:bg-destructive hover:text-destructive-foreground"
               : "bg-primary text-primary-foreground hover:bg-primary/90",
@@ -164,10 +172,10 @@
       </div>
     </div>
 
-    {#if isFailed && (d.runtime?.error || d.errorText)}
+    {#if isRuntimeFailed && d.runtime?.error}
       <div class="flex items-start gap-1 rounded bg-destructive/10 px-1.5 py-1 text-[10px] text-destructive">
         <AlertCircle class="mt-0.5 h-3 w-3 shrink-0" />
-        <span class="line-clamp-2">{d.runtime?.error ?? d.errorText}</span>
+        <span class="line-clamp-2">{d.runtime.error}</span>
       </div>
     {/if}
   </div>

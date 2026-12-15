@@ -40,6 +40,10 @@ export default defineConfig({
         target: "http://127.0.0.1:17890",
         changeOrigin: false,
       },
+      "/favicon.svg": {
+        target: "http://127.0.0.1:17890",
+        changeOrigin: false,
+      },
     },
   },
   build: {

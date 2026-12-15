@@ -10,14 +10,13 @@
     summary: string;
     writable: boolean;
     exclusiveOwner: string | null;
-    hasError: boolean;
-    errorText: string | null;
+    issueHighlighted: boolean;
   }
 </script>
 
 <script lang="ts">
   import { Handle, Position, type NodeProps } from "@xyflow/svelte";
-  import { AlertCircle, Lock } from "@lucide/svelte";
+  import { Lock } from "@lucide/svelte";
   import NodeKindIcon from "$lib/components/NodeKindIcon.svelte";
   import { cn } from "$lib/utils";
 
@@ -30,8 +29,8 @@
   class={cn(
     "relative min-w-[200px] max-w-[248px] rounded-xl border bg-card text-card-foreground shadow-sm transition-shadow",
     selected && "ring-2 ring-ring shadow-md",
-    d.hasError && "border-destructive ring-2 ring-destructive/50",
-    !selected && !d.hasError && "border-border hover:border-foreground/30",
+    d.issueHighlighted && "border-destructive ring-2 ring-destructive/50",
+    !selected && !d.issueHighlighted && "border-border hover:border-foreground/30",
   )}
 >
   <!-- Category top stripe -->
@@ -52,16 +51,45 @@
 
   <!-- Body -->
   <div class="px-3 py-2 text-[11px]">
-    <div class="truncate text-muted-foreground" title={d.summary}>
-      {d.summary}
+    <div class="flex items-center justify-between gap-2">
+      <div
+        class={cn(
+          "min-w-0 truncate text-muted-foreground",
+          (d.kind === "local" || d.kind === "sub_tree") && "font-mono text-[10.5px]",
+        )}
+        title={d.summary}
+      >
+        {d.summary}
+      </div>
+      {#if d.writable && d.kind === "local"}
+        <span
+          class="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold leading-none text-emerald-700 dark:text-emerald-300"
+        >
+          RW
+        </span>
+      {/if}
     </div>
     {#if d.portModel === "overlay"}
       <div class="mt-2 space-y-1.5 border-t border-border/60 pt-2 text-[10px]">
-        <div class="flex items-center gap-1.5 text-muted-foreground">
+        <div class="relative flex h-4 items-center gap-1.5 text-muted-foreground">
+          <Handle
+            type="target"
+            position={Position.Left}
+            id="layers"
+            style="left: -13px; top: 50%;"
+            class="!bg-indigo-500"
+          />
           <span class="h-1.5 w-1.5 rounded-full bg-indigo-500"></span>
           <span>layers</span>
         </div>
-        <div class="flex items-center gap-1.5 text-amber-600 dark:text-amber-400">
+        <div class="relative flex h-4 items-center gap-1.5 text-amber-600 dark:text-amber-400">
+          <Handle
+            type="target"
+            position={Position.Left}
+            id="upper"
+            style="left: -13px; top: 50%;"
+            class="!bg-amber-500"
+          />
           <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
           <span>upper (exclusive)</span>
         </div>
@@ -71,12 +99,6 @@
       <div class="mt-1.5 inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
         <Lock class="h-2.5 w-2.5" />
         Owned by <span class="font-mono">{d.exclusiveOwner}</span>
-      </div>
-    {/if}
-    {#if d.hasError && d.errorText}
-      <div class="mt-1.5 flex items-start gap-1 rounded bg-destructive/10 px-1.5 py-1 text-[10px] text-destructive">
-        <AlertCircle class="mt-0.5 h-3 w-3 shrink-0" />
-        <span class="line-clamp-2">{d.errorText}</span>
       </div>
     {/if}
   </div>
@@ -95,21 +117,6 @@
       position={Position.Left}
       id="mounts"
       class="!bg-indigo-500"
-    />
-  {:else if d.portModel === "overlay"}
-    <Handle
-      type="target"
-      position={Position.Left}
-      id="layers"
-      style="top: 66%"
-      class="!bg-indigo-500"
-    />
-    <Handle
-      type="target"
-      position={Position.Left}
-      id="upper"
-      style="top: 86%"
-      class="!bg-amber-500"
     />
   {/if}
 

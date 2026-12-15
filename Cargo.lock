@@ -119,6 +119,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "anymount-app"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde_json",
+ "windows-sys",
+ "winresource",
+]
+
+[[package]]
 name = "anymount-archive"
 version = "0.1.0"
 dependencies = [
@@ -169,6 +179,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys",
+ "winresource",
 ]
 
 [[package]]
@@ -331,6 +342,7 @@ version = "0.1.0"
 dependencies = [
  "anymount-core",
  "anymount-graph",
+ "anymount-source-memfs",
  "bytes",
  "dav-server",
  "futures-lite",
@@ -2815,6 +2827,16 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml",
+ "version_check",
+]
 
 [[package]]
 name = "writeable"

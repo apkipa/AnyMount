@@ -3,11 +3,10 @@
   import { Tooltip as TooltipPrimitive } from "bits-ui";
   import { Toaster } from "svelte-sonner";
   import {
-    Columns2,
+    FolderOpen,
     RefreshCw,
     Settings,
     Terminal,
-    Waypoints,
     WifiOff,
     Workflow,
   } from "@lucide/svelte";
@@ -29,6 +28,7 @@
   let logsOpen = $state(false);
   let logsPaused = $state(false);
   let unreadErrors = $state(0);
+  let unreadWarns = $state(0);
   let settingsOpen = $state(false);
   let disconnected = $state(false);
   let activeGraphName = $state<string | null>(null);
@@ -98,8 +98,10 @@
       try {
         const entry = JSON.parse(ev.data) as LogEntry;
         logs = [...logs.slice(-499), entry];
-        if (!logsOpen && entry.level.toUpperCase() === "ERROR") {
-          unreadErrors += 1;
+        if (!logsOpen) {
+          const lv = entry.level.toUpperCase();
+          if (lv === "ERROR") unreadErrors += 1;
+          else if (lv === "WARN") unreadWarns += 1;
         }
       } catch {
         // ignore malformed frame
@@ -160,7 +162,10 @@
     if ((e.ctrlKey || e.metaKey) && e.key === "`") {
       e.preventDefault();
       logsOpen = !logsOpen;
-      if (logsOpen) unreadErrors = 0;
+      if (logsOpen) {
+        unreadErrors = 0;
+        unreadWarns = 0;
+      }
       return;
     }
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
@@ -186,10 +191,10 @@
       <div class="flex flex-col items-center gap-1.5">
         <!-- Brand Mark -->
         <div
-          class="mb-2 flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-xs select-none"
+          class="mb-2 flex h-8 w-8 items-center justify-center select-none"
           title="AnyMount"
         >
-          <Waypoints class="h-4.5 w-4.5" />
+          <img src="/favicon.svg" alt="AnyMount" class="h-7 w-7" draggable="false" />
         </div>
 
         <Tooltip text="Graph Canvas (Alt+1)">
@@ -220,7 +225,7 @@
                 : "text-muted-foreground hover:bg-accent hover:text-foreground",
             )}
           >
-            <Columns2 class="h-4.5 w-4.5" />
+            <FolderOpen class="h-4.5 w-4.5" />
           </button>
         </Tooltip>
       </div>
@@ -231,7 +236,10 @@
             type="button"
             onclick={() => {
               logsOpen = !logsOpen;
-              if (logsOpen) unreadErrors = 0;
+              if (logsOpen) {
+                unreadErrors = 0;
+                unreadWarns = 0;
+              }
             }}
             aria-label="Toggle Logs"
             class={cn(
@@ -244,6 +252,8 @@
             <Terminal class="h-4.5 w-4.5" />
             {#if unreadErrors > 0}
               <span class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-destructive"></span>
+            {:else if unreadWarns > 0}
+              <span class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500"></span>
             {/if}
           </button>
         </Tooltip>

@@ -10,6 +10,7 @@
     cancelLabel?: string;
     destructive?: boolean;
     busy?: boolean;
+    onOpenChange?: (open: boolean) => void;
     onConfirm: () => void | Promise<void>;
   }
 
@@ -21,16 +22,22 @@
     cancelLabel = "Cancel",
     destructive = false,
     busy = false,
+    onOpenChange,
     onConfirm,
   }: Props = $props();
 
+  function setOpen(next: boolean) {
+    open = next;
+    onOpenChange?.(next);
+  }
+
   async function handleConfirm() {
     await onConfirm();
-    open = false;
+    setOpen(false);
   }
 </script>
 
-<AlertDialogPrimitive.Root bind:open>
+<AlertDialogPrimitive.Root bind:open onOpenChange={(next) => onOpenChange?.(next)}>
   <AlertDialogPrimitive.Portal>
     <AlertDialogPrimitive.Overlay
       class="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px]"
@@ -45,7 +52,7 @@
         {description}
       </AlertDialogPrimitive.Description>
       <div class="mt-5 flex items-center justify-end gap-2">
-        <Button variant="outline" size="sm" onclick={() => (open = false)} disabled={busy}>
+        <Button variant="outline" size="sm" onclick={() => setOpen(false)} disabled={busy}>
           {cancelLabel}
         </Button>
         <Button

@@ -2,6 +2,7 @@
   import { SvelteFlowProvider, type Edge } from "@xyflow/svelte";
   import FlowCanvasInner from "./FlowCanvasInner.svelte";
   import type { GraphDoc, NodePos, SinkRuntime } from "$lib/api";
+  import type { PendingLink } from "$lib/schema";
 
   interface Props {
     active: boolean;
@@ -11,8 +12,7 @@
     sinksRuntime: SinkRuntime[];
     exclusiveNodes: Record<string, string>;
     nodeWritableMap: Record<string, boolean>;
-    errorNode: string | null;
-    errorText: string | null;
+    highlightedIssueIds: Set<string>;
     selectedId: string | null;
     dark: boolean;
     busy: boolean;
@@ -32,7 +32,12 @@
     onDeleteItems: (nodeFlowIds: string[], edges: Edge[]) => void;
     onDuplicateItems: (nodeFlowIds: string[]) => void;
     onLayoutChange: (positions: Record<string, NodePos>) => void;
-    onAddKind: (kind: string, position: NodePos, subgraphDefId?: string) => void;
+    onAddKind: (
+      kind: string,
+      position: NodePos,
+      subgraphDefId?: string,
+      linkFrom?: PendingLink,
+    ) => void;
     onStartSink: (sinkId: string) => void;
     onStopSink: (sinkId: string) => void;
     onEnterSubgraph: (subgraphId: string) => void;
@@ -53,6 +58,7 @@
   let innerRef = $state<{
     dropPointToFlow: (x: number, y: number) => NodePos | null;
     viewportCenterFlow: (offsetIndex?: number) => NodePos;
+    focusNode: (flowId: string) => void;
   } | null>(null);
 
   export function dropPointToFlow(x: number, y: number): NodePos | null {
@@ -61,6 +67,10 @@
 
   export function viewportCenterFlow(offsetIndex = 0): NodePos {
     return innerRef?.viewportCenterFlow(offsetIndex) ?? { x: 180, y: 140 };
+  }
+
+  export function focusNode(flowId: string) {
+    innerRef?.focusNode(flowId);
   }
 </script>
 

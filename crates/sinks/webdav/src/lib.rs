@@ -18,8 +18,8 @@ use dav_server::fs::{
     OpenOptions, ReadDirMeta,
 };
 use dav_server::memls::MemLs;
-use dav_server::{DavHandler, DavMethodSet};
-use http::header::CONTENT_TYPE;
+use dav_server::{DavHandler, DavMethodSet, DavOptionHide};
+use http::header::{CONTENT_TYPE, USER_AGENT};
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -27,7 +27,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 const DAV_READ_BUF_SIZE: usize = 64 * 1024;
 const INSTANCE_HEADER: &str = "x-anymount-instance";
@@ -121,14 +121,21 @@ impl WebDavSink {
         let dav_fs = AnyMountDavFs {
             root: Arc::clone(&root),
         };
+        let is_readonly = root.capabilities().mutability == Mutability::ReadOnly;
         let mut builder = DavHandler::<IoCtx>::builder()
             .filesystem(Box::new(dav_fs))
-            .locksystem(MemLs::new())
             .allow_infinity_depth(false)
             .hide_symlinks(false)
-            .read_buf_size(DAV_READ_BUF_SIZE);
-        if root.capabilities().mutability == Mutability::ReadOnly {
-            builder = builder.methods(DavMethodSet::WEBDAV_RO);
+            .hide_dot_prefix(DavOptionHide::Never)
+            .autoindex(true)
+            .read_buf_size(DAV_READ_BUF_SIZE)
+            .methods(if is_readonly {
+                DavMethodSet::WEBDAV_RO
+            } else {
+                DavMethodSet::WEBDAV_RW
+            });
+        if !is_readonly {
+            builder = builder.locksystem(MemLs::new());
         }
         let dav = builder.build_handler();
 
@@ -137,6 +144,7 @@ impl WebDavSink {
             dav,
             max_propfind_depth: cfg.max_propfind_depth,
             instance_id: cfg.instance_id,
+            readonly: is_readonly,
             cancel: cancel.clone(),
         });
 
@@ -194,6 +202,7 @@ struct WebDavServerState {
     dav: DavHandler<IoCtx>,
     max_propfind_depth: u8,
     instance_id: String,
+    readonly: bool,
     cancel: CancelToken,
 }
 
@@ -215,6 +224,53 @@ fn xml_error_resp(status: StatusCode, xml: &'static str) -> Response<DavBody> {
 
 async fn handle_request(
     state: Arc<WebDavServerState>,
+    req: Request<Incoming>,
+) -> Response<DavBody> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let user_agent = req
+        .headers()
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_string();
+
+    let resp = dispatch_request(&state, req).await;
+    let status = resp.status();
+    if status.is_server_error() {
+        error!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            readonly = state.readonly,
+            user_agent = %user_agent,
+            "WebDAV request failed"
+        );
+    } else if status.is_client_error()
+        && status != StatusCode::NOT_FOUND
+        && status != StatusCode::PRECONDITION_FAILED
+    {
+        warn!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            readonly = state.readonly,
+            user_agent = %user_agent,
+            "WebDAV request rejected"
+        );
+    } else {
+        debug!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            "WebDAV request"
+        );
+    }
+    resp
+}
+
+async fn dispatch_request(
+    state: &WebDavServerState,
     req: Request<Incoming>,
 ) -> Response<DavBody> {
     // 1. Protocol-level self-loop guard (`docs/DESIGN.md §4.4`)
@@ -250,7 +306,7 @@ async fn handle_request(
     // 3. Protect active `combine` mountpoints & virtual ancestors BEFORE `dav-server`
     //    attempts recursive collection deletion on `DELETE`!
     if req.method().as_str() == "DELETE"
-        && state.root.capabilities().mutability != Mutability::ReadOnly
+        && !state.readonly
         && let Ok(dav_path) = DavPath::new(req.uri().path())
         && let Ok(vfs_path) = dav_path_to_vfs(&dav_path)
         && let Err(err) = state
@@ -792,4 +848,169 @@ pub fn register(registry: &mut anymount_graph::GraphRegistry) {
         anymount_core::SinkExecModel::AsyncEventLoop,
         |_, _: WebDavConfig| Ok(()),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anymount_core::{Capabilities, MaybeAsync, VfsPathRef};
+    use anymount_source_memfs::MemFs;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    struct ReadOnlyWrap(Arc<dyn FsNode>);
+
+    impl FsNode for ReadOnlyWrap {
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = self.0.capabilities();
+            caps.mutability = Mutability::ReadOnly;
+            caps
+        }
+
+        fn lookup(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
+            self.0.lookup(ctx, path)
+        }
+
+        fn list(
+            &self,
+            ctx: &IoCtx,
+            path: VfsPathRef<'_>,
+            limit: Option<usize>,
+        ) -> MaybeAsync<VfsResult<Vec<NodeMeta>>> {
+            self.0.list(ctx, path, limit)
+        }
+
+        fn open_read(
+            &self,
+            ctx: &IoCtx,
+            path: VfsPathRef<'_>,
+        ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
+            self.0.open_read(ctx, path)
+        }
+    }
+
+    async fn raw_http(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.expect("write req");
+        if !body.is_empty() {
+            stream.write_all(body).await.expect("write body");
+        }
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read resp");
+        let text = String::from_utf8_lossy(&resp);
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .expect("HTTP status code");
+        (status, head.to_string(), resp_body.to_string())
+    }
+
+    #[tokio::test]
+    async fn rw_mount_serves_root_get_head_options_propfind_and_proppatch() {
+        let mem = MemFs::new(1);
+        mem.state()
+            .insert_file(VfsPathRef::from_canonical("hello.txt").unwrap(), b"hi")
+            .unwrap();
+        mem.state()
+            .insert_file(VfsPathRef::from_canonical(".env").unwrap(), b"A=1")
+            .unwrap();
+
+        let cancel = CancelToken::new();
+        let cfg = WebDavConfig {
+            listen: "127.0.0.1:0".to_string(),
+            ..Default::default()
+        };
+        let srv = WebDavSink::start(Arc::new(mem), cfg, cancel.child())
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+
+        // Regression: previously GET / and HEAD / returned 405 on RW roots because
+        // dav-server's handle_autoindex defaulted `self.allow == None` to false.
+        let (st, _, body) = raw_http(addr, "GET", "/", &[], b"").await;
+        assert_eq!(st, 200, "GET / on RW mount must not return 405");
+        assert!(body.contains("hello.txt"), "body={body}");
+        assert!(body.contains(".env"), "dotfiles should be visible: {body}");
+
+        let (st, _, _) = raw_http(addr, "HEAD", "/", &[], b"").await;
+        assert_eq!(st, 200, "HEAD / on RW mount must not return 405");
+
+        let (st, head, _) = raw_http(addr, "OPTIONS", "/", &[], b"").await;
+        assert_eq!(st, 200);
+        assert!(head.to_ascii_lowercase().contains("dav:"));
+
+        let (st, _, body) = raw_http(addr, "PROPFIND", "/", &[("Depth", "1")], b"").await;
+        assert_eq!(st, 207);
+        assert!(body.contains("hello.txt"), "propfind={body}");
+
+        // Windows WebClient PROPPATCH (Win32LastModifiedTime) must return 207, not 501.
+        let proppatch_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:">
+  <D:set><D:prop>
+    <Z:Win32LastModifiedTime>Wed, 15 Dec 2026 00:00:00 GMT</Z:Win32LastModifiedTime>
+  </D:prop></D:set>
+</D:propertyupdate>"#;
+        let (st, _, _) = raw_http(
+            addr,
+            "PROPPATCH",
+            "/hello.txt",
+            &[("Content-Type", "application/xml")],
+            proppatch_xml,
+        )
+        .await;
+        assert_eq!(st, 207, "PROPPATCH should be handled via dav-server proppatch feature");
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ro_mount_serves_root_get_head_and_rejects_put_with_405() {
+        let mem = MemFs::new(2);
+        mem.state()
+            .insert_file(VfsPathRef::from_canonical("readme.txt").unwrap(), b"ro")
+            .unwrap();
+        let ro_root: Arc<dyn FsNode> = Arc::new(ReadOnlyWrap(Arc::new(mem)));
+
+        let cancel = CancelToken::new();
+        let cfg = WebDavConfig {
+            listen: "127.0.0.1:0".to_string(),
+            ..Default::default()
+        };
+        let srv = WebDavSink::start(ro_root, cfg, cancel.child())
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+
+        let (st, _, body) = raw_http(addr, "GET", "/", &[], b"").await;
+        assert_eq!(st, 200);
+        assert!(body.contains("readme.txt"));
+
+        let (st, _, _) = raw_http(addr, "HEAD", "/", &[], b"").await;
+        assert_eq!(st, 200);
+
+        let (st, _, _) = raw_http(addr, "PROPFIND", "/", &[("Depth", "1")], b"").await;
+        assert_eq!(st, 207);
+
+        let (st, _, _) = raw_http(addr, "PUT", "/new.txt", &[], b"blocked").await;
+        assert_eq!(st, 405);
+
+        srv.shutdown().await;
+    }
 }

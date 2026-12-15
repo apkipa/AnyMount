@@ -838,13 +838,14 @@ async fn run_daemon_foreground(
     );
 
     let root_cancel = anymount_core::CancelToken::new();
-    state.bootstrap().await;
-    let watcher = state.spawn_file_watcher(root_cancel.child());
+    let to_autostart = state.load_home_graphs().await;
     let server_cancel = root_cancel.child();
     let server_state = std::sync::Arc::clone(&state);
     let server_task = tokio::spawn(async move {
         daemon::server::serve(listener, server_state, server_cancel).await;
     });
+    let autostart_task = state.spawn_autostart(to_autostart, root_cancel.child());
+    let watcher = state.spawn_file_watcher(root_cancel.child());
 
     tokio::select! {
         reason = wait_shutdown_signal(detached) => {
@@ -856,6 +857,7 @@ async fn run_daemon_foreground(
     }
 
     root_cancel.cancel();
+    autostart_task.abort();
     state.shutdown_all().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
     watcher.abort();

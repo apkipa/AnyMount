@@ -5,15 +5,14 @@
     inputs: string[];
     innerNodeCount: number;
     promotedCount: number;
-    hasError: boolean;
-    errorText: string | null;
+    issueHighlighted: boolean;
     onEnterSubgraph?: (subgraphId: string) => void;
   }
 </script>
 
 <script lang="ts">
   import { Handle, Position, type NodeProps } from "@xyflow/svelte";
-  import { AlertCircle, ArrowUpRight, Box } from "@lucide/svelte";
+  import { ArrowUpRight, Box } from "@lucide/svelte";
   import { cn } from "$lib/utils";
 
   let { data, selected }: NodeProps = $props();
@@ -33,8 +32,8 @@
   class={cn(
     "relative min-w-[220px] max-w-[268px] rounded-xl border-2 bg-card text-card-foreground shadow-sm transition-shadow",
     selected && "ring-2 ring-ring shadow-md",
-    d.hasError && "border-destructive ring-2 ring-destructive/50",
-    !d.hasError && "border-violet-500/55 hover:border-violet-500/85",
+    d.issueHighlighted && "border-destructive ring-2 ring-destructive/50",
+    !d.issueHighlighted && "border-violet-500/55 hover:border-violet-500/85",
   )}
 >
   <!-- Subgraph Header -->
@@ -81,13 +80,6 @@
             <span class="font-mono">{port}</span>
           </div>
         {/each}
-      </div>
-    {/if}
-
-    {#if d.hasError && d.errorText}
-      <div class="mt-1.5 flex items-start gap-1 rounded bg-destructive/10 px-1.5 py-1 text-[10px] text-destructive">
-        <AlertCircle class="mt-0.5 h-3 w-3 shrink-0" />
-        <span class="line-clamp-2">{d.errorText}</span>
       </div>
     {/if}
   </div>

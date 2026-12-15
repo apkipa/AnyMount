@@ -197,17 +197,6 @@ export const api = {
     });
   },
 
-  saveLayout(
-    name: string,
-    positions: Record<string, NodePos>,
-    subgraph?: string | null,
-  ): Promise<{ ok: boolean }> {
-    return requestJson<{ ok: boolean }>(`/api/v1/graphs/${encodeURIComponent(name)}/layout`, {
-      method: "POST",
-      body: JSON.stringify({ subgraph: subgraph ?? null, positions }),
-    });
-  },
-
   deleteGraph(name: string): Promise<{ ok: boolean }> {
     return requestJson<{ ok: boolean }>(`/api/v1/graphs/${encodeURIComponent(name)}`, {
       method: "DELETE",

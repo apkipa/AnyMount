@@ -182,9 +182,19 @@ impl GraphSlot {
                 self.last_error = None;
             }
             Err(e) => {
-                self.autostart = false;
-                self.node_count = 0;
-                self.spec_sinks.clear();
+                if let Ok(raw_doc) = parse_raw_graph_doc(&self.raw_toml) {
+                    self.autostart = raw_doc.autostart;
+                    self.node_count = raw_doc.nodes.len();
+                    self.spec_sinks = raw_doc
+                        .sinks
+                        .into_iter()
+                        .map(|(id, s)| (id, s.kind, s.root))
+                        .collect();
+                } else {
+                    self.autostart = false;
+                    self.node_count = 0;
+                    self.spec_sinks.clear();
+                }
                 self.node_summaries.clear();
                 self.exclusive_nodes.clear();
                 self.last_error = Some(e.to_string());
@@ -225,7 +235,7 @@ impl GraphSlot {
             "running"
         } else if running_n > 0 {
             "partial"
-        } else if failed_n > 0 || self.last_error.is_some() {
+        } else if failed_n > 0 {
             "failed"
         } else {
             "stopped"
@@ -396,51 +406,65 @@ impl DaemonState {
         }
     }
 
-    /// Loads all `<home>/graphs/*.toml` files and auto-starts those with `autostart = true`.
-    /// Errors in one graph are recorded on that graph without blocking daemon startup.
-    pub async fn bootstrap(self: &Arc<Self>) {
+    /// Loads all `<home>/graphs/*.toml` metadata into memory and returns graph names marked
+    /// `autostart = true`. Fast disk-only scan run before opening the HTTP accept loop so
+    /// `/api/v1/graphs` is immediately populated without blocking `/api/v1/health` on slow mounts.
+    pub async fn load_home_graphs(self: &Arc<Self>) -> Vec<String> {
         let files = self.home.list_graph_files();
         let mut to_autostart = Vec::new();
-        {
-            let mut map = self.graphs.lock().await;
-            for (name, path) in files {
-                match fs::read_to_string(&path) {
-                    Ok(raw) => {
-                        let stamp = FileStamp::of(&path);
-                        let slot = GraphSlot::new(
-                            name.clone(),
-                            GraphOrigin::Home(path),
-                            raw,
-                            stamp,
-                            &self.factories,
-                        );
-                        if slot.autostart {
-                            to_autostart.push(name.clone());
-                        }
-                        map.insert(name, slot);
+        let mut map = self.graphs.lock().await;
+        for (name, path) in files {
+            match fs::read_to_string(&path) {
+                Ok(raw) => {
+                    let stamp = FileStamp::of(&path);
+                    let slot = GraphSlot::new(
+                        name.clone(),
+                        GraphOrigin::Home(path),
+                        raw,
+                        stamp,
+                        &self.factories,
+                    );
+                    if slot.autostart {
+                        to_autostart.push(name.clone());
                     }
-                    Err(e) => {
-                        warn!(graph = %name, error = %e, "Failed to read graph file during boot");
-                        let mut slot = GraphSlot::new(
-                            name.clone(),
-                            GraphOrigin::Home(path),
-                            String::new(),
-                            None,
-                            &self.factories,
-                        );
-                        slot.last_error = Some(format!("failed to read file: {e}"));
-                        map.insert(name, slot);
-                    }
+                    map.insert(name, slot);
+                }
+                Err(e) => {
+                    warn!(graph = %name, error = %e, "Failed to read graph file during boot");
+                    let mut slot = GraphSlot::new(
+                        name.clone(),
+                        GraphOrigin::Home(path),
+                        String::new(),
+                        None,
+                        &self.factories,
+                    );
+                    slot.last_error = Some(format!("failed to read file: {e}"));
+                    map.insert(name, slot);
                 }
             }
         }
+        to_autostart
+    }
 
-        for name in to_autostart {
-            info!(graph = %name, "Auto-starting graph");
-            if let Err(e) = self.start_graph(&name, &[]).await {
-                error!(graph = %name, error = %e, "Autostart failed for graph");
+    /// Auto-starts graphs with `autostart = true` in the background after HTTP `serve()` is
+    /// already accepting connections; respects `cancel` so shutdown never blocks on boot mounts.
+    pub fn spawn_autostart(
+        self: &Arc<Self>,
+        to_autostart: Vec<String>,
+        cancel: CancelToken,
+    ) -> JoinHandle<()> {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            for name in to_autostart {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                info!(graph = %name, "Auto-starting graph");
+                if let Err(e) = state.start_graph(&name, &[]).await {
+                    error!(graph = %name, error = %e, "Autostart failed for graph");
+                }
             }
-        }
+        })
     }
 
     /// Spawns the lightweight background config watcher detecting new/deleted/modified `.toml`
@@ -642,8 +666,9 @@ impl DaemonState {
         })
     }
 
-    /// Validates & atomically writes a graph (preserving `External` file origin if applicable),
-    /// optionally starting or Diff hot-reloading active sinks.
+    /// Atomically writes a graph (including incomplete/WIP drafts; preserving `External` file
+    /// origin if applicable). Strict compilation is enforced only when `req.start` or `req.reload`
+    /// is requested so users can freely save work-in-progress graphs.
     pub async fn save_graph(
         self: &Arc<Self>,
         name: &str,
@@ -656,8 +681,9 @@ impl DaemonState {
             (None, None) => return Err("request must provide either 'toml' or 'doc'".to_string()),
         };
 
-        let _parsed = LogicalGraph::from_toml_str(&raw_toml, &self.factories)
-            .map_err(|e| e.to_string())?;
+        if req.reload || req.start {
+            LogicalGraph::from_toml_str(&raw_toml, &self.factories).map_err(|e| e.to_string())?;
+        }
 
         // Determine write target: preserve External file path rather than silently forking into home.
         let existing_origin = {

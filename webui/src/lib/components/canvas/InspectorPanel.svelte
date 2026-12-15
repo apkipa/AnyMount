@@ -1,6 +1,6 @@
 <script lang="ts">
+  import { toast } from "svelte-sonner";
   import {
-    AlertCircle,
     ArrowDown,
     ArrowUp,
     ArrowUpRight,
@@ -40,8 +40,6 @@
     selectedFlowId: string;
     sinksRuntime: SinkRuntime[];
     exclusiveNodes: Record<string, string>;
-    errorNode: string | null;
-    errorText: string | null;
     busy: boolean;
     onChangeDoc: (next: GraphDoc) => void;
     onSelectId: (flowId: string | null) => void;
@@ -59,8 +57,6 @@
     selectedFlowId,
     sinksRuntime,
     exclusiveNodes,
-    errorNode,
-    errorText,
     busy,
     onChangeDoc,
     onSelectId,
@@ -95,15 +91,26 @@
   const sinkRt = $derived(
     isSink ? (sinksRuntime.find((s) => s.id === itemId) ?? null) : null,
   );
-  const hasError = $derived(!subgraphId && errorNode === itemId);
+  const sinkConnected = $derived(
+    Boolean(isSink && sinkSpec?.root && scopeNodes[sinkSpec.root]),
+  );
 
   let renameDraft = $state("");
   let copiedEp = $state(false);
   let newMountPrefix = $state("/mount");
   let newMountTarget = $state("");
+  let listDrafts = $state<Record<string, string>>({});
+  let promotedDrafts = $state<Record<string, string>>({});
 
   $effect(() => {
     renameDraft = itemId;
+  });
+
+  // Reset local string drafts when switching selected node/subgraph
+  $effect(() => {
+    const _key = `${subgraphId ?? ""}::${selectedFlowId}`;
+    listDrafts = {};
+    promotedDrafts = {};
   });
 
   const allScopeNodeIds = $derived(Object.keys(scopeNodes));
@@ -124,13 +131,30 @@
 
   function commitRename() {
     const clean = renameDraft.trim();
-    if (!clean || clean === itemId) return;
+    if (!clean) {
+      renameDraft = itemId;
+      return;
+    }
+    if (clean === itemId) return;
+    if (!/^[a-zA-Z0-9_-]+$/.test(clean)) {
+      toast.error("ID may only contain letters, digits, '-' and '_'");
+      renameDraft = itemId;
+      return;
+    }
     if (isSink) {
-      if (doc.sinks[clean]) return;
+      if (doc.sinks[clean]) {
+        toast.error(`Mount ID '${clean}' already exists`);
+        renameDraft = itemId;
+        return;
+      }
       onChangeDoc(renameSinkInDoc(doc, itemId, clean));
       onSelectId(`sink:${clean}`);
     } else {
-      if (scopeNodes[clean]) return;
+      if (scopeNodes[clean]) {
+        toast.error(`Node ID '${clean}' already exists`);
+        renameDraft = itemId;
+        return;
+      }
       onChangeDoc(renameNodeInScope(doc, subgraphId, itemId, clean));
       onSelectId(clean);
     }
@@ -335,9 +359,9 @@
 </script>
 
 {#if meta && (nodeSpec || sinkSpec)}
-  <aside class="flex h-full w-76 shrink-0 flex-col border-l border-border bg-card">
+  <div class="flex min-h-0 flex-1 flex-col">
     <!-- Header -->
-    <div class="flex items-center justify-between gap-2 border-b border-border px-3.5 py-2.5">
+    <div class="flex items-center justify-between gap-2 border-b border-border px-3.5 py-2">
       <div class="min-w-0">
         <div class="flex items-center gap-1.5">
           <NodeKindIcon kind={meta.kind} colored class="h-3.5 w-3.5" />
@@ -361,35 +385,19 @@
           </span>
         </div>
       </div>
-      <div class="flex items-center gap-1">
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          onclick={() => onDelete(selectedFlowId)}
-          title="Delete selected item"
-          class="text-muted-foreground hover:text-destructive"
-        >
-          <Trash2 class="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          onclick={() => onSelectId(null)}
-          title="Close inspector"
-        >
-          <X class="h-3.5 w-3.5" />
-        </Button>
-      </div>
+      <Button
+        variant="ghost"
+        size="icon-xs"
+        onclick={() => onDelete(selectedFlowId)}
+        title="Delete selected item"
+        class="text-muted-foreground hover:text-destructive"
+      >
+        <Trash2 class="h-3.5 w-3.5" />
+      </Button>
     </div>
 
     <!-- Scrollable body -->
     <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 py-3.5">
-      {#if hasError && errorText}
-        <div class="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive">
-          <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span class="break-words">{errorText}</span>
-        </div>
-      {/if}
 
       <!-- Subgraph Output Indicator when editing inside a Subgraph -->
       {#if enclosingSubgraph && !isSink}
@@ -492,7 +500,8 @@
               <Button
                 size="sm"
                 class="w-full"
-                disabled={busy}
+                disabled={busy || !sinkConnected}
+                title={sinkConnected ? "Mount" : "Connect a VFS node (root) first"}
                 onclick={() => onStartSink(itemId)}
               >
                 <Play class="h-3 w-3 fill-current" />
@@ -500,6 +509,11 @@
               </Button>
             {/if}
           </div>
+          {#if sinkRt?.status !== "running" && !sinkConnected}
+            <p class="text-[10.5px] text-muted-foreground">
+              Connect a VFS node below or drag a wire into this mount before starting.
+            </p>
+          {/if}
         </div>
       {/if}
 
@@ -560,13 +574,21 @@
                 </div>
                 <Input
                   id={`sgp-${pName}`}
-                  value={formatPromotedValue(curVal)}
+                  value={pName in promotedDrafts ? promotedDrafts[pName] : formatPromotedValue(curVal)}
                   placeholder={
                     pSpec.default !== undefined ? formatPromotedValue(pSpec.default) : "Default"
                   }
                   class="font-mono"
-                  oninput={(e) =>
-                    setSubgraphPromotedValue(pName, e.currentTarget.value, pSpec.default)}
+                  oninput={(e) => {
+                    const raw = e.currentTarget.value;
+                    promotedDrafts = { ...promotedDrafts, [pName]: raw };
+                    setSubgraphPromotedValue(pName, raw, pSpec.default);
+                  }}
+                  onblur={() => {
+                    const next = { ...promotedDrafts };
+                    delete next[pName];
+                    promotedDrafts = next;
+                  }}
                 />
               </div>
             {/each}
@@ -662,6 +684,9 @@
               <div class="flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs">
                 <input
                   value={prefix}
+                  onkeydown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                  }}
                   onblur={(e) => updateCombineMount(prefix, e.currentTarget.value, target)}
                   class="w-24 bg-transparent font-mono text-xs outline-none"
                 />
@@ -778,15 +803,26 @@
             {:else if field.type === "string_list"}
               <Input
                 id={`f-${field.key}`}
-                value={Array.isArray(currentVal) ? (currentVal as string[]).join(", ") : ""}
+                value={field.key in listDrafts
+                  ? listDrafts[field.key]
+                  : Array.isArray(currentVal)
+                    ? (currentVal as string[]).join(", ")
+                    : ""}
                 placeholder={field.placeholder}
                 class="font-mono"
                 oninput={(e) => {
-                  const items = e.currentTarget.value
+                  const raw = e.currentTarget.value;
+                  listDrafts = { ...listDrafts, [field.key]: raw };
+                  const items = raw
                     .split(",")
                     .map((s) => s.trim())
                     .filter(Boolean);
                   setParam(field.key, items.length > 0 ? items : undefined);
+                }}
+                onblur={() => {
+                  const next = { ...listDrafts };
+                  delete next[field.key];
+                  listDrafts = next;
                 }}
               />
             {:else if field.type === "code"}
@@ -835,5 +871,5 @@
         </Button>
       </div>
     {/if}
-  </aside>
+  </div>
 {/if}

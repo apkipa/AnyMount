@@ -22,5 +22,8 @@ serde = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 
+[dev-dependencies]
+anymount-source-memfs.workspace = true
+
 [lints]
 workspace = true

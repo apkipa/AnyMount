@@ -19,6 +19,11 @@ use crate::daemon::api::{
 use crate::daemon::log_bus::LogEntry;
 use crate::home::HomeDir;
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+#[path = "../../../app/src/win_sys.rs"]
+mod win_sys;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 const SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -37,12 +42,52 @@ impl DaemonClient {
     }
 
     /// Probes `GET /api/v1/health`; returns `None` if no daemon is listening.
+    /// On Windows loopback addresses, first checks the read-only kernel TCP listener table
+    /// (< 0.3ms) to avoid Windows's ~2.2s closed-port loopback SYN retry delay.
     pub async fn health(&self) -> Option<HealthResponse> {
-        let fut = self.request_json::<(), HealthResponse>(Method::GET, "/api/v1/health", None);
+        #[cfg(windows)]
+        if self.addr.ip().is_loopback() && win_sys::find_listening_pid(self.addr).is_none() {
+            return None;
+        }
+        let fut = self.request_health_strict();
         tokio::time::timeout(CONNECT_TIMEOUT, fut)
             .await
             .ok()
             .and_then(Result::ok)
+    }
+
+    async fn request_health_strict(&self) -> Result<HealthResponse, String> {
+        let mut sender = self.connect_http1().await?;
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/health")
+            .header(header::HOST, self.addr.to_string())
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| e.to_string())?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("daemon health RPC failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        let is_anymount = resp
+            .headers()
+            .get("x-anymount-daemon")
+            .and_then(|v| v.to_str().ok())
+            == Some("1");
+        if !is_anymount {
+            return Err("missing X-AnyMount-Daemon identity header".to_string());
+        }
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("failed to read health response: {e}"))?
+            .to_bytes();
+        serde_json::from_slice(&bytes)
+            .map_err(|e| format!("failed to decode health JSON: {e}"))
     }
 
     /// `adbd`-style auto-bootstrap: ensures a local daemon is listening on `self.addr`.
@@ -54,24 +99,59 @@ impl DaemonClient {
         log_level: &str,
         no_webui: bool,
     ) -> Result<HealthResponse, String> {
-        if let Some(h) = self.health().await {
-            let my_ver = env!("CARGO_PKG_VERSION");
-            if h.version != my_ver {
-                if h.active_sink_count == 0 {
-                    let _ = self.shutdown().await;
-                    self.wait_stopped(Duration::from_secs(3)).await;
-                } else {
-                    eprintln!(
-                        "warning: daemon version ({}) differs from CLI ({}) with {} active sink(s); run 'anymount kill-server' when safe to upgrade",
-                        h.version, my_ver, h.active_sink_count
-                    );
-                    return Ok(h);
-                }
-            } else {
-                return Ok(h);
-            }
+        #[cfg(windows)]
+        if self.addr.ip().is_loopback() {
+            let Some(owner_pid) = win_sys::find_listening_pid(self.addr) else {
+                return self.spawn_and_wait(home, log_level, no_webui).await;
+            };
+            return match tokio::time::timeout(CONNECT_TIMEOUT, self.request_health_strict()).await {
+                Ok(Ok(h)) => self.handle_existing_health(h, home, log_level, no_webui).await,
+                Ok(Err(detail)) => Err(format!(
+                    "port {} is already in use by another process (PID {owner_pid}), not AnyMount ({detail}); use --addr or ANYMOUNT_ADDR to choose another port",
+                    self.addr
+                )),
+                Err(_) => Err(format!(
+                    "port {} is already in use by another process (PID {owner_pid}) that did not answer AnyMount health check; use --addr or ANYMOUNT_ADDR to choose another port",
+                    self.addr
+                )),
+            };
         }
 
+        if let Some(h) = self.health().await {
+            return self.handle_existing_health(h, home, log_level, no_webui).await;
+        }
+
+        self.spawn_and_wait(home, log_level, no_webui).await
+    }
+
+    async fn handle_existing_health(
+        &self,
+        h: HealthResponse,
+        home: &HomeDir,
+        log_level: &str,
+        no_webui: bool,
+    ) -> Result<HealthResponse, String> {
+        let my_ver = env!("CARGO_PKG_VERSION");
+        if h.version != my_ver {
+            if h.active_sink_count == 0 {
+                let _ = self.shutdown().await;
+                self.wait_stopped(Duration::from_secs(3)).await;
+                return self.spawn_and_wait(home, log_level, no_webui).await;
+            }
+            eprintln!(
+                "warning: daemon version ({}) differs from CLI ({}) with {} active sink(s); run 'anymount kill-server' when safe to upgrade",
+                h.version, my_ver, h.active_sink_count
+            );
+        }
+        Ok(h)
+    }
+
+    async fn spawn_and_wait(
+        &self,
+        home: &HomeDir,
+        log_level: &str,
+        no_webui: bool,
+    ) -> Result<HealthResponse, String> {
         spawn_detached_daemon(self.addr, home, log_level, no_webui)?;
 
         let deadline = Instant::now() + SPAWN_READY_TIMEOUT;
@@ -79,7 +159,7 @@ impl DaemonClient {
             if let Some(h) = self.health().await {
                 return Ok(h);
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Err(format!(
             "timed out waiting for AnyMount daemon on {} (check logs at {})",
@@ -287,7 +367,7 @@ fn spawn_detached_daemon(
 
     #[cfg(windows)]
     {
-        spawn_detached_windows(&exe, &args)
+        win_sys::spawn_detached(&exe, &args)
     }
 
     #[cfg(not(windows))]
@@ -301,101 +381,6 @@ fn spawn_detached_daemon(
             .map_err(|e| format!("failed to spawn background AnyMount daemon: {e}"))?;
         Ok(())
     }
-}
-
-/// Spawns the background daemon on Windows with `bInheritHandles = FALSE` so the detached
-/// daemon NEVER inherits stdout/stderr pipe handles from `Command::output()` or shell pipes.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn spawn_detached_windows(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::null;
-
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
-    use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS,
-        PROCESS_INFORMATION, STARTUPINFOW,
-    };
-
-    let mut cmdline = quote_win32_arg(&exe.to_string_lossy());
-    for a in args {
-        cmdline.push(' ');
-        cmdline.push_str(&quote_win32_arg(a));
-    }
-    let mut cmdline_w: Vec<u16> = OsStr::new(&cmdline).encode_wide().chain([0]).collect();
-    let app_w: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
-
-    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-
-    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
-    // SAFETY: `app_w` and `cmdline_w` are valid NUL-terminated UTF-16 buffers; `bInheritHandles`
-    // is `0` (FALSE) to guarantee zero pipe/handle inheritance; returned handles are closed immediately.
-    let ok = unsafe {
-        CreateProcessW(
-            app_w.as_ptr(),
-            cmdline_w.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            flags,
-            null(),
-            null(),
-            &si,
-            &mut pi,
-        )
-    };
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        return Err(format!(
-            "failed to spawn detached AnyMount daemon (Win32 error {code})"
-        ));
-    }
-    unsafe {
-        if !pi.hThread.is_null() {
-            CloseHandle(pi.hThread);
-        }
-        if !pi.hProcess.is_null() {
-            CloseHandle(pi.hProcess);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn quote_win32_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
-        return arg.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        match ch {
-            '\\' => backslashes += 1,
-            '"' => {
-                for _ in 0..(backslashes * 2 + 1) {
-                    out.push('\\');
-                }
-                out.push('"');
-                backslashes = 0;
-            }
-            _ => {
-                for _ in 0..backslashes {
-                    out.push('\\');
-                }
-                backslashes = 0;
-                out.push(ch);
-            }
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-    out
 }
 
 fn percent_encode(s: &str) -> String {
