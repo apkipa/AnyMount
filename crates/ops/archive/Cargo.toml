@@ -19,4 +19,5 @@ anymount-graph = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 futures-lite.workspace = true
 moka.workspace = true
+parking_lot.workspace = true
 serde = { workspace = true, optional = true }

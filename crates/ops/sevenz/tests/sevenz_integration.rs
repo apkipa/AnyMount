@@ -93,19 +93,43 @@ fn solid_lzma2_7z_unpack_caches_siblings_and_supports_random_slices() {
         let names: Vec<_> = inner_root.iter().map(|m| m.canonical_name.as_ref()).collect();
         assert_eq!(names, vec!["c.txt", "docs"]);
 
-        // Reading first file opportunistically caches siblings in the same solid block!
+        // Reading a.txt -> b.bin -> c.txt sequentially reuses ONE live solid-block stream
+        // without speculatively decompressing unrequested future files ahead of time!
         assert_eq!(read_all(&unpack, &ctx, "pack.7z/docs/a.txt").await, payload_a);
-        assert!(
-            pool.decoded_entry_count() >= 3,
-            "solid block siblings should be opportunistically cached"
-        );
+        assert_eq!(pool.stream_open_count(), 1);
+        assert_eq!(pool.decoded_entry_count(), 1);
         assert_eq!(read_all(&unpack, &ctx, "pack.7z/docs/sub/b.bin").await, payload_b);
+        assert_eq!(pool.stream_open_count(), 1);
         assert_eq!(read_all(&unpack, &ctx, "pack.7z/c.txt").await, payload_c);
+        assert_eq!(pool.stream_open_count(), 1);
+        assert_eq!(pool.decoded_entry_count(), 3);
 
-        // Partial mid-file slice read.
+        // Partial mid-file slice & backward read hit DecodedEntryCache with 0 extra stream opens.
         let (_, plan) = unpack.open_read(&ctx, p("pack.7z/c.txt")).await.unwrap();
         let mid = BlobExecutor::read_owned(&plan, &ctx, 6, 5).await.unwrap();
         assert_eq!(mid, b"final");
+        assert_eq!(read_all(&unpack, &ctx, "pack.7z/docs/a.txt").await, payload_a);
+        assert_eq!(pool.stream_open_count(), 1);
+
+        // Jumping directly to c.txt on a fresh pool captures skipped predecessors in 1 pass.
+        let pool2 = ArchivePool::with_default_budgets();
+        let mem2 = Arc::new(MemFs::new(0x11));
+        mem2.state().insert_file(p("pack.7z"), build_7z(
+            &[
+                ("docs/a.txt", &payload_a),
+                ("docs/sub/b.bin", &payload_b),
+                ("c.txt", &payload_c),
+            ],
+            true,
+            vec![EncoderConfiguration::new(EncoderMethod::LZMA2)],
+            false,
+        )).unwrap();
+        let unpack2 = UnpackNode::from_registry(mem2, &reg, Arc::clone(&pool2), 0x7778);
+        assert_eq!(read_all(&unpack2, &ctx, "pack.7z/c.txt").await, payload_c);
+        assert_eq!(pool2.stream_open_count(), 1);
+        assert_eq!(pool2.decoded_entry_count(), 3);
+        assert_eq!(read_all(&unpack2, &ctx, "pack.7z/docs/a.txt").await, payload_a);
+        assert_eq!(pool2.stream_open_count(), 1);
     });
 }
 
@@ -226,7 +250,7 @@ fn toml_graph_compiles_fused_unpack_with_7z_driver() {
     let graph = LogicalGraph::from_toml_str(
         r#"
         [nodes.mem]
-        type = "mem_fs"
+        type = "memfs"
 
         [nodes.sz]
         type = "unpack"
@@ -246,4 +270,67 @@ fn toml_graph_compiles_fused_unpack_with_7z_driver() {
         node.capabilities().mutability,
         anymount_core::Mutability::ReadOnly
     );
+}
+
+#[test]
+fn large_7z_streaming_reuses_live_cursor_across_sequential_skip_and_backward_seek() {
+    futures_lite::future::block_on(async {
+        // Multi-file solid LZMA2 block with `decode_budget = 0`: proves ONE single live stream
+        // traverses prefix -> 192 KiB multi-chunk file -> tail file with `stream_open_count == 1`.
+        let prefix = b"prefix entry before big file".to_vec();
+        let payload: Vec<u8> = (0..192 * 1024).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
+        let tail = b"tail entry right after big file!".to_vec();
+        let raw_7z = build_7z(
+            &[
+                ("skip.txt", &prefix),
+                ("stream.bin", &payload),
+                ("tail.txt", &tail),
+            ],
+            true,
+            vec![EncoderConfiguration::new(EncoderMethod::LZMA2)],
+            false,
+        );
+
+        let mem = Arc::new(MemFs::new(0x90));
+        mem.state().insert_file(p("big.7z"), raw_7z).unwrap();
+        let pool = ArchivePool::new(4 * 1024 * 1024, 0);
+        let reg = ArchiveRegistry::new().with_format(SevenzFormat::new());
+        let unpack = UnpackNode::from_registry(mem, &reg, Arc::clone(&pool), 0x91);
+        let ctx = IoCtx::default();
+
+        // 1. Traverse prefix -> 6x32 KiB chunks of stream.bin -> tail in ONE single stream open!
+        assert_eq!(read_all(&unpack, &ctx, "big.7z/skip.txt").await, prefix);
+        assert_eq!(pool.stream_open_count(), 1);
+
+        let (meta, plan) = unpack.open_read(&ctx, p("big.7z/stream.bin")).await.unwrap();
+        assert_eq!(meta.blob_size(), Some(payload.len() as u64));
+
+        let mut reconstructed = Vec::new();
+        let mut off = 0u64;
+        while (off as usize) < payload.len() {
+            let chunk = BlobExecutor::read_owned(&plan, &ctx, off, 32 * 1024)
+                .await
+                .unwrap();
+            assert!(!chunk.is_empty());
+            reconstructed.extend_from_slice(&chunk);
+            off += chunk.len() as u64;
+        }
+        assert_eq!(reconstructed, payload);
+        assert_eq!(pool.stream_open_count(), 1);
+
+        assert_eq!(read_all(&unpack, &ctx, "big.7z/tail.txt").await, tail);
+        assert_eq!(pool.stream_open_count(), 1);
+        assert_eq!(pool.decoded_entry_count(), 0);
+
+        // 2. Rewind + forward skip + backward seek on the same solid block.
+        let mid = BlobExecutor::read_owned(&plan, &ctx, 40_000, 1024).await.unwrap();
+        assert_eq!(mid, &payload[40_000..41_024]);
+        assert_eq!(pool.stream_open_count(), 2);
+        let jumped = BlobExecutor::read_owned(&plan, &ctx, 120_000, 2048).await.unwrap();
+        assert_eq!(jumped, &payload[120_000..122_048]);
+        assert_eq!(pool.stream_open_count(), 2);
+        let rewound = BlobExecutor::read_owned(&plan, &ctx, 123, 512).await.unwrap();
+        assert_eq!(rewound, &payload[123..635]);
+        assert_eq!(pool.stream_open_count(), 3);
+    });
 }

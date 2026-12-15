@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::async_util::{BoxFuture, IoCtx, MaybeAsync};
+use crate::async_util::{BoxFuture, IoCtx, MaybeAsync, TryJoinAll};
 use crate::error::{VfsError, VfsErrorKind, VfsResult};
 use crate::kernel::{InPlaceKernel, KernelChain};
 use crate::node::{MutableBlobHandle, WriteOffset};
@@ -76,10 +76,22 @@ pub struct GatherRead {
 /// - Planar <-> Interleaved & multi-file channel merge (`R+G+B`, `L+R`, `binary_patch`)
 /// - 2D/3D GPU texture swizzling (Morton Z-order / Tegra Block-Linear / PS4 GNF)
 /// - Pure-compute Wasmtime custom transforms (zero async/I/O boilerplate in plugins!)
+///
+/// TODO(v0.2): Currently has 0 production operator callers (covered by architecture tests and
+/// `gather_transform_eval` bench). Keep for future block/2D/multi-input transforms, or extract a
+/// shared generic `SansIoDriver<S>` if stateful streaming operators (like `FlateStreamLeaf`)
+/// proliferate.
 pub trait GatherTransform: Send + Sync {
     fn logical_size(&self) -> u64;
     /// Hard OOM / zip-bomb / read-amplification cap on total bytes fetched per read window.
     fn max_gather_bytes(&self) -> usize;
+    /// Maximum byte gap between two spans on the same upstream that the executor may bridge into a
+    /// single upstream read (never exceeding `max_gather_bytes()`). Default `0` merges only
+    /// overlapping or strictly adjacent spans; fragmented 2D/scatter transforms may opt in (e.g.
+    /// `4096`) to prevent tiny spans from exploding OS syscalls.
+    fn coalesce_gap_bytes(&self) -> u64 {
+        0
+    }
     /// Phase 1 (pure math): appends all required upstream spans for `[offset, offset + len)`.
     /// Emitting 0 reads represents a purely sparse/synthetic region (0 upstream I/O).
     fn plan_gather(&self, offset: u64, len: usize, out: &mut Vec<GatherRead>) -> VfsResult<()>;
@@ -170,8 +182,20 @@ pub trait SyncBlobLeaf: Send + Sync {
 /// IOCP / `io_uring` / HTTP / S3; IOCP Page Cache hits may return `MaybeAsync::Ready` with zero boxing).
 ///
 /// Contract: must return `len` bytes unless EOF is reached (short read implies EOF).
+///
+/// TODO(v0.2): Evaluate upgrading the owned read output from `Vec<u8>` to `Bytes` (or a
+/// pooled owned buffer backed by `Bytes::from_owner`) so empty-kernel reads hitting
+/// `BlobLeaf::Memory` / `CachedBlobLeaf` can hand zero-copy slices directly to async sinks
+/// (`dav-server` / `fuse3`) and avoid per-request `Vec` allocation churn under high concurrency.
 pub trait AsyncBlobLeaf: Send + Sync {
     fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>>;
+
+    /// Optional direct-write fast path for synchronous sinks (`Dokany` / `fuser` / `BlobExecutor::read_into`).
+    /// Leaves that can serve hits or sync misses directly into `dst` (e.g. `BlockCache`) override
+    /// this to avoid allocating an intermediate `Vec<u8>` bounce buffer and extra memcpy.
+    fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
+        ReadIntoOut::from_maybe_async(self.read_at(ctx, offset, dst.len()), dst)
+    }
 }
 
 #[derive(Clone)]
@@ -306,6 +330,26 @@ pub enum ReadIntoOut {
     Pending(BoxFuture<'static, VfsResult<Vec<u8>>>),
 }
 
+impl ReadIntoOut {
+    /// Adapts an owned-buffer `MaybeAsync` read into `ReadIntoOut`:
+    /// copies `Ready(Ok(bytes))` into `dst` inline, surfaces `Ready(Err(e))` immediately,
+    /// and forwards `Pending(fut)` unchanged.
+    pub fn from_maybe_async(
+        ma: MaybeAsync<VfsResult<Vec<u8>>>,
+        dst: &mut [u8],
+    ) -> VfsResult<Self> {
+        match ma.try_into_ready() {
+            Ok(Ok(bytes)) => {
+                let n = bytes.len().min(dst.len());
+                dst[..n].copy_from_slice(&bytes[..n]);
+                Ok(Self::Filled(n))
+            }
+            Ok(Err(e)) => Err(e),
+            Err(fut) => Ok(Self::Pending(fut)),
+        }
+    }
+}
+
 impl fmt::Debug for ReadIntoOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -348,16 +392,13 @@ impl BlobExecutor {
                 Ok(ReadIntoOut::Filled(n))
             }
             BlobSource::Leaf(BlobLeaf::Async(leaf)) => {
-                match leaf.read_at(ctx, phys_offset, take).try_into_ready() {
-                    Ok(Ok(mut vec)) => {
-                        vec.truncate(take);
-                        let n = vec.len();
-                        plan.kernels.apply(offset, &mut vec);
-                        dst[..n].copy_from_slice(&vec);
+                match leaf.read_into(ctx, phys_offset, &mut dst[..take])? {
+                    ReadIntoOut::Filled(n) => {
+                        let n = n.min(take);
+                        plan.kernels.apply(offset, &mut dst[..n]);
                         Ok(ReadIntoOut::Filled(n))
                     }
-                    Ok(Err(e)) => Err(e),
-                    Err(fut) => {
+                    ReadIntoOut::Pending(fut) => {
                         let kernels = plan.kernels.clone();
                         Ok(ReadIntoOut::Pending(Box::pin(async move {
                             let mut vec = fut.await?;
@@ -384,6 +425,9 @@ impl BlobExecutor {
     }
 
     /// Entry point for asynchronous event-loop sinks (WebDAV / NFSv3 / fuse3).
+    ///
+    /// TODO(v0.2): Consider evolving owned output from `Vec<u8>` to `Bytes` / pooled buffer
+    /// (see [`AsyncBlobLeaf`]) if async throughput profiling shows copy or allocator pressure.
     pub fn read_owned(
         plan: &BlobPlan,
         ctx: &IoCtx,
@@ -427,25 +471,12 @@ impl BlobExecutor {
                     Err(e) => MaybeAsync::ready(Err(e)),
                 }
             }
-            BlobSource::Leaf(BlobLeaf::Async(leaf)) => {
-                match leaf.read_at(ctx, phys_offset, take).try_into_ready() {
-                    Ok(Ok(mut vec)) => {
-                        vec.truncate(take);
-                        plan.kernels.apply(offset, &mut vec);
-                        MaybeAsync::ready(Ok(vec))
-                    }
-                    Ok(Err(e)) => MaybeAsync::ready(Err(e)),
-                    Err(fut) => {
-                        let kernels = plan.kernels.clone();
-                        MaybeAsync::pending(async move {
-                            let mut vec = fut.await?;
-                            vec.truncate(take);
-                            kernels.apply(offset, &mut vec);
-                            Ok(vec)
-                        })
-                    }
-                }
-            }
+            BlobSource::Leaf(BlobLeaf::Async(leaf)) => finish_async_leaf_read(
+                leaf.read_at(ctx, phys_offset, take),
+                &plan.kernels,
+                offset,
+                take,
+            ),
             BlobSource::Extents(table) => {
                 let cap = if matches!(plan.range.len, RangeLen::LiveToEof) {
                     (take as u64).min(table.total_len().saturating_sub(phys_offset)) as usize
@@ -524,56 +555,53 @@ impl BlobExecutor {
         phys_offset: u64,
         dst: &mut [u8],
     ) -> VfsResult<ReadIntoOut> {
-        let Some((mut seg_idx, mut seg_off)) = table.locate(phys_offset) else {
+        let Some(mut cursor) = ExtentCursor::new(table, phys_offset, dst.len()) else {
             return Ok(ReadIntoOut::Filled(0));
         };
         let mut written = 0usize;
-        let target_len = dst.len();
 
-        while written < target_len && seg_idx < table.segments.len() {
+        while let Some(step) = cursor.next_step(table, written) {
             ctx.cancel.check()?;
-            let seg = &table.segments[seg_idx];
-            let seg_avail = seg.len - seg_off;
-            let seg_take = ((target_len - written) as u64).min(seg_avail) as usize;
-
-            match &seg.source {
-                None => {
-                    dst[written..written + seg_take].fill(0);
-                    written += seg_take;
+            match step {
+                ExtentStep::Zero { take } => {
+                    dst[written..written + take].fill(0);
+                    written += take;
                 }
-                Some(child) => match Self::read_into(
+                ExtentStep::Read {
                     child,
-                    ctx,
-                    seg_off,
-                    &mut dst[written..written + seg_take],
-                )? {
+                    offset,
+                    take,
+                } => match Self::read_into(child, ctx, offset, &mut dst[written..written + take])? {
                     ReadIntoOut::Filled(n) => {
                         written += n;
-                        if n < seg_take {
+                        if n < take {
                             break;
                         }
                     }
                     ReadIntoOut::Pending(first_fut) => {
-                        let mut out = Vec::with_capacity(target_len);
+                        let mut out = Vec::with_capacity(cursor.target_len);
                         out.extend_from_slice(&dst[..written]);
                         let table = table.clone();
                         let ctx = ctx.clone();
                         let kernels = plan.kernels.clone();
                         return Ok(ReadIntoOut::Pending(Box::pin(async move {
                             let first_bytes = first_fut.await?;
-                            let n = first_bytes.len().min(seg_take);
+                            let n = first_bytes.len().min(take);
                             out.extend_from_slice(&first_bytes[..n]);
-                            if n == seg_take {
-                                let mut next_idx = seg_idx + 1;
-                                while out.len() < target_len && next_idx < table.segments.len() {
+                            if n == take {
+                                while let Some(next) = cursor.next_step(&table, out.len()) {
                                     ctx.cancel.check()?;
-                                    let seg = &table.segments[next_idx];
-                                    let take = ((target_len - out.len()) as u64).min(seg.len) as usize;
-                                    match &seg.source {
-                                        None => out.resize(out.len() + take, 0),
-                                        Some(child) => {
+                                    match next {
+                                        ExtentStep::Zero { take } => {
+                                            out.resize(out.len() + take, 0);
+                                        }
+                                        ExtentStep::Read {
+                                            child,
+                                            offset,
+                                            take,
+                                        } => {
                                             let chunk =
-                                                Self::read_owned(child, &ctx, 0, take).await?;
+                                                Self::read_owned(child, &ctx, offset, take).await?;
                                             let got = chunk.len().min(take);
                                             out.extend_from_slice(&chunk[..got]);
                                             if got < take {
@@ -581,7 +609,6 @@ impl BlobExecutor {
                                             }
                                         }
                                     }
-                                    next_idx += 1;
                                 }
                             }
                             kernels.apply(logical_offset, &mut out);
@@ -590,9 +617,6 @@ impl BlobExecutor {
                     }
                 },
             }
-
-            seg_idx += 1;
-            seg_off = 0;
         }
 
         plan.kernels.apply(logical_offset, &mut dst[..written]);
@@ -615,10 +639,9 @@ impl BlobExecutor {
         }
 
         let mut written = 0usize;
-        while written < total_take {
+        while let Some((win_phys, win_len)) = next_transform_window(phys_offset, total_take, written)
+        {
             ctx.cancel.check()?;
-            let win_len = (total_take - written).min(MAX_TRANSFORM_WINDOW);
-            let win_phys = phys_offset + written as u64;
             match execute_transform_window(
                 upstreams,
                 op,
@@ -633,22 +656,30 @@ impl BlobExecutor {
                     }
                 }
                 ReadIntoOut::Pending(first_win_fut) => {
+                    let kernels = plan.kernels.clone();
+                    if written == 0 && win_len == total_take {
+                        return Ok(ReadIntoOut::Pending(Box::pin(async move {
+                            let mut out = first_win_fut.await?;
+                            out.truncate(win_len);
+                            kernels.apply(logical_offset, &mut out);
+                            Ok(out)
+                        })));
+                    }
                     let mut out = Vec::with_capacity(total_take);
                     out.extend_from_slice(&dst[..written]);
                     let upstreams = Arc::clone(upstreams);
                     let op = Arc::clone(op);
                     let ctx = ctx.clone();
-                    let kernels = plan.kernels.clone();
                     return Ok(ReadIntoOut::Pending(Box::pin(async move {
                         let first_chunk = first_win_fut.await?;
                         let got = first_chunk.len().min(win_len);
                         out.extend_from_slice(&first_chunk[..got]);
                         if got == win_len {
-                            while out.len() < total_take {
+                            while let Some((next_phys, next_len)) =
+                                next_transform_window(phys_offset, total_take, out.len())
+                            {
                                 ctx.cancel.check()?;
-                                let next_len = (total_take - out.len()).min(MAX_TRANSFORM_WINDOW);
-                                let next_phys = phys_offset + out.len() as u64;
-                                let chunk = execute_transform_window_async(
+                                let chunk = execute_transform_window_owned(
                                     &upstreams,
                                     &op,
                                     &ctx,
@@ -680,6 +711,7 @@ struct MergedSpan {
     upstream_idx: usize,
     offset: u64,
     len: usize,
+    slab_off: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -689,15 +721,16 @@ struct SliceRef {
     len: usize,
 }
 
-/// Exact-adjacent & overlapping span coalescer per upstream (zero gap-guessing heuristics;
-/// automatically deduplicates repeated 2D swizzle tiles and merges contiguous Zstd frames).
+/// Per-upstream span coalescer merging overlapping, adjacent, and opt-in `<= max_gap` spans
+/// while enforcing `max_gather_bytes` and laying out one contiguous slab offset per merged span.
 fn coalesce_gather_reads(
     reads: &[GatherRead],
     upstream_count: usize,
     max_gather_bytes: usize,
-) -> VfsResult<(Vec<MergedSpan>, Vec<Option<SliceRef>>)> {
+    max_gap: u64,
+) -> VfsResult<(Vec<MergedSpan>, Vec<Option<SliceRef>>, usize)> {
     if reads.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), 0));
     }
 
     let mut indexed: Vec<(usize, usize, u64, u64)> = Vec::with_capacity(reads.len());
@@ -718,7 +751,7 @@ fn coalesce_gather_reads(
 
     let mut slice_map = vec![None; reads.len()];
     if indexed.is_empty() {
-        return Ok((Vec::new(), slice_map));
+        return Ok((Vec::new(), slice_map, 0));
     }
 
     indexed.sort_unstable_by_key(|&(_, u, start, end)| (u, start, end));
@@ -742,7 +775,8 @@ fn coalesce_gather_reads(
         let len = usize::try_from(end - start).map_err(|_| {
             VfsError::corrupt_archive("coalesced GatherRead span overflows usize")
         })?;
-        *total_bytes = total_bytes
+        let slab_off = *total_bytes;
+        *total_bytes = slab_off
             .checked_add(len)
             .filter(|&tot| tot <= max_gather_bytes)
             .ok_or_else(|| {
@@ -753,6 +787,7 @@ fn coalesce_gather_reads(
             upstream_idx: u,
             offset: start,
             len,
+            slab_off,
         });
         for &(orig_idx, _, s, e) in group {
             slice_map[orig_idx] = Some(SliceRef {
@@ -766,7 +801,18 @@ fn coalesce_gather_reads(
 
     for i in 1..indexed.len() {
         let (_, u, start, end) = indexed[i];
-        if u == cur_u && start <= cur_end {
+        let can_merge = if u == cur_u && start <= cur_end {
+            true
+        } else if u == cur_u && max_gap > 0 && start <= cur_end.saturating_add(max_gap) {
+            let bridged_end = cur_end.max(end);
+            usize::try_from(bridged_end - cur_start)
+                .ok()
+                .and_then(|span_len| total_bytes.checked_add(span_len))
+                .is_some_and(|tot| tot <= max_gather_bytes)
+        } else {
+            false
+        };
+        if can_merge {
             cur_end = cur_end.max(end);
         } else {
             flush_group(
@@ -794,13 +840,17 @@ fn coalesce_gather_reads(
         &indexed[group_start..],
     )?;
 
-    Ok((merged, slice_map))
+    Ok((merged, slice_map, total_bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_transform_execute(
     op: &dyn GatherTransform,
     phys_offset: u64,
-    buffers: &[Vec<u8>],
+    merged: &[MergedSpan],
+    slab: &[u8],
+    async_start: usize,
+    async_bufs: &[Vec<u8>],
     slice_map: &[Option<SliceRef>],
     dst: &mut [u8],
 ) -> VfsResult<usize> {
@@ -809,7 +859,12 @@ fn finish_transform_execute(
         match entry {
             None => fetched.push(&[]),
             Some(sr) => {
-                let buf = &buffers[sr.merged_idx];
+                let buf: &[u8] = if sr.merged_idx < async_start {
+                    let m = &merged[sr.merged_idx];
+                    &slab[m.slab_off..m.slab_off + m.len]
+                } else {
+                    &async_bufs[sr.merged_idx - async_start]
+                };
                 let end = sr.sub_offset + sr.len;
                 if end > buf.len() {
                     return Err(VfsError::corrupt_archive(
@@ -829,6 +884,84 @@ fn finish_transform_execute(
     Ok(written)
 }
 
+fn finish_async_leaf_read(
+    ma: MaybeAsync<VfsResult<Vec<u8>>>,
+    kernels: &KernelChain,
+    offset: u64,
+    take: usize,
+) -> MaybeAsync<VfsResult<Vec<u8>>> {
+    let apply = move |res: VfsResult<Vec<u8>>, kernels: &KernelChain| -> VfsResult<Vec<u8>> {
+        let mut vec = res?;
+        vec.truncate(take);
+        kernels.apply(offset, &mut vec);
+        Ok(vec)
+    };
+    match ma.try_into_ready() {
+        Ok(res) => MaybeAsync::ready(apply(res, kernels)),
+        Err(fut) => {
+            let kernels = kernels.clone();
+            MaybeAsync::pending(async move { apply(fut.await, &kernels) })
+        }
+    }
+}
+
+struct ExtentCursor {
+    seg_idx: usize,
+    seg_off: u64,
+    target_len: usize,
+}
+
+enum ExtentStep<'a> {
+    Zero {
+        take: usize,
+    },
+    Read {
+        child: &'a Arc<BlobPlan>,
+        offset: u64,
+        take: usize,
+    },
+}
+
+impl ExtentCursor {
+    fn new(table: &ExtentTable, phys_offset: u64, target_len: usize) -> Option<Self> {
+        let (seg_idx, seg_off) = table.locate(phys_offset)?;
+        Some(Self {
+            seg_idx,
+            seg_off,
+            target_len,
+        })
+    }
+
+    fn next_step<'a>(&mut self, table: &'a ExtentTable, written: usize) -> Option<ExtentStep<'a>> {
+        if written >= self.target_len || self.seg_idx >= table.segments.len() {
+            return None;
+        }
+        let seg = &table.segments[self.seg_idx];
+        let seg_avail = seg.len - self.seg_off;
+        let take = ((self.target_len - written) as u64).min(seg_avail) as usize;
+        let offset = self.seg_off;
+        self.seg_idx += 1;
+        self.seg_off = 0;
+        Some(match &seg.source {
+            None => ExtentStep::Zero { take },
+            Some(child) => ExtentStep::Read {
+                child,
+                offset,
+                take,
+            },
+        })
+    }
+}
+
+#[inline]
+fn next_transform_window(phys_offset: u64, total_take: usize, written: usize) -> Option<(u64, usize)> {
+    if written >= total_take {
+        return None;
+    }
+    let win_len = (total_take - written).min(MAX_TRANSFORM_WINDOW);
+    Some((phys_offset + written as u64, win_len))
+}
+
 fn execute_transform_window(
     upstreams: &Arc<[Arc<BlobPlan>]>,
     op: &Arc<dyn GatherTransform>,
@@ -838,61 +971,71 @@ fn execute_transform_window(
 ) -> VfsResult<ReadIntoOut> {
     let mut reads = Vec::new();
     op.plan_gather(phys_offset, dst.len(), &mut reads)?;
-    let (merged, slice_map) =
-        coalesce_gather_reads(&reads, upstreams.len(), op.max_gather_bytes())?;
+    let (merged, slice_map, total_bytes) = coalesce_gather_reads(
+        &reads,
+        upstreams.len(),
+        op.max_gather_bytes(),
+        op.coalesce_gap_bytes(),
+    )?;
 
     if merged.is_empty() {
-        let n = finish_transform_execute(op.as_ref(), phys_offset, &[], &slice_map, dst)?;
+        let n = finish_transform_execute(op.as_ref(), phys_offset, &[], &[], 0, &[], &slice_map, dst)?;
         return Ok(ReadIntoOut::Filled(n));
     }
 
-    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(merged.len());
+    let mut slab = vec![0u8; total_bytes];
     for (idx, m) in merged.iter().enumerate() {
         ctx.cancel.check()?;
-        let mut buf = vec![0u8; m.len];
-        match BlobExecutor::read_into(&upstreams[m.upstream_idx], ctx, m.offset, &mut buf)? {
+        let dst_slice = &mut slab[m.slab_off..m.slab_off + m.len];
+        match BlobExecutor::read_into(&upstreams[m.upstream_idx], ctx, m.offset, dst_slice)? {
             ReadIntoOut::Filled(n) => {
                 if n < m.len {
                     return Err(VfsError::corrupt_archive(
                         "truncated upstream span in GatherTransform",
                     ));
                 }
-                buffers.push(buf);
             }
             ReadIntoOut::Pending(first_fut) => {
+                // Release unused slab immediately if the very first span went async; otherwise
+                // keep the populated sync prefix `0..idx` and fetch `idx..` concurrently.
+                let slab_prefix = if idx == 0 { Vec::new() } else { slab };
                 let upstreams = Arc::clone(upstreams);
                 let op = Arc::clone(op);
                 let ctx = ctx.clone();
                 let dst_len = dst.len();
                 return Ok(ReadIntoOut::Pending(Box::pin(async move {
-                    let first_raw = first_fut.await?;
-                    if first_raw.len() < merged[idx].len {
-                        return Err(VfsError::corrupt_archive(
-                            "truncated upstream span in GatherTransform",
-                        ));
-                    }
-                    buffers.push(first_raw);
+                    let mut futs: Vec<BoxFuture<'static, VfsResult<Vec<u8>>>> =
+                        Vec::with_capacity(merged.len() - idx);
+                    futs.push(first_fut);
                     for next in &merged[idx + 1..] {
                         ctx.cancel.check()?;
-                        let raw = BlobExecutor::read_owned(
+                        let ma = BlobExecutor::read_owned(
                             &upstreams[next.upstream_idx],
                             &ctx,
                             next.offset,
                             next.len,
-                        )
-                        .await?;
-                        if raw.len() < next.len {
+                        );
+                        futs.push(match ma.try_into_ready() {
+                            Ok(res) => Box::pin(std::future::ready(res)),
+                            Err(fut) => fut,
+                        });
+                    }
+                    let async_bufs = TryJoinAll::new(futs).await?;
+                    for (buf, span) in async_bufs.iter().zip(&merged[idx..]) {
+                        if buf.len() < span.len {
                             return Err(VfsError::corrupt_archive(
                                 "truncated upstream span in GatherTransform",
                             ));
                         }
-                        buffers.push(raw);
                     }
                     let mut out = vec![0u8; dst_len];
                     let n = finish_transform_execute(
                         op.as_ref(),
                         phys_offset,
-                        &buffers,
+                        &merged,
+                        &slab_prefix,
+                        idx,
+                        &async_bufs,
                         &slice_map,
                         &mut out,
                     )?;
@@ -903,37 +1046,34 @@ fn execute_transform_window(
         }
     }
 
-    let n = finish_transform_execute(op.as_ref(), phys_offset, &buffers, &slice_map, dst)?;
+    let n = finish_transform_execute(
+        op.as_ref(),
+        phys_offset,
+        &merged,
+        &slab,
+        merged.len(),
+        &[],
+        &slice_map,
+        dst,
+    )?;
     Ok(ReadIntoOut::Filled(n))
 }
 
-async fn execute_transform_window_async(
+async fn execute_transform_window_owned(
     upstreams: &Arc<[Arc<BlobPlan>]>,
     op: &Arc<dyn GatherTransform>,
     ctx: &IoCtx,
     phys_offset: u64,
     win_len: usize,
 ) -> VfsResult<Vec<u8>> {
-    let mut reads = Vec::new();
-    op.plan_gather(phys_offset, win_len, &mut reads)?;
-    let (merged, slice_map) =
-        coalesce_gather_reads(&reads, upstreams.len(), op.max_gather_bytes())?;
-
-    let mut buffers = Vec::with_capacity(merged.len());
-    for m in &merged {
-        ctx.cancel.check()?;
-        let raw = BlobExecutor::read_owned(&upstreams[m.upstream_idx], ctx, m.offset, m.len).await?;
-        if raw.len() < m.len {
-            return Err(VfsError::corrupt_archive(
-                "truncated upstream span in GatherTransform",
-            ));
-        }
-        buffers.push(raw);
-    }
     let mut out = vec![0u8; win_len];
-    let n = finish_transform_execute(op.as_ref(), phys_offset, &buffers, &slice_map, &mut out)?;
-    out.truncate(n);
-    Ok(out)
+    match execute_transform_window(upstreams, op, ctx, phys_offset, &mut out)? {
+        ReadIntoOut::Filled(n) => {
+            out.truncate(n);
+            Ok(out)
+        }
+        ReadIntoOut::Pending(fut) => fut.await,
+    }
 }
 
 fn clamp_read(range: LogicalRange, offset: u64, requested: usize) -> Option<(u64, usize)> {

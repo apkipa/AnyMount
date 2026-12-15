@@ -10,6 +10,7 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
+use std::marker::PhantomData;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,6 +97,15 @@ impl fmt::Display for GraphError {
             Self::RuntimeInit { node, detail } => {
                 write!(f, "failed to initialize runtime state for '{node}': {detail}")
             }
+        }
+    }
+}
+
+impl GraphError {
+    pub fn invalid_param(id: &str, detail: impl Into<String>) -> Self {
+        Self::InvalidParam {
+            id: id.to_string(),
+            detail: detail.into(),
         }
     }
 }
@@ -296,6 +306,83 @@ pub trait SinkFactory: Send + Sync + fmt::Debug {
     fn validate(&self, sink_id: &str, params: &toml::Table) -> Result<(), GraphError>;
 }
 
+struct ParsedNodeFactory<P, V, FParse, FBuild> {
+    kind: &'static str,
+    parse: FParse,
+    build: FBuild,
+    _marker: PhantomData<fn() -> (P, V)>,
+}
+
+impl<P, V, FParse, FBuild> fmt::Debug for ParsedNodeFactory<P, V, FParse, FBuild> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedNodeFactory")
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl<P, V, FParse, FBuild> NodeFactory for ParsedNodeFactory<P, V, FParse, FBuild>
+where
+    P: DeserializeOwned + 'static,
+    V: 'static,
+    FParse: Fn(&str, P) -> Result<(NodeWiring, V), GraphError> + Send + Sync + 'static,
+    FBuild: Fn(&BuildCtx<'_>, V) -> Result<Arc<dyn FsNode>, GraphError> + Send + Sync + 'static,
+{
+    fn kind(&self) -> &str {
+        self.kind
+    }
+
+    fn inspect(&self, node_id: &str, params: &toml::Table) -> Result<NodeWiring, GraphError> {
+        let p: P = deserialize_params(node_id, params)?;
+        (self.parse)(node_id, p).map(|(wiring, _)| wiring)
+    }
+
+    fn build(
+        &self,
+        ctx: &BuildCtx<'_>,
+        params: &toml::Table,
+    ) -> Result<Arc<dyn FsNode>, GraphError> {
+        let p: P = deserialize_params(ctx.node_id, params)?;
+        let (_, validated) = (self.parse)(ctx.node_id, p)?;
+        (self.build)(ctx, validated)
+    }
+}
+
+struct TypedSinkFactory<P, FVal> {
+    kind: &'static str,
+    exec_model: SinkExecModel,
+    validate: FVal,
+    _marker: PhantomData<fn() -> P>,
+}
+
+impl<P, FVal> fmt::Debug for TypedSinkFactory<P, FVal> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypedSinkFactory")
+            .field("kind", &self.kind)
+            .field("exec_model", &self.exec_model)
+            .finish()
+    }
+}
+
+impl<P, FVal> SinkFactory for TypedSinkFactory<P, FVal>
+where
+    P: DeserializeOwned + 'static,
+    FVal: Fn(&str, P) -> Result<(), GraphError> + Send + Sync + 'static,
+{
+    fn kind(&self) -> &str {
+        self.kind
+    }
+
+    fn exec_model(&self) -> SinkExecModel {
+        self.exec_model
+    }
+
+    fn validate(&self, sink_id: &str, params: &toml::Table) -> Result<(), GraphError> {
+        let p: P = deserialize_params(sink_id, params)?;
+        (self.validate)(sink_id, p)
+    }
+}
+
 /// Open registry mapping TOML `type = "..."` strings to [`NodeFactory`] and [`SinkFactory`]
 /// implementations.
 #[derive(Debug, Default, Clone)]
@@ -315,6 +402,43 @@ impl GraphRegistry {
         self
     }
 
+    /// Register a node kind with a single shared `parse` step (returning `(NodeWiring, V)`) used
+    /// by both `inspect` and `build`, eliminating duplicate parameter deserialization & validation.
+    pub fn register_parsed_node<P, V, FParse, FBuild>(
+        &mut self,
+        kind: &'static str,
+        parse: FParse,
+        build: FBuild,
+    ) -> &mut Self
+    where
+        P: DeserializeOwned + 'static,
+        V: 'static,
+        FParse: Fn(&str, P) -> Result<(NodeWiring, V), GraphError> + Send + Sync + 'static,
+        FBuild: Fn(&BuildCtx<'_>, V) -> Result<Arc<dyn FsNode>, GraphError> + Send + Sync + 'static,
+    {
+        self.register_node(ParsedNodeFactory {
+            kind,
+            parse,
+            build,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Register a node kind whose TOML parameters `P` require no extra parsed intermediate state.
+    pub fn register_typed_node<P, FWiring, FBuild>(
+        &mut self,
+        kind: &'static str,
+        wiring: FWiring,
+        build: FBuild,
+    ) -> &mut Self
+    where
+        P: DeserializeOwned + 'static,
+        FWiring: Fn(&str, &P) -> Result<NodeWiring, GraphError> + Send + Sync + 'static,
+        FBuild: Fn(&BuildCtx<'_>, P) -> Result<Arc<dyn FsNode>, GraphError> + Send + Sync + 'static,
+    {
+        self.register_parsed_node(kind, move |id, p: P| Ok((wiring(id, &p)?, p)), build)
+    }
+
     pub fn with_node<F: NodeFactory + 'static>(mut self, factory: F) -> Self {
         self.register_node(factory);
         self
@@ -324,6 +448,25 @@ impl GraphRegistry {
         self.sinks
             .insert(factory.kind().to_string(), Arc::new(factory));
         self
+    }
+
+    /// Register a sink kind with automatic TOML parameter deserialization into `P`.
+    pub fn register_typed_sink<P, FVal>(
+        &mut self,
+        kind: &'static str,
+        exec_model: SinkExecModel,
+        validate: FVal,
+    ) -> &mut Self
+    where
+        P: DeserializeOwned + 'static,
+        FVal: Fn(&str, P) -> Result<(), GraphError> + Send + Sync + 'static,
+    {
+        self.register_sink(TypedSinkFactory {
+            kind,
+            exec_model,
+            validate,
+            _marker: PhantomData,
+        })
     }
 
     pub fn with_sink<F: SinkFactory + 'static>(mut self, factory: F) -> Self {

@@ -290,7 +290,7 @@ fn toml_graph_compiles_name_sanitizer() {
     let graph = LogicalGraph::from_toml_str(
         r#"
         [nodes.mem]
-        type = "mem_fs"
+        type = "memfs"
 
         [nodes.safe]
         type = "name_sanitizer"

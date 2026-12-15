@@ -121,15 +121,7 @@ pub trait FsNode: Send + Sync {
 /// Async handles implement `read_owned` / `write_owned` directly with owned `Vec<u8>`.
 pub trait MutableBlobHandle: Send + Sync {
     fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
-        match self.read_owned(ctx, offset, dst.len()).try_into_ready() {
-            Ok(Ok(bytes)) => {
-                let n = bytes.len().min(dst.len());
-                dst[..n].copy_from_slice(&bytes[..n]);
-                Ok(ReadIntoOut::Filled(n))
-            }
-            Ok(Err(e)) => Err(e),
-            Err(fut) => Ok(ReadIntoOut::Pending(fut)),
-        }
+        ReadIntoOut::from_maybe_async(self.read_owned(ctx, offset, dst.len()), dst)
     }
 
     fn read_owned(

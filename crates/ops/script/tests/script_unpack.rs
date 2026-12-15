@@ -314,7 +314,7 @@ fn graph_dsl_compiles_inline_unpack_script_and_enforces_sandbox() {
 version = 1
 
 [nodes.src]
-type = "mem_fs"
+type = "memfs"
 
 [nodes.unpacked]
 type = "unpack_script"

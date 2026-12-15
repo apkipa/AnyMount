@@ -10,7 +10,7 @@ name = "anymount"
 path = "src/main.rs"
 
 [features]
-default = ["webdav", "dokany", "fuse", "zip", "sevenz", "rar", "cache", "script"]
+default = ["webdav", "dokany", "fuse", "zip", "sevenz", "rar", "cache", "script", "mimalloc"]
 webdav = ["dep:anymount-sink-webdav"]
 dokany = ["dep:anymount-sink-dokany"]
 fuse = ["dep:anymount-sink-fuse"]
@@ -19,6 +19,7 @@ sevenz = ["dep:anymount-archive", "dep:anymount-op-7z"]
 rar = ["dep:anymount-archive", "dep:anymount-op-rar"]
 cache = ["dep:anymount-op-cache"]
 script = ["dep:anymount-op-script"]
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 anymount-archive = { workspace = true, features = ["graph"], optional = true }
@@ -36,6 +37,7 @@ anymount-sink-webdav = { workspace = true, optional = true }
 anymount-source-local.workspace = true
 anymount-source-memfs.workspace = true
 clap.workspace = true
+mimalloc = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -56,5 +58,14 @@ sevenz-rust2 = { workspace = true, features = ["compress"] }
 name = "vfs_read_e2e"
 harness = false
 
-[lints]
-workspace = true
+[[bench]]
+name = "gather_transform_eval"
+harness = false
+required-features = ["cache"]
+
+[lints.rust]
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

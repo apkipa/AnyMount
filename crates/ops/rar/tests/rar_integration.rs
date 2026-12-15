@@ -86,19 +86,38 @@ fn rar5_solid_compressed_caches_batch_and_supports_random_slices() {
         let names: Vec<_> = inner_root.iter().map(|m| m.canonical_name.as_ref()).collect();
         assert_eq!(names, vec!["c.txt", "docs"]);
 
-        // Reading first file triggers single-pass solid batch caching!
+        // Reading a.txt -> b.bin -> c.txt sequentially reuses ONE live solid stream
+        // without speculatively decompressing unrequested future files ahead of time!
         assert_eq!(read_all(&unpack, &ctx, "solid.rar/docs/a.txt").await, payload_a);
-        assert!(
-            pool.decoded_entry_count() >= 3,
-            "solid RAR batch should cache siblings in one pass"
-        );
+        assert_eq!(pool.stream_open_count(), 1);
+        assert_eq!(pool.decoded_entry_count(), 1);
         assert_eq!(read_all(&unpack, &ctx, "solid.rar/docs/sub/b.bin").await, payload_b);
+        assert_eq!(pool.stream_open_count(), 1);
         assert_eq!(read_all(&unpack, &ctx, "solid.rar/c.txt").await, payload_c);
+        assert_eq!(pool.stream_open_count(), 1);
+        assert_eq!(pool.decoded_entry_count(), 3);
 
-        // Random mid-file slice read.
+        // Random mid-file slice & backward read hit DecodedEntryCache with 0 extra stream opens.
         let (_, plan) = unpack.open_read(&ctx, p("solid.rar/c.txt")).await.unwrap();
         let mid = BlobExecutor::read_owned(&plan, &ctx, 6, 5).await.unwrap();
         assert_eq!(mid, b"final");
+        assert_eq!(read_all(&unpack, &ctx, "solid.rar/docs/a.txt").await, payload_a);
+        assert_eq!(pool.stream_open_count(), 1);
+
+        // Jumping directly to c.txt on a fresh pool captures skipped predecessors in 1 pass.
+        let pool2 = ArchivePool::with_default_budgets();
+        let mut b2 = Builder::new(ArchiveVersion::Rar50).store(false).solid(true);
+        b2.add_bytes(b"docs/a.txt".to_vec(), payload_a.clone(), None, None).unwrap();
+        b2.add_bytes(b"docs/sub/b.bin".to_vec(), payload_b.clone(), None, None).unwrap();
+        b2.add_bytes(b"c.txt".to_vec(), payload_c.clone(), None, None).unwrap();
+        let mem2 = Arc::new(MemFs::new(0x21));
+        mem2.state().insert_file(p("solid.rar"), b2.to_bytes().unwrap()).unwrap();
+        let unpack2 = UnpackNode::from_registry(mem2, &reg, Arc::clone(&pool2), 0x3334);
+        assert_eq!(read_all(&unpack2, &ctx, "solid.rar/c.txt").await, payload_c);
+        assert_eq!(pool2.stream_open_count(), 1);
+        assert_eq!(pool2.decoded_entry_count(), 3);
+        assert_eq!(read_all(&unpack2, &ctx, "solid.rar/docs/a.txt").await, payload_a);
+        assert_eq!(pool2.stream_open_count(), 1);
     });
 }
 
@@ -196,7 +215,7 @@ fn toml_graph_compiles_fused_unpack_with_rar_driver() {
     let graph = LogicalGraph::from_toml_str(
         r#"
         [nodes.mem]
-        type = "mem_fs"
+        type = "memfs"
 
         [nodes.rar]
         type = "unpack"
@@ -217,4 +236,63 @@ fn toml_graph_compiles_fused_unpack_with_rar_driver() {
         node.capabilities().mutability,
         anymount_core::Mutability::ReadOnly
     );
+}
+
+#[test]
+fn large_rar5_streaming_reuses_live_cursor_across_sequential_skip_and_backward_seek() {
+    futures_lite::future::block_on(async {
+        // Multi-file solid RAR5 with `decode_budget = 0`: proves ONE single live stream traverses
+        // prefix -> 192 KiB multi-chunk file -> tail file with `stream_open_count == 1`.
+        let prefix = b"prefix entry before big rar file".to_vec();
+        let payload: Vec<u8> = (0..192 * 1024).map(|i| ((i * 73 + 29) & 0xFF) as u8).collect();
+        let tail = b"tail entry right after big rar file!".to_vec();
+        let mut b = Builder::new(ArchiveVersion::Rar50).solid(true);
+        b.add_bytes(b"prefix.txt".to_vec(), prefix.clone(), None, None)
+            .unwrap();
+        b.add_bytes(b"stream.bin".to_vec(), payload.clone(), None, None)
+            .unwrap();
+        b.add_bytes(b"tail.txt".to_vec(), tail.clone(), None, None)
+            .unwrap();
+        let raw_rar = b.to_bytes().unwrap();
+
+        let mem = Arc::new(MemFs::new(0x95));
+        mem.state().insert_file(p("big.rar"), raw_rar).unwrap();
+        let pool = ArchivePool::new(4 * 1024 * 1024, 0);
+        let reg = ArchiveRegistry::new().with_format(RarFormat::new());
+        let unpack = UnpackNode::from_registry(mem, &reg, Arc::clone(&pool), 0x96);
+        let ctx = IoCtx::default();
+
+        assert_eq!(read_all(&unpack, &ctx, "big.rar/prefix.txt").await, prefix);
+        assert_eq!(pool.stream_open_count(), 1);
+
+        let (meta, plan) = unpack.open_read(&ctx, p("big.rar/stream.bin")).await.unwrap();
+        assert_eq!(meta.blob_size(), Some(payload.len() as u64));
+
+        let mut reconstructed = Vec::new();
+        let mut off = 0u64;
+        while (off as usize) < payload.len() {
+            let chunk = BlobExecutor::read_owned(&plan, &ctx, off, 32 * 1024)
+                .await
+                .unwrap();
+            assert!(!chunk.is_empty());
+            reconstructed.extend_from_slice(&chunk);
+            off += chunk.len() as u64;
+        }
+        assert_eq!(reconstructed, payload);
+        assert_eq!(pool.stream_open_count(), 1);
+
+        assert_eq!(read_all(&unpack, &ctx, "big.rar/tail.txt").await, tail);
+        assert_eq!(pool.stream_open_count(), 1);
+        assert_eq!(pool.decoded_entry_count(), 0);
+
+        let mid = BlobExecutor::read_owned(&plan, &ctx, 50_000, 1024).await.unwrap();
+        assert_eq!(mid, &payload[50_000..51_024]);
+        assert_eq!(pool.stream_open_count(), 2);
+        let jumped = BlobExecutor::read_owned(&plan, &ctx, 140_000, 2048).await.unwrap();
+        assert_eq!(jumped, &payload[140_000..142_048]);
+        assert_eq!(pool.stream_open_count(), 2);
+        let rewound = BlobExecutor::read_owned(&plan, &ctx, 77, 512).await.unwrap();
+        assert_eq!(rewound, &payload[77..589]);
+        assert_eq!(pool.stream_open_count(), 3);
+    });
 }

@@ -49,7 +49,7 @@ flowchart TB
 
     subgraph DP["数据面 (Data Plane — Immutable ExecutionPlan Snapshot)"]
         direction LR
-        SRC["叶子入口 (local · mem_fs · opendal)"]
+        SRC["叶子入口 (local · memfs · opendal)"]
         TREE["树与路由层 (Radix Trie · MaybeAsync · Combine · Overlay · Unpack)"]
         PROJ["命名空间投影层 (CaseFold · NameSanitizer · 懒 DirHandle)"]
         BLOB["展平数据面 (BlobPlan · BlobExecutor · 显式 Cache · Wasmtime)"]
@@ -414,7 +414,7 @@ pub trait MutableBlobHandle: Send + Sync {
 | 节点类型 | 读写性 | 核心职责与特性 | 目标版本 |
 | :--- | :--- | :--- | :--- |
 | `local` | `Writable` | 宿主本地路径源（目录即 `Tree`，单文件即 `Blob`）；v0.1 提供 Windows 原生 NT 同步 / IOCP Proactor 与 Linux `rustix` `openat2`/`pread`/`pwrite`/`fstatvfs`（`io_uring` 与只读 FUSE Passthrough 归入 v0.2） | v0.1 |
-| `mem_fs` | `Writable` | 纯内存文件系统（支持可选 `quota` 字节配额、`OutOfSpace` 限流与真实 `volume_space_hint`；空构造即空树，配 `read_only` 可作只读空根）；零拷贝切片，卸载即焚 | v0.1 |
+| `memfs` | `Writable` | 纯内存文件系统（支持可选 `quota` 字节配额、`OutOfSpace` 限流与真实 `volume_space_hint`；空构造即空树，配 `read_only` 可作只读空根）；零拷贝切片，卸载即焚 | v0.1 |
 | `opendal` | 按后端 | 聚合 S3 / WebDAV / SFTP / HTTP / 主流网盘，原生 Async Stream | v0.2 |
 
 #### ② 结构与路由算子（Structure Operators：`FsNode(×N) → FsNode`）
@@ -528,7 +528,7 @@ pub trait MutableBlobHandle: Send + Sync {
 * **编译期静态绑定，零运行期透传**：图编译器将逻辑图（`LogicalGraph`）按每个出口声明的 `SinkExecModel` 特化编译为物理执行图，彻底解除 `anymount-sinks` 与 `anymount-sources` 的依赖，并保持 `IoCtx` 零驱动泄漏：
   * **`SinkExecModel::SyncThreadPool`（WinFsp / Dokany / 同步 FUSE）→ `SyncLocal`**：元数据与读写均在当前工作线程同步直跑。Windows 全链路直调原生 **`ntdll!Nt*`**（彻底脱离 Win32 `CreateFileW` / `OVERLAPPED` / `std::fs`）：打开句柄不带 `FILE_SYNCHRONOUS_IO_*` 且不绑 IOCP，用 `NtReadFile`/`NtWriteFile`（直传 `ByteOffset: *const i64`，原子追加用 `FILE_WRITE_TO_END_OF_FILE = -1`）+ TLS `NtCreateEvent` 既绕开 `FO_SYNCHRONOUS_IO` 内核串行锁，又免去 IOCP 切换与缓冲拷贝；Linux 用纯安全 `rustix` `pread`/`pwrite`；慢盘（如 SMB / 休眠 HDD）防饿死同一盘符其它分支由出口按源并发信号量兜底，编译器不做黑盒硬件猜测；
   * **`SinkExecModel::AsyncEventLoop`（WebDAV / NFSv3 / 异步 FUSE）→ `AsyncLocal`**：鉴于 NT 内核 `NtCreateFile` / `NtQueryInformationFile` / `NtSetInformationFile` / `NtFlushBuffersFileEx` 本质同步，元数据与目录枚举卸载至专属阻塞池；数据面通过 `NtReadFile`/`NtWriteFile` 直接将堆上 `Arc<InFlightNtOp>` 作为 `ApcContext` 投递至共享 `IocpReactor`（经 `NtSetInformationFile(FileIoCompletionNotificationInformation)` 开启 `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`，若失败如 Wine/部分重定向驱动不支持则安全退回普通完成包；完成时直读 `IO_STATUS_BLOCK` 的原生 `NTSTATUS` 与 `Information`，零 `OVERLAPPED` / `GetOverlappedResult`；纯 `std::task::Waker` 驱动，零 Tokio 依赖）或 Linux `io_uring + RWF_NOWAIT`（受容器 `seccomp` 禁用时静默退回专属 `pread` 阻塞池）；
-  * 若多出口共享同一有状态节点（`overlay` / `unpack` TOC / `block_cache` / `mem_fs`），仅实例化极薄的物理外壳并经 **`StatefulRegistry`** 共享同一份 `Arc<State>`。
+  * 若多出口共享同一有状态节点（`overlay` / `unpack` TOC / `block_cache` / `memfs`），仅实例化极薄的物理外壳并经 **`StatefulRegistry`** 共享同一份 `Arc<State>`。
 * **原生 NT 单次相对路径打开、批量列举与 POSIX Unlink/Rename**：
   * Windows `LocalSource` 持有根句柄，将整条多段相对路径 `L"a\\b\\c.txt"` 直接传给 `NtCreateFile(OBJECT_ATTRIBUTES.RootDirectory = root_handle)`，**1 次系统调用直达目标**（支持 32,767 UTF-16 字符、零 `MAX_PATH` 限制；开启 `block_symlinks = true` 时附加 `OBJ_DONT_REPARSE` 仍为 1 次系统调用；根重开通过空 `ObjectName` 原地重开同一内核对象）；统一带 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`，句柄绑定到 `BlobPlan` 生命周期，关闭即 `NtClose`，内部经 `Weak<OsFileIdentity>` 对同文件高并发打开去重防句柄耗尽、绝不留僵尸锁；
   * 目录列举直调 `NtQueryDirectoryFileEx(FileIdBothDirectoryInformation)` 以 64 KiB 批次一次性取回名称、大小、四时间戳、属性与 `FileId`（0 次逐文件 `stat`）；删除与重命名直调 `NtSetInformationFile(FileDispositionInformationEx / FileRenameInformationEx)` 启用 Win10+ NTFS `FILE_DISPOSITION_POSIX_SEMANTICS` / `FILE_RENAME_POSIX_SEMANTICS`（实现真 `unlink-while-open` 且无 `DELETE_PENDING` 僵尸锁，非 NTFS 卷自动回退旧信息类）。
@@ -540,6 +540,12 @@ pub trait MutableBlobHandle: Send + Sync {
 * **Stage 1：图编译器与 L1 分块零拷贝数据面（v0.1 – v0.2）**
   1. **静态路径路由编译**：将 `combine` + `sub_tree` + 固定前缀 `filter` / 可逆前缀 `path_rewrite` 折叠为扁平 **Radix Trie**（通用 glob/size 过滤仍按需下推但保留动态判定）；
   2. **零拷贝视图切片 + L1 分块原地核链**：多层 `LogicalRange` 合并为单次物理偏移读；`KernelChain` 以算法中立的 `(Arc<dyn InPlaceKernel>, offset_bias)` 列表原地执行，大块按 `32 KiB` L1d 分块避免 DRAM 多趟搬运（双平台实测见 `bench/KERNEL_FUSION_BENCH.md`：比原 256B LUT 折叠快 2.8–3.0×，实机 Dokany 64 KiB 距理想手写 SIMD 单循环仅差 3.2%）。
+  3. **异步数据面缓冲演进（TODO / v0.2）**：评估将 `AsyncBlobLeaf` / `BlobExecutor::read_owned` 返回类型从 `Vec<u8>` 演进为 `Bytes`（或带 Drop 自动回收的对象池 `Bytes::from_owner`），使空核链命中 `Memory` / `block_cache` / 归档缓存时向 WebDAV / FUSE3 零拷贝切片移交，并消除高并发异步读的频繁 `Vec` 分配抖动。
+  4. **`memfs` 分块稀疏存储与内存策略（TODO / v0.2）**：将 `MemFileData` 从单块连续 `Vec<u8>` 演进为「小文件内联（`Inline`）+ 固定页分块稀疏表（`Paged`，类 Linux `tmpfs`）」，消除大文件倍增扩容拷贝、`truncate` 不释放 `capacity` 及稀疏空洞占满内存问题，并精确计量 `MemQuota`；基于按页独立分配提供两个**正交可选开关**（均默认关闭）：`no_paging`（强依赖 `quota`，Windows `VirtualLock` / Linux `mlock` 防换出）与 `zeroize`（截断/释放前显式擦除，供敏感临时文件/凭据场景按需开启）。
+  5. **OS 页缓存与内存压力协同（TODO / v0.2）**：只读挂载点（`Mutability::ReadOnly`）为 Linux FUSE3 提供可选内核 Page Cache 开关（`FOPEN_KEEP_CACHE` + 非零 `attr_ttl`）消除双缓存；用户态 `block_cache` / `ArchivePool` 接入 OS 低内存事件（Windows `CreateMemoryResourceNotification` / Linux PSI `/proc/pressure/memory`），低内存时主动淘汰冷块并配合 `mimalloc` purge 归还物理页。
+  6. **纯 Sans-I/O 流式算子归位与 7z 后端演进（TODO / v0.2）**：
+     * 引入 `decompress`（Zstd / Gzip / BZip2 / LZ4）时，在 `anymount-core` 的 `BlobExecutor` 中抽象统一 `StreamTransform` / `StreamDecoder`（纯 `feed(&[u8])` + `step(dst) -> Done | NeedInput`），收口 `FlateStreamLeaf` 里的 `MaybeAsync` 驱动循环，使同步 `read_into` 直接原地解压入 `dst: &mut [u8]`（0 输出 `Vec` 拷贝）；未来待 Rust 稳定双向 `Coroutine` 后可进一步降低复杂 Sans-I/O 状态机手写成本；
+     * 7z 保持默认 `sevenz-rust2`（纯 Rust / Apache-2.0 / 加密与限额完备；已源码排除 `zesven 3.2.0` 因流式/异步整块进内存且未实装 AES 加密；v0.1 已落地基于 `SolidStreamPool` 的 7z 固实块级 / RAR 固实整包级单一活流游标），v0.2 评估将 `sevenz-turbo`（需 `default-features = false` + `native-crypto` + `bzip2-permissive` 避开 LGPL / `aws-lc-rs`）作为可选高速解码后端。
 * **Stage 2（TODO / v0.3）：运行期用户自定义热路径与安全 JIT 融合**
   1. **L1 `subgraph` 宏节点**：子图打包复用，构图期完全内联，0 开销；
   2. **L2 `wasm_node`（Wasmtime + Cranelift JIT，TODO）**：支持 **C / Rust / Zig（`-O3 -msimd128`）** 编出的跨平台 `.wasm`（若本机装有 `clang`/`zig cc`，支持源码自动增量编译热重载）：
@@ -573,7 +579,7 @@ fn list(&self, ctx: &IoCtx, path: VfsPathRef<'_>, limit: Option<usize>) -> Maybe
 
 ### 6.3 各出口平台必过契约
 * **Dokany / WinFsp（Windows）**：
-  * **卷容量**：只读卷上报 `FILE_READ_ONLY_VOLUME` + `free = 0`；可写 / `Partial` 卷透传 `volume_space_hint`（`mem_fs` 若未配额则上报非零默认可用空间，防 Explorer 拒绝粘贴）；
+  * **卷容量**：只读卷上报 `FILE_READ_ONLY_VOLUME` + `free = 0`；可写 / `Partial` 卷透传 `volume_space_hint`（`memfs` 若未配额则上报非零默认可用空间，防 Explorer 拒绝粘贴）；
   * **安全描述符**：v0.1 Dokany 的 `GetFileSecurity` 返回 `STATUS_NOT_IMPLEMENTED`，交由 Dokany 2.x 内置 `DefaultGetFileSecurity` 自动生成当前用户与认证用户 SDDL；v0.2 计划支持自定义最小权限 SDDL（当前用户 SID + `SYSTEM` + `Administrators`）与可选 `WinFsp` 出口；
   * **2 阶段删除与句柄表安全**：Dokany 2.x 在 `DeleteFile`/`DeleteDirectory` 执行预检（`check_deletable`），真正删除在 `Cleanup`（`delete_pending != 0`）释放句柄后执行；`MoveFile` 同步更新 `DokanFileContext` 路径；所有句柄由无锁 `sharded_slab::Slab<DokanFileContext>` 托管（原始 key 直存 `context`），`CloseFile` 走非阻塞 `Slab::remove`，卸载时 `DokanCloseHandle` 排空所有工作线程并回收残留句柄；
   * **挂载点体验**：支持 `"X:"`、`"auto"`（进程锁串行探测可用盘符）、空 NTFS 目录挂载与 `volume_label`；`FILETIME` 双向转换做饱和钳制。
@@ -643,7 +649,7 @@ writable = false
 [nodes.mod_upper]
 type = "local"
 path = "D:/Games/SampleGame_ModOverrides"
-writable = true                    # overlay.upper 必须具备写能力（也可换成 mem_fs）
+writable = true                    # overlay.upper 必须具备写能力（也可换成 memfs）
 
 [nodes.unpacked_pak]
 type = "unpack"
@@ -738,6 +744,6 @@ max_propfind_depth = 1
 
 | 阶段 | 目标里程碑 | 核心交付 |
 | :--- | :--- | :--- |
-| **v0.1（骨架 + 跨平台端到端 MVP）** | 跑通“配置 → 校验编译 → Windows/Linux 多出口实机挂载” | 16-crate 嵌套 Rust Workspace（14/16 `forbid(unsafe_code)` + `[workspace.dependencies]` + `anymount-cli` 独立 feature 裁剪）；实现精简无冗余 `anymount-core`（统一单 Trait `FsNode`、`open_read -> (NodeMeta, BlobPlan)`、`tokio-util` `CancelToken`、`BlobExecutor`、`Timestamp` 跨平台时间换算、`VfsError`）、`anymount-encoding`（`encoding_rs`/`oem_cp`/`crc32fast`/`CrossEntropyDetector`）与开放控制反转 **`anymount-graph`**（`NodeFactory`/`SinkFactory` + 类型擦除 `StatefulRegistry`，零具体节点依赖）；入口：`local`（Windows 纯原生 NT 单次相对路径 + IOCP；Linux 纯安全 `rustix` `openat2(NO_SYMLINKS\|BENEATH)` + `pread`/`pwrite` + `fstatvfs`）、`mem_fs`；算子：`combine`、`read_only`、`filter`（`globset`）、`sub_tree`、`sub_range`、`xor`（含 Rust SIMD）、`name_sanitizer`（全角可读/双射 `percent` + 保留扩展名 `~<4hex>` 消歧与 `disambiguate_case`）、**融合归档算子 `anymount-archive`（`type = "unpack"`：两阶段 `suffix`/`magic` 检测 + 魔数优先分发 + 任意顺序递归嵌套 + 共享 `ArchivePool`）**配可插拔格式驱动 `zip`（`rawzip` + `flate2(zlib-rs)`）、`7z`（`sevenz-rust2` Apache-2.0）、`rar`（`rars` Apache-2.0）与 `unpack_script`（QuickBMS 模型冷路径 Rhai 沙箱格式驱动）、`block_cache`（`moka` W-TinyLFU）、`meta_cache`（`moka` TTL）、`overlay`（`async-lock` + `none`/`memory`）；出口：**WebDAV（`dav-server 0.12` + `hyper 1`）** + **Windows Dokany 2.x**（`libloading` 动态加载 `dokan2.dll`，实机盘符挂载）+ **Linux FUSE3**（`fuse3 0.10` + Tokio + 无特权 `fusermount3`，WSL2/Linux 实机挂载）；`run` / `validate` / `ls` / `explain` CLI 与 `tracing` 基建。 |
-| **v0.2（优化器 + 进阶存储/协议）** | 路由优化与远程生态完备 | 静态 Radix Trie 编译、`StatefulRegistry` + 4 阶段热重载事务（`ArcSwap` + `Draining`）；`seek_bridge`、`cipher`/`decompress`（含增量 Checkpoint 索引）、`chunker`/`path_rewrite`、`subgraph`；可选 **WinFsp**（独立开源 feature + 门控 `STATUS_PENDING`）、Linux `io_uring` / FUSE 6.9+ 只读内核 Passthrough 绑定 / **OpenDAL** / **NFSv3 (`nfsserve`)** 与 `daemon` 本地 IPC。 |
+| **v0.1（骨架 + 跨平台端到端 MVP）** | 跑通“配置 → 校验编译 → Windows/Linux 多出口实机挂载” | 16-crate 嵌套 Rust Workspace（14/16 `forbid(unsafe_code)` + `[workspace.dependencies]` + `anymount-cli` 独立 feature 裁剪与默认可选 `mimalloc` 全局分配器）；实现精简无冗余 `anymount-core`（统一单 Trait `FsNode`、`open_read -> (NodeMeta, BlobPlan)`、`tokio-util` `CancelToken`、`BlobExecutor`、`Timestamp` 跨平台时间换算、`VfsError`）、`anymount-encoding`（`encoding_rs`/`oem_cp`/`crc32fast`/`CrossEntropyDetector`）与开放控制反转 **`anymount-graph`**（`NodeFactory`/`SinkFactory` + 类型擦除 `StatefulRegistry`，零具体节点依赖）；入口：`local`（Windows 纯原生 NT 单次相对路径 + IOCP；Linux 纯安全 `rustix` `openat2(NO_SYMLINKS\|BENEATH)` + `pread`/`pwrite` + `fstatvfs`）、`memfs`；算子：`combine`、`read_only`、`filter`（`globset`）、`sub_tree`、`sub_range`、`xor`（含 Rust SIMD）、`name_sanitizer`（全角可读/双射 `percent` + 保留扩展名 `~<4hex>` 消歧与 `disambiguate_case`）、**融合归档算子 `anymount-archive`（`type = "unpack"`：两阶段 `suffix`/`magic` 检测 + 魔数优先分发 + 任意顺序递归嵌套 + 共享 `ArchivePool` + 流级活游标池 `SolidStreamPool`）**配可插拔格式驱动 `zip`（`rawzip` + 纯 Sans-I/O `flate2::Decompress` `FlateStreamLeaf`）、`7z`（`sevenz-rust2` 整块单一流游标）、`rar`（`rars` 固实单一流 / 单成员流游标）与 `unpack_script`（QuickBMS 模型冷路径 Rhai 沙箱格式驱动）、`block_cache`（`moka` W-TinyLFU）、`meta_cache`（`moka` TTL）、`overlay`（`async-lock` + `none`/`memory`）；出口：**WebDAV（`dav-server 0.12` + `hyper 1`）** + **Windows Dokany 2.x**（`libloading` 动态加载 `dokan2.dll`，实机盘符挂载）+ **Linux FUSE3**（`fuse3 0.10` + Tokio + 无特权 `fusermount3`，WSL2/Linux 实机挂载）；`run` / `validate` / `ls` / `explain` CLI 与 `tracing` 基建。 |
+| **v0.2（优化器 + 进阶存储/协议）** | 路由优化与远程生态完备 | 静态 Radix Trie 编译、`StatefulRegistry` + 4 阶段热重载事务（`ArcSwap` + `Draining`）；`AsyncBlobLeaf`/`read_owned` 演进为 `Bytes`/池化缓冲（空核链零拷贝切片 + 降分配抖动）；`memfs` 升级为 `Inline` + 固定页分块稀疏存储及正交可选 `no_paging`（强绑 `quota`）/ `zeroize`；FUSE3 只读内核 Page Cache 开关与 `block_cache`/`ArchivePool` OS 内存压力监听联动 `mimalloc` purge；`BlobExecutor` 统一纯 Sans-I/O `StreamTransform` 驱动、`seek_bridge`（小字典流如 Deflate 32 KiB 窗口 `inflateCopy` / Zstd 帧增量 Checkpoint 索引）、可选 `sevenz-turbo` 后端、`cipher`/`decompress`、`chunker`/`path_rewrite`、`subgraph`；可选 **WinFsp**（独立开源 feature + 门控 `STATUS_PENDING`）、Linux `io_uring` / FUSE 6.9+ 只读内核 Passthrough 绑定 / **OpenDAL** / **NFSv3 (`nfsserve`)** 与 `daemon` 本地 IPC。 |
 | **v0.3（沙箱扩展 + JIT TODO + 可视化 UI）** | 运行期 C/Rust/Zig 扩展、安全 JIT 与节点图前端 | `anymount-wasm`（**Wasmtime / Cranelift JIT** 插件运行期热加载，支持 C/Rust/Zig `-O3 -msimd128` 编译 `.wasm`、冷路径下沉 `BlobPlan` 及可选多节点 Wasm SIMD128 融合）、`pack`、`binary_patch`、可选 `subprocess_node`；控制面 HTTP/WS API（`NodeDescriptor` 反射 + Draft 诊断 + QuickFix），对接 ComfyUI 风格节点图前端。 |

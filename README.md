@@ -13,7 +13,7 @@ Sources                 Operators (Composable DAG)                    Sinks
 ───────                 ──────────────────────────                    ─────
 local (NT/IOCP,         unpack (zip / 7z / rar, magic-first,          dokany (Windows 2.x,
        rustix/openat2)          recursive, shared ArchivePool)                dokan2.dll)
-mem_fs (quota-aware) -> unpack_script (cold-path Rhai -> BlobPlan) -> fuse   (Linux FUSE3,
+memfs (quota-aware) -> unpack_script (cold-path Rhai -> BlobPlan) -> fuse   (Linux FUSE3,
                         xor / sub_range / sub_tree / read_only                fuse3 raw API)
                         overlay (CoW + memory whiteout)               webdav (HTTP/1.1,
                         combine / filter / name_sanitizer                     dav-server)
@@ -34,7 +34,7 @@ mem_fs (quota-aware) -> unpack_script (cold-path Rhai -> BlobPlan) -> fuse   (Li
 | Category | Type (`TOML`) | Crate | Notes |
 | :--- | :--- | :--- | :--- |
 | **Sources** | `local` | `anymount-source-local` | Windows native `ntdll!Nt*` + IOCP Proactor; Linux `rustix` `openat2(NO_SYMLINKS \| BENEATH)` + `pread`/`pwrite` + `fstatvfs` |
-| | `mem_fs` | `anymount-source-memfs` | In-memory writable FS with optional `quota` enforcement (`OutOfSpace`) and real `volume_space_hint` |
+| | `memfs` | `anymount-source-memfs` | In-memory writable FS with optional `quota` enforcement (`OutOfSpace`) and real `volume_space_hint` |
 | **Structure Ops** | `combine` | `anymount-ops` | Multi-prefix mount table with nested shadowing, virtual ancestors, and mountpoint protection (`Busy`) |
 | | `overlay` | `anymount-ops` | Multi-layer read-only union or CoW overlay (`upper` + `whiteout = "memory" \| "none"`, `case_policy = "shadow" \| "passthrough"`) |
 | | `sub_tree` | `anymount-ops` | Mount a sub-path as a new root |
@@ -92,7 +92,7 @@ cargo run -p anymount-cli -- run examples/memfs_webdav.toml
 
 All configs in [`examples/`](examples/) pass `anymount validate` and `anymount explain` directly from the repository root:
 
-- [`examples/memfs_webdav.toml`](examples/memfs_webdav.toml) — Zero-prerequisite writable `mem_fs` (with quota) served over WebDAV.
+- [`examples/memfs_webdav.toml`](examples/memfs_webdav.toml) — Zero-prerequisite writable `memfs` (with quota) served over WebDAV.
 - [`examples/repo_preview_webdav.toml`](examples/repo_preview_webdav.toml) — Read-only local directory preview with OS-junk filtering, Windows filename sanitization, TTL metadata caching, and WebDAV.
 - [`examples/archive_overlay_windows.toml`](examples/archive_overlay_windows.toml) — Archive unpacking (`zip` / `7z` / `rar`) + `block_cache` + `xor` + CoW `overlay` + `combine` dual-mounted to Windows Dokany + WebDAV.
 - [`examples/archive_overlay_linux.toml`](examples/archive_overlay_linux.toml) — Archive unpacking + `block_cache` + CoW `overlay` + `combine` dual-mounted to Linux FUSE3 + WebDAV.

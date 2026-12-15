@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anymount_core::{
-    BasicAttrPatch, BlobExecutor, BlobPlan, Capabilities, CaseSemantics, CreateDisposition,
-    DeleteKind, FsNode, IoCtx, MaybeAsync, Mutability, MutableBlobHandle, NodeKey, NodeMeta,
-    VfsError, VfsErrorKind, VfsPath, VfsPathRef, VfsResult, VolumeSpace,
+    BasicAttrPatch, BlobExecutor, BlobPlan, BoxFuture, Capabilities, CaseSemantics,
+    CreateDisposition, DeleteKind, FsNode, IoCtx, MaybeAsync, Mutability, MutableBlobHandle,
+    NodeKey, NodeMeta, VfsError, VfsErrorKind, VfsPath, VfsPathRef, VfsResult, VolumeSpace,
 };
 use async_lock::Mutex as AsyncMutex;
 use parking_lot::RwLock;
@@ -271,114 +271,250 @@ impl OverlayNode {
         }
         Some(false)
     }
+    fn resolve_overlay<Q: OverlayQuery>(
+        &self,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+    ) -> MaybeAsync<VfsResult<Q::Output>> {
+        if let Err(e) = ctx.cancel.check() {
+            return MaybeAsync::ready(Err(e));
+        }
+        if Self::is_hidden_stage_path(path) {
+            return MaybeAsync::ready(Err(VfsError::not_found("not found")));
+        }
+        if self.whiteout == WhiteoutMode::Memory
+            && self
+                .state
+                .is_whiteout_or_ancestor_whiteout(|s| self.norm_key(s), path)
+        {
+            return MaybeAsync::ready(Err(VfsError::not_found(format!("whiteout: {path}"))));
+        }
+
+        // Sync fast-path (0 Box::pin / 0 clones when all touched layers are Sync).
+        if let Some(upper) = &self.upper {
+            match Self::ancestor_is_blob_sync_fast(upper.as_ref(), ctx, path) {
+                Some(true) => {
+                    return MaybeAsync::ready(Err(VfsError::not_found(format!(
+                        "ancestor occluded by file in upper: {path}"
+                    ))));
+                }
+                Some(false) => match Q::call(upper.as_ref(), ctx, path).try_into_ready() {
+                    Ok(Ok(out)) => {
+                        return MaybeAsync::ready(Ok(Q::decorate(self, path, out, true)));
+                    }
+                    Ok(Err(e)) if e.kind() == VfsErrorKind::NotFound => {}
+                    Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
+                    Err(fut) => {
+                        return MaybeAsync::pending(resolve_overlay_resume::<Q>(
+                            self.clone(),
+                            ctx.clone(),
+                            path.to_owned_path(),
+                            OverlayResume::UpperQueryPending(fut),
+                        ));
+                    }
+                },
+                None => {
+                    return MaybeAsync::pending(resolve_overlay_resume::<Q>(
+                        self.clone(),
+                        ctx.clone(),
+                        path.to_owned_path(),
+                        OverlayResume::CheckUpper,
+                    ));
+                }
+            }
+        }
+
+        if self.is_lower_occluded(path) {
+            return MaybeAsync::ready(Err(VfsError::not_found(format!(
+                "lower occluded by opaque/whiteout: {path}"
+            ))));
+        }
+
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if let Err(e) = ctx.cancel.check() {
+                return MaybeAsync::ready(Err(e));
+            }
+            match Self::ancestor_is_blob_sync_fast(layer.as_ref(), ctx, path) {
+                Some(true) => {
+                    return MaybeAsync::ready(Err(VfsError::not_found(format!(
+                        "ancestor occluded by file in higher layer: {path}"
+                    ))));
+                }
+                Some(false) => match Q::call(layer.as_ref(), ctx, path).try_into_ready() {
+                    Ok(Ok(out)) => {
+                        return MaybeAsync::ready(Ok(Q::decorate(self, path, out, false)));
+                    }
+                    Ok(Err(e)) if e.kind() == VfsErrorKind::NotFound => {}
+                    Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
+                    Err(fut) => {
+                        return MaybeAsync::pending(resolve_overlay_resume::<Q>(
+                            self.clone(),
+                            ctx.clone(),
+                            path.to_owned_path(),
+                            OverlayResume::LowerQueryPending(idx, fut),
+                        ));
+                    }
+                },
+                None => {
+                    return MaybeAsync::pending(resolve_overlay_resume::<Q>(
+                        self.clone(),
+                        ctx.clone(),
+                        path.to_owned_path(),
+                        OverlayResume::CheckLower(idx),
+                    ));
+                }
+            }
+        }
+
+        MaybeAsync::ready(Err(VfsError::not_found(format!("path not found: {path}"))))
+    }
+
+    #[inline]
+    fn is_lower_occluded(&self, path: VfsPathRef<'_>) -> bool {
+        !path.is_root()
+            && self.whiteout == WhiteoutMode::Memory
+            && self
+                .state
+                .is_lower_blocked_by_opaque_or_whiteout(|s| self.norm_key(s), path)
+    }
 }
 
-async fn lookup_overlay_async(
+trait OverlayQuery: Copy + Send + Sync + 'static {
+    type Output: Send + 'static;
+
+    fn call(
+        node: &dyn FsNode,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+    ) -> MaybeAsync<VfsResult<Self::Output>>;
+
+    fn decorate(
+        overlay: &OverlayNode,
+        path: VfsPathRef<'_>,
+        out: Self::Output,
+        is_upper: bool,
+    ) -> Self::Output;
+}
+
+#[derive(Clone, Copy)]
+struct LookupQuery;
+
+impl OverlayQuery for LookupQuery {
+    type Output = NodeMeta;
+
+    #[inline]
+    fn call(
+        node: &dyn FsNode,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+    ) -> MaybeAsync<VfsResult<Self::Output>> {
+        node.lookup(ctx, path)
+    }
+
+    #[inline]
+    fn decorate(
+        overlay: &OverlayNode,
+        path: VfsPathRef<'_>,
+        out: Self::Output,
+        is_upper: bool,
+    ) -> Self::Output {
+        overlay.decorate_meta(path, out, is_upper)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OpenReadQuery;
+
+impl OverlayQuery for OpenReadQuery {
+    type Output = (NodeMeta, BlobPlan);
+
+    #[inline]
+    fn call(
+        node: &dyn FsNode,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+    ) -> MaybeAsync<VfsResult<Self::Output>> {
+        node.open_read(ctx, path)
+    }
+
+    #[inline]
+    fn decorate(
+        overlay: &OverlayNode,
+        path: VfsPathRef<'_>,
+        (meta, plan): Self::Output,
+        is_upper: bool,
+    ) -> Self::Output {
+        (overlay.decorate_meta(path, meta, is_upper), plan)
+    }
+}
+
+enum OverlayResume<T> {
+    CheckUpper,
+    UpperQueryPending(BoxFuture<'static, VfsResult<T>>),
+    CheckLower(usize),
+    LowerQueryPending(usize, BoxFuture<'static, VfsResult<T>>),
+}
+
+async fn resolve_overlay_resume<Q: OverlayQuery>(
     this: OverlayNode,
     ctx: IoCtx,
     path: VfsPath,
-) -> VfsResult<NodeMeta> {
-    ctx.cancel.check()?;
-    if OverlayNode::is_hidden_stage_path(path.as_ref()) {
-        return Err(VfsError::not_found("not found"));
-    }
-    if this.whiteout == WhiteoutMode::Memory
-        && this
-            .state
-            .is_whiteout_or_ancestor_whiteout(|s| this.norm_key(s), path.as_ref())
-    {
-        return Err(VfsError::not_found(format!("whiteout: {path}")));
-    }
-
-    // 1. Check upper first
-    if let Some(upper) = &this.upper {
-        if OverlayNode::ancestor_is_blob(upper.as_ref(), &ctx, path.as_ref()).await {
-            return Err(VfsError::not_found(format!(
-                "ancestor occluded by file in upper: {path}"
-            )));
+    resume: OverlayResume<Q::Output>,
+) -> VfsResult<Q::Output> {
+    let lower_start = match resume {
+        OverlayResume::CheckUpper => {
+            if let Some(upper) = &this.upper {
+                if OverlayNode::ancestor_is_blob(upper.as_ref(), &ctx, path.as_ref()).await {
+                    return Err(VfsError::not_found(format!(
+                        "ancestor occluded by file in upper: {path}"
+                    )));
+                }
+                match Q::call(upper.as_ref(), &ctx, path.as_ref()).await {
+                    Ok(out) => return Ok(Q::decorate(&this, path.as_ref(), out, true)),
+                    Err(e) if e.kind() == VfsErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if this.is_lower_occluded(path.as_ref()) {
+                return Err(VfsError::not_found(format!(
+                    "lower occluded by opaque/whiteout: {path}"
+                )));
+            }
+            0
         }
-        match upper.lookup(&ctx, path.as_ref()).await {
-            Ok(meta) => return Ok(this.decorate_meta(path.as_ref(), meta, true)),
-            Err(e) if e.kind() == VfsErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        OverlayResume::UpperQueryPending(fut) => {
+            match fut.await {
+                Ok(out) => return Ok(Q::decorate(&this, path.as_ref(), out, true)),
+                Err(e) if e.kind() == VfsErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            if this.is_lower_occluded(path.as_ref()) {
+                return Err(VfsError::not_found(format!(
+                    "lower occluded by opaque/whiteout: {path}"
+                )));
+            }
+            0
         }
-    }
+        OverlayResume::CheckLower(idx) => idx,
+        OverlayResume::LowerQueryPending(idx, fut) => {
+            match fut.await {
+                Ok(out) => return Ok(Q::decorate(&this, path.as_ref(), out, false)),
+                Err(e) if e.kind() == VfsErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            idx + 1
+        }
+    };
 
-    // 2. Check opaque/whiteout blocking lower layers
-    if !path.is_root()
-        && this.whiteout == WhiteoutMode::Memory
-        && this
-            .state
-            .is_lower_blocked_by_opaque_or_whiteout(|s| this.norm_key(s), path.as_ref())
-    {
-        return Err(VfsError::not_found(format!(
-            "lower occluded by opaque/whiteout: {path}"
-        )));
-    }
-
-    // 3. Walk lower layers high -> low, truncating if any higher layer has a Blob at an ancestor!
-    for layer in this.layers.iter() {
+    for layer in &this.layers[lower_start..] {
         ctx.cancel.check()?;
         if OverlayNode::ancestor_is_blob(layer.as_ref(), &ctx, path.as_ref()).await {
             return Err(VfsError::not_found(format!(
                 "ancestor occluded by file in higher layer: {path}"
             )));
         }
-        match layer.lookup(&ctx, path.as_ref()).await {
-            Ok(meta) => return Ok(this.decorate_meta(path.as_ref(), meta, false)),
-            Err(e) if e.kind() == VfsErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-
-    Err(VfsError::not_found(format!("path not found: {path}")))
-}
-
-async fn open_read_overlay_async(
-    this: OverlayNode,
-    ctx: IoCtx,
-    path: VfsPath,
-) -> VfsResult<(NodeMeta, BlobPlan)> {
-    ctx.cancel.check()?;
-    if OverlayNode::is_hidden_stage_path(path.as_ref()) {
-        return Err(VfsError::not_found("not found"));
-    }
-    if this.whiteout == WhiteoutMode::Memory
-        && this
-            .state
-            .is_whiteout_or_ancestor_whiteout(|s| this.norm_key(s), path.as_ref())
-    {
-        return Err(VfsError::not_found(format!("whiteout: {path}")));
-    }
-
-    if let Some(upper) = &this.upper {
-        if OverlayNode::ancestor_is_blob(upper.as_ref(), &ctx, path.as_ref()).await {
-            return Err(VfsError::not_found("ancestor occluded by file in upper"));
-        }
-        match upper.open_read(&ctx, path.as_ref()).await {
-            Ok((meta, out)) => return Ok((this.decorate_meta(path.as_ref(), meta, true), out)),
-            Err(e) if e.kind() == VfsErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-
-    if this.whiteout == WhiteoutMode::Memory
-        && this
-            .state
-            .is_lower_blocked_by_opaque_or_whiteout(|s| this.norm_key(s), path.as_ref())
-    {
-        return Err(VfsError::not_found("lower occluded"));
-    }
-
-    for layer in this.layers.iter() {
-        ctx.cancel.check()?;
-        if OverlayNode::ancestor_is_blob(layer.as_ref(), &ctx, path.as_ref()).await {
-            return Err(VfsError::not_found("ancestor occluded by file"));
-        }
-        match layer.open_read(&ctx, path.as_ref()).await {
-            Ok((meta, plan)) => {
-                return Ok((this.decorate_meta(path.as_ref(), meta, false), plan));
-            }
+        match Q::call(layer.as_ref(), &ctx, path.as_ref()).await {
+            Ok(out) => return Ok(Q::decorate(&this, path.as_ref(), out, false)),
             Err(e) if e.kind() == VfsErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -496,7 +632,7 @@ async fn verify_parent_dir_exists(
     if parent.is_root() {
         return Ok(());
     }
-    match lookup_overlay_async(this.clone(), ctx.clone(), parent.to_owned_path()).await {
+    match this.lookup(ctx, parent).await {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(_) => Err(VfsError::new(
             VfsErrorKind::NotADirectory,
@@ -525,87 +661,65 @@ async fn ensure_upper_parents(
     Ok(())
 }
 
+impl OverlayNode {
+    fn require_writable_upper(&self, check_paths: &[VfsPathRef<'_>]) -> VfsResult<Arc<dyn FsNode>> {
+        let upper = self
+            .upper
+            .clone()
+            .ok_or_else(|| VfsError::read_only("overlay has no upper layer"))?;
+        if check_paths.iter().any(|&p| Self::is_hidden_stage_path(p)) {
+            return Err(VfsError::new(
+                VfsErrorKind::PermissionDenied,
+                "cannot access internal overlay staging directory",
+            ));
+        }
+        Ok(upper)
+    }
+
+    async fn exists_in_lower(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> bool {
+        for layer in self.layers.iter() {
+            if layer.lookup(ctx, path).await.is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn validate_deletable(
+        &self,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+        kind: DeleteKind,
+    ) -> VfsResult<()> {
+        let meta = self.lookup(ctx, path).await?;
+        match (meta.is_dir(), kind) {
+            (false, DeleteKind::DirOnly) => Err(VfsError::new(VfsErrorKind::NotADirectory, "not a dir")),
+            (true, DeleteKind::FileOnly) => Err(VfsError::new(VfsErrorKind::IsADirectory, "is a dir")),
+            (true, _) => {
+                let entries =
+                    list_overlay_async(self.clone(), ctx.clone(), path.to_owned_path(), Some(1))
+                        .await?;
+                if !entries.is_empty() {
+                    Err(VfsError::new(
+                        VfsErrorKind::DirectoryNotEmpty,
+                        "directory not empty",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            (false, _) => Ok(()),
+        }
+    }
+}
+
 impl FsNode for OverlayNode {
     fn capabilities(&self) -> Capabilities {
         self.caps
     }
 
     fn lookup(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        if Self::is_hidden_stage_path(path) {
-            return MaybeAsync::ready(Err(VfsError::not_found("not found")));
-        }
-        if self.whiteout == WhiteoutMode::Memory
-            && self
-                .state
-                .is_whiteout_or_ancestor_whiteout(|s| self.norm_key(s), path)
-        {
-            return MaybeAsync::ready(Err(VfsError::not_found(format!("whiteout: {path}"))));
-        }
-
-        // Sync fast-path (0 Box::pin when all touched layers are Sync!).
-        if let Some(upper) = &self.upper {
-            match Self::ancestor_is_blob_sync_fast(upper.as_ref(), ctx, path) {
-                Some(true) => return MaybeAsync::ready(Err(VfsError::not_found("ancestor occluded"))),
-                Some(false) => match upper.lookup(ctx, path).try_into_ready() {
-                    Ok(Ok(m)) => return MaybeAsync::ready(Ok(self.decorate_meta(path, m, true))),
-                    Ok(Err(e)) if e.kind() == VfsErrorKind::NotFound => {}
-                    Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
-                    Err(_) => {
-                        return MaybeAsync::pending(lookup_overlay_async(
-                            self.clone(),
-                            ctx.clone(),
-                            path.to_owned_path(),
-                        ));
-                    }
-                },
-                None => {
-                    return MaybeAsync::pending(lookup_overlay_async(
-                        self.clone(),
-                        ctx.clone(),
-                        path.to_owned_path(),
-                    ));
-                }
-            }
-        }
-
-        if !path.is_root()
-            && self.whiteout == WhiteoutMode::Memory
-            && self
-                .state
-                .is_lower_blocked_by_opaque_or_whiteout(|s| self.norm_key(s), path)
-        {
-            return MaybeAsync::ready(Err(VfsError::not_found("lower occluded")));
-        }
-
-        for layer in self.layers.iter() {
-            match Self::ancestor_is_blob_sync_fast(layer.as_ref(), ctx, path) {
-                Some(true) => return MaybeAsync::ready(Err(VfsError::not_found("ancestor occluded"))),
-                Some(false) => match layer.lookup(ctx, path).try_into_ready() {
-                    Ok(Ok(m)) => return MaybeAsync::ready(Ok(self.decorate_meta(path, m, false))),
-                    Ok(Err(e)) if e.kind() == VfsErrorKind::NotFound => {}
-                    Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
-                    Err(_) => {
-                        return MaybeAsync::pending(lookup_overlay_async(
-                            self.clone(),
-                            ctx.clone(),
-                            path.to_owned_path(),
-                        ));
-                    }
-                },
-                None => {
-                    return MaybeAsync::pending(lookup_overlay_async(
-                        self.clone(),
-                        ctx.clone(),
-                        path.to_owned_path(),
-                    ));
-                }
-            }
-        }
-
-        MaybeAsync::ready(Err(VfsError::not_found(format!("path not found: {path}"))))
+        self.resolve_overlay::<LookupQuery>(ctx, path)
     }
 
     fn list(
@@ -627,88 +741,7 @@ impl FsNode for OverlayNode {
         ctx: &IoCtx,
         path: VfsPathRef<'_>,
     ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        if Self::is_hidden_stage_path(path) {
-            return MaybeAsync::ready(Err(VfsError::not_found("not found")));
-        }
-        if self.whiteout == WhiteoutMode::Memory
-            && self
-                .state
-                .is_whiteout_or_ancestor_whiteout(|s| self.norm_key(s), path)
-        {
-            return MaybeAsync::ready(Err(VfsError::not_found("whiteout")));
-        }
-
-        // Sync fast-path for single upper / single lower hit (0 Box::pin on sync sinks!).
-        if let Some(upper) = &self.upper {
-            match Self::ancestor_is_blob_sync_fast(upper.as_ref(), ctx, path) {
-                Some(true) => {
-                    return MaybeAsync::ready(Err(VfsError::not_found("ancestor occluded")));
-                }
-                Some(false) => match upper.open_read(ctx, path).try_into_ready() {
-                    Ok(Ok((m, out))) => {
-                        return MaybeAsync::ready(Ok((self.decorate_meta(path, m, true), out)));
-                    }
-                    Ok(Err(e)) if e.kind() == VfsErrorKind::NotFound => {}
-                    Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
-                    Err(_) => {
-                        return MaybeAsync::pending(open_read_overlay_async(
-                            self.clone(),
-                            ctx.clone(),
-                            path.to_owned_path(),
-                        ));
-                    }
-                },
-                None => {
-                    return MaybeAsync::pending(open_read_overlay_async(
-                        self.clone(),
-                        ctx.clone(),
-                        path.to_owned_path(),
-                    ));
-                }
-            }
-        }
-
-        if self.whiteout == WhiteoutMode::Memory
-            && self
-                .state
-                .is_lower_blocked_by_opaque_or_whiteout(|s| self.norm_key(s), path)
-        {
-            return MaybeAsync::ready(Err(VfsError::not_found("lower occluded")));
-        }
-
-        for layer in self.layers.iter() {
-            match Self::ancestor_is_blob_sync_fast(layer.as_ref(), ctx, path) {
-                Some(true) => {
-                    return MaybeAsync::ready(Err(VfsError::not_found("ancestor occluded")));
-                }
-                Some(false) => match layer.open_read(ctx, path).try_into_ready() {
-                    Ok(Ok((m, plan))) => {
-                        return MaybeAsync::ready(Ok((self.decorate_meta(path, m, false), plan)));
-                    }
-                    Ok(Err(e)) if e.kind() == VfsErrorKind::NotFound => {}
-                    Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
-                    Err(_) => {
-                        return MaybeAsync::pending(open_read_overlay_async(
-                            self.clone(),
-                            ctx.clone(),
-                            path.to_owned_path(),
-                        ));
-                    }
-                },
-                None => {
-                    return MaybeAsync::pending(open_read_overlay_async(
-                        self.clone(),
-                        ctx.clone(),
-                        path.to_owned_path(),
-                    ));
-                }
-            }
-        }
-
-        MaybeAsync::ready(Err(VfsError::not_found(format!("path not found: {path}"))))
+        self.resolve_overlay::<OpenReadQuery>(ctx, path)
     }
 
     fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
@@ -725,18 +758,11 @@ impl FsNode for OverlayNode {
         disposition: CreateDisposition,
         read_access: bool,
     ) -> MaybeAsync<VfsResult<(NodeMeta, Box<dyn MutableBlobHandle>)>> {
-        let Some(upper) = self.upper.clone() else {
-            return MaybeAsync::ready(Err(VfsError::read_only("overlay has no upper layer")));
+        let upper = match self.require_writable_upper(&[path]) {
+            Ok(u) => u,
+            Err(e) => return MaybeAsync::ready(Err(e)),
         };
-        if Self::is_hidden_stage_path(path) {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::PermissionDenied,
-                "cannot access internal overlay staging directory",
-            )));
-        }
-        let this = self.clone();
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
+        let (this, ctx, path) = (self.clone(), ctx.clone(), path.to_owned_path());
 
         MaybeAsync::pending(async move {
             let norm = this.norm_key(path.as_ref().as_str());
@@ -764,7 +790,7 @@ impl FsNode for OverlayNode {
             }
 
             // Does it exist in lower (and not whiteout/opaque)?
-            let lower_open = open_read_overlay_async(this.clone(), ctx.clone(), path.clone()).await;
+            let lower_open = this.open_read(&ctx, path.as_ref()).await;
             let lower_found = match lower_open {
                 Ok(v) => Some(v),
                 Err(e) if e.kind() == VfsErrorKind::NotFound => None,
@@ -890,24 +916,14 @@ impl FsNode for OverlayNode {
     }
 
     fn create_dir(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
-        let Some(upper) = self.upper.clone() else {
-            return MaybeAsync::ready(Err(VfsError::read_only("overlay has no upper layer")));
+        let upper = match self.require_writable_upper(&[path]) {
+            Ok(u) => u,
+            Err(e) => return MaybeAsync::ready(Err(e)),
         };
-        if Self::is_hidden_stage_path(path) {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::PermissionDenied,
-                "reserved staging path",
-            )));
-        }
-        let this = self.clone();
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
+        let (this, ctx, path) = (self.clone(), ctx.clone(), path.to_owned_path());
         MaybeAsync::pending(async move {
             let _guard = this.state.commit_lock.lock().await;
-            if lookup_overlay_async(this.clone(), ctx.clone(), path.clone())
-                .await
-                .is_ok()
-            {
+            if this.lookup(&ctx, path.as_ref()).await.is_ok() {
                 return Err(VfsError::new(
                     VfsErrorKind::AlreadyExists,
                     format!("already exists: {path}"),
@@ -933,35 +949,15 @@ impl FsNode for OverlayNode {
         path: VfsPathRef<'_>,
         kind: DeleteKind,
     ) -> MaybeAsync<VfsResult<()>> {
-        let Some(upper) = self.upper.clone() else {
-            return MaybeAsync::ready(Err(VfsError::read_only("overlay has no upper layer")));
+        let upper = match self.require_writable_upper(&[]) {
+            Ok(u) => u,
+            Err(e) => return MaybeAsync::ready(Err(e)),
         };
-        let this = self.clone();
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
+        let (this, ctx, path) = (self.clone(), ctx.clone(), path.to_owned_path());
         MaybeAsync::pending(async move {
-            let meta = lookup_overlay_async(this.clone(), ctx.clone(), path.clone()).await?;
-            match (meta.is_dir(), kind) {
-                (false, DeleteKind::DirOnly) => {
-                    return Err(VfsError::new(VfsErrorKind::NotADirectory, "not a dir"));
-                }
-                (true, DeleteKind::FileOnly) => {
-                    return Err(VfsError::new(VfsErrorKind::IsADirectory, "is a dir"));
-                }
-                (true, _) => {
-                    let entries =
-                        list_overlay_async(this.clone(), ctx.clone(), path.clone(), Some(1))
-                            .await?;
-                    if !entries.is_empty() {
-                        return Err(VfsError::new(
-                            VfsErrorKind::DirectoryNotEmpty,
-                            "directory not empty",
-                        ));
-                    }
-                }
-                (false, _) => {}
-            }
-            if this.whiteout == WhiteoutMode::None && upper.lookup(&ctx, path.as_ref()).await.is_err() {
+            this.validate_deletable(&ctx, path.as_ref(), kind).await?;
+            if this.whiteout == WhiteoutMode::None && upper.lookup(&ctx, path.as_ref()).await.is_err()
+            {
                 return Err(VfsError::read_only(
                     "cannot delete lower-only entry with whiteout = none",
                 ));
@@ -976,46 +972,17 @@ impl FsNode for OverlayNode {
         path: VfsPathRef<'_>,
         kind: DeleteKind,
     ) -> MaybeAsync<VfsResult<()>> {
-        let Some(upper) = self.upper.clone() else {
-            return MaybeAsync::ready(Err(VfsError::read_only("overlay has no upper layer")));
+        let upper = match self.require_writable_upper(&[path]) {
+            Ok(u) => u,
+            Err(e) => return MaybeAsync::ready(Err(e)),
         };
-        if Self::is_hidden_stage_path(path) {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::PermissionDenied,
-                "reserved staging path",
-            )));
-        }
-        let this = self.clone();
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
+        let (this, ctx, path) = (self.clone(), ctx.clone(), path.to_owned_path());
         MaybeAsync::pending(async move {
             let _guard = this.state.commit_lock.lock().await;
-
-            let meta = lookup_overlay_async(this.clone(), ctx.clone(), path.clone()).await?;
-            if meta.is_dir() {
-                if kind == DeleteKind::FileOnly {
-                    return Err(VfsError::new(VfsErrorKind::IsADirectory, "is a dir"));
-                }
-                let entries =
-                    list_overlay_async(this.clone(), ctx.clone(), path.clone(), Some(1)).await?;
-                if !entries.is_empty() {
-                    return Err(VfsError::new(
-                        VfsErrorKind::DirectoryNotEmpty,
-                        "directory not empty",
-                    ));
-                }
-            } else if kind == DeleteKind::DirOnly {
-                return Err(VfsError::new(VfsErrorKind::NotADirectory, "not a dir"));
-            }
+            this.validate_deletable(&ctx, path.as_ref(), kind).await?;
 
             let in_upper = upper.lookup(&ctx, path.as_ref()).await.is_ok();
-            let mut in_lower = false;
-            for layer in this.layers.iter() {
-                if layer.lookup(&ctx, path.as_ref()).await.is_ok() {
-                    in_lower = true;
-                    break;
-                }
-            }
+            let in_lower = this.exists_in_lower(&ctx, path.as_ref()).await;
 
             if !in_upper && this.whiteout == WhiteoutMode::None {
                 return Err(VfsError::read_only(
@@ -1039,31 +1006,19 @@ impl FsNode for OverlayNode {
         to: VfsPathRef<'_>,
         replace_if_exists: bool,
     ) -> MaybeAsync<VfsResult<()>> {
-        let Some(upper) = self.upper.clone() else {
-            return MaybeAsync::ready(Err(VfsError::read_only("overlay has no upper layer")));
+        let upper = match self.require_writable_upper(&[from, to]) {
+            Ok(u) => u,
+            Err(e) => return MaybeAsync::ready(Err(e)),
         };
-        if Self::is_hidden_stage_path(from) || Self::is_hidden_stage_path(to) {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::PermissionDenied,
-                "reserved staging path",
-            )));
-        }
-        let this = self.clone();
-        let ctx = ctx.clone();
-        let from = from.to_owned_path();
-        let to = to.to_owned_path();
+        let (this, ctx, from, to) = (
+            self.clone(),
+            ctx.clone(),
+            from.to_owned_path(),
+            to.to_owned_path(),
+        );
         MaybeAsync::pending(async move {
-            let src_meta = lookup_overlay_async(this.clone(), ctx.clone(), from.clone()).await?;
-            let in_lower = {
-                let mut hit = false;
-                for layer in this.layers.iter() {
-                    if layer.lookup(&ctx, from.as_ref()).await.is_ok() {
-                        hit = true;
-                        break;
-                    }
-                }
-                hit
-            };
+            let src_meta = this.lookup(&ctx, from.as_ref()).await?;
+            let in_lower = this.exists_in_lower(&ctx, from.as_ref()).await;
 
             // Lower directory rename ALWAYS returns CrossDevice (no LogicalRedirect!).
             if src_meta.is_dir() && in_lower {
@@ -1089,11 +1044,7 @@ impl FsNode for OverlayNode {
             }
 
             let _guard = this.state.commit_lock.lock().await;
-            if !replace_if_exists
-                && lookup_overlay_async(this.clone(), ctx.clone(), to.clone())
-                    .await
-                    .is_ok()
-            {
+            if !replace_if_exists && this.lookup(&ctx, to.as_ref()).await.is_ok() {
                 return Err(VfsError::new(
                     VfsErrorKind::AlreadyExists,
                     format!("rename target exists: {to}"),
@@ -1121,14 +1072,13 @@ impl FsNode for OverlayNode {
         path: VfsPathRef<'_>,
         patch: BasicAttrPatch,
     ) -> MaybeAsync<VfsResult<()>> {
-        let Some(upper) = self.upper.clone() else {
-            return MaybeAsync::ready(Err(VfsError::read_only("overlay has no upper layer")));
+        let upper = match self.require_writable_upper(&[]) {
+            Ok(u) => u,
+            Err(e) => return MaybeAsync::ready(Err(e)),
         };
-        let this = self.clone();
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
+        let (this, ctx, path) = (self.clone(), ctx.clone(), path.to_owned_path());
         MaybeAsync::pending(async move {
-            let meta = lookup_overlay_async(this.clone(), ctx.clone(), path.clone()).await?;
+            let meta = this.lookup(&ctx, path.as_ref()).await?;
             if upper.lookup(&ctx, path.as_ref()).await.is_err() {
                 if meta.is_blob() {
                     let (_, h) = this

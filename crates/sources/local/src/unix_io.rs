@@ -662,15 +662,7 @@ impl MutableBlobHandle for UnixMutableHandle {
             let n = pread_all(&self.fd, ctx, offset, dst)?;
             return Ok(ReadIntoOut::Filled(n));
         }
-        match self.read_owned(ctx, offset, dst.len()).try_into_ready() {
-            Ok(Ok(bytes)) => {
-                let n = bytes.len().min(dst.len());
-                dst[..n].copy_from_slice(&bytes[..n]);
-                Ok(ReadIntoOut::Filled(n))
-            }
-            Ok(Err(e)) => Err(e),
-            Err(fut) => Ok(ReadIntoOut::Pending(fut)),
-        }
+        ReadIntoOut::from_maybe_async(self.read_owned(ctx, offset, dst.len()), dst)
     }
 
     fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {

@@ -426,6 +426,52 @@ impl FsNode for CombineNode {
     }
 }
 
+struct OverlayChildCursor {
+    owned_dir: VfsPath,
+    child_items: Vec<(Arc<str>, Option<MountEntry>)>,
+    idx: usize,
+    resolved: Vec<NodeMeta>,
+}
+
+impl OverlayChildCursor {
+    fn new(owned_dir: VfsPath, child_mounts: BTreeMap<Arc<str>, Option<MountEntry>>) -> Self {
+        let child_items: Vec<_> = child_mounts.into_iter().collect();
+        let cap = child_items.len();
+        Self {
+            owned_dir,
+            child_items,
+            idx: 0,
+            resolved: Vec::with_capacity(cap),
+        }
+    }
+
+    /// Emits consecutive synthetic directories inline; returns the next mounted child to lookup.
+    fn next_mount(&mut self, combine: &CombineNode) -> Option<(Arc<str>, MountEntry)> {
+        while self.idx < self.child_items.len() {
+            let (name, maybe_mount) = &self.child_items[self.idx];
+            self.idx += 1;
+            match maybe_mount {
+                None => {
+                    let child_path = self
+                        .owned_dir
+                        .join_segment(name)
+                        .expect("valid mount segment");
+                    self.resolved
+                        .push(combine.synthetic_dir_meta(child_path.as_ref()));
+                }
+                Some(m) => return Some((Arc::clone(name), m.clone())),
+            }
+        }
+        None
+    }
+
+    fn record_mount_lookup(&mut self, name: Arc<str>, scope_tag: u64, res: VfsResult<NodeMeta>) {
+        if let Ok(meta) = res {
+            self.resolved.push(scope_meta(meta, scope_tag, Some(name)));
+        }
+    }
+}
+
 fn list_overlay_children(
     combine: &CombineNode,
     ctx: &IoCtx,
@@ -435,61 +481,31 @@ fn list_overlay_children(
     base_entries: Option<Vec<NodeMeta>>,
 ) -> MaybeAsync<VfsResult<Vec<NodeMeta>>> {
     let cap = limit.unwrap_or(usize::MAX);
-    let owned_dir = dir_path.to_owned_path();
-    let child_items: Vec<(Arc<str>, Option<MountEntry>)> = child_mounts.into_iter().collect();
+    let mut cursor = OverlayChildCursor::new(dir_path.to_owned_path(), child_mounts);
 
-    let mut resolved_children: Vec<NodeMeta> = Vec::with_capacity(child_items.len());
-    for (idx, (name, maybe_mount)) in child_items.iter().enumerate() {
-        match maybe_mount {
-            None => {
-                let child_path = owned_dir.join_segment(name).expect("valid mount segment");
-                resolved_children.push(combine.synthetic_dir_meta(child_path.as_ref()));
+    while let Some((name, mount)) = cursor.next_mount(combine) {
+        if let Err(e) = ctx.cancel.check() {
+            return MaybeAsync::ready(Err(e));
+        }
+        match mount.node.lookup(ctx, VfsPathRef::ROOT).try_into_ready() {
+            Ok(res) => cursor.record_mount_lookup(name, mount.scope_tag, res),
+            Err(first_fut) => {
+                let combine = combine.clone();
+                let ctx = ctx.clone();
+                return MaybeAsync::pending(async move {
+                    cursor.record_mount_lookup(name, mount.scope_tag, first_fut.await);
+                    while let Some((cname, cmount)) = cursor.next_mount(&combine) {
+                        ctx.cancel.check()?;
+                        let res = cmount.node.lookup(&ctx, VfsPathRef::ROOT).await;
+                        cursor.record_mount_lookup(cname, cmount.scope_tag, res);
+                    }
+                    Ok(merge_dir_entries(base_entries, cursor.resolved, cap))
+                });
             }
-            Some(m) => match m.node.lookup(ctx, VfsPathRef::ROOT).try_into_ready() {
-                Ok(Ok(meta)) => {
-                    resolved_children.push(scope_meta(meta, m.scope_tag, Some(Arc::clone(name))));
-                }
-                Ok(Err(_)) => {}
-                Err(first_fut) => {
-                    let combine = combine.clone();
-                    let ctx = ctx.clone();
-                    let rest = child_items[idx..].to_vec();
-                    return MaybeAsync::pending(async move {
-                        if let Ok(meta) = first_fut.await {
-                            let (first_name, first_m) = &rest[0];
-                            let tag = first_m.as_ref().expect("mount").scope_tag;
-                            resolved_children.push(scope_meta(
-                                meta,
-                                tag,
-                                Some(Arc::clone(first_name)),
-                            ));
-                        }
-                        for (cname, cmount) in &rest[1..] {
-                            ctx.cancel.check()?;
-                            match cmount {
-                                None => {
-                                    let cp = owned_dir.join_segment(cname).expect("valid segment");
-                                    resolved_children.push(combine.synthetic_dir_meta(cp.as_ref()));
-                                }
-                                Some(m) => {
-                                    if let Ok(meta) = m.node.lookup(&ctx, VfsPathRef::ROOT).await {
-                                        resolved_children.push(scope_meta(
-                                            meta,
-                                            m.scope_tag,
-                                            Some(Arc::clone(cname)),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        Ok(merge_dir_entries(base_entries, resolved_children, cap))
-                    });
-                }
-            },
         }
     }
 
-    MaybeAsync::ready(Ok(merge_dir_entries(base_entries, resolved_children, cap)))
+    MaybeAsync::ready(Ok(merge_dir_entries(base_entries, cursor.resolved, cap)))
 }
 
 fn merge_dir_entries(

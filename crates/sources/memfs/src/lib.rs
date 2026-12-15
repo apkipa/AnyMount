@@ -92,6 +92,11 @@ impl MemQuota {
     }
 }
 
+// TODO(v0.2): Replace single contiguous `Vec<u8>` with `Inline` (small files) + fixed-page
+// sparse `Paged` chunk table (like Linux `tmpfs`) to avoid 2x realloc copies, free capacity
+// immediately on `truncate`, support zero-alloc sparse holes, and enable two orthogonal opt-in
+// memory policies on page-aligned chunks: `no_paging` (requires `quota`; `VirtualLock`/`mlock`)
+// and `zeroize` (explicit scrub on truncate/drop for sensitive temporary payloads).
 #[derive(Debug)]
 struct MemFileData {
     bytes: Vec<u8>,
@@ -157,6 +162,24 @@ struct MemDir {
 enum MemEntry {
     File(Arc<MemFile>),
     Dir(Arc<RwLock<MemDir>>),
+}
+
+impl MemEntry {
+    fn snapshot_meta(&self, name: Arc<str>) -> NodeMeta {
+        match self {
+            Self::File(f) => f.snapshot_meta(name),
+            Self::Dir(d) => {
+                let g = d.read();
+                NodeMeta {
+                    key: g.key,
+                    canonical_name: name,
+                    kind: NodeKind::Tree,
+                    timestamps: g.timestamps,
+                    readonly_attr: g.readonly_attr,
+                }
+            }
+        }
+    }
 }
 
 /// Shared state for `MemFs`, hosted in `StatefulRegistry` across hot reloads and multi-Sink bindings.
@@ -364,21 +387,49 @@ impl fmt::Debug for MemFileHandle {
     }
 }
 
+#[inline]
+fn ready_vfs<T>(ctx: &IoCtx, f: impl FnOnce() -> VfsResult<T>) -> MaybeAsync<VfsResult<T>> {
+    MaybeAsync::ready(ctx.cancel.check().and_then(|()| f()))
+}
+
+#[inline]
+fn timestamps_now(now: Timestamp) -> Timestamps {
+    Timestamps {
+        created: Some(now),
+        modified: Some(now),
+        accessed: Some(now),
+        changed: Some(now),
+    }
+}
+
+fn validate_deletable(entry: &MemEntry, kind: DeleteKind, path: VfsPathRef<'_>) -> VfsResult<()> {
+    match (entry, kind) {
+        (MemEntry::File(_), DeleteKind::DirOnly) => {
+            Err(VfsError::new(VfsErrorKind::NotADirectory, "not a directory"))
+        }
+        (MemEntry::Dir(_), DeleteKind::FileOnly) => {
+            Err(VfsError::new(VfsErrorKind::IsADirectory, "is a directory"))
+        }
+        (MemEntry::Dir(d), _) if !d.read().children.is_empty() => Err(VfsError::new(
+            VfsErrorKind::DirectoryNotEmpty,
+            format!("directory not empty: {path}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 impl MutableBlobHandle for MemFileHandle {
     fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
-        let n = self.file.read_at(ctx, offset, dst)?;
-        Ok(ReadIntoOut::Filled(n))
+        Ok(ReadIntoOut::Filled(self.file.read_at(ctx, offset, dst)?))
     }
 
     fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
-        let mut buf = vec![0u8; len];
-        match self.file.read_at(ctx, offset, &mut buf) {
-            Ok(n) => {
-                buf.truncate(n);
-                MaybeAsync::ready(Ok(buf))
-            }
-            Err(e) => MaybeAsync::ready(Err(e)),
-        }
+        ready_vfs(ctx, || {
+            let mut buf = vec![0u8; len];
+            let n = self.file.read_at(ctx, offset, &mut buf)?;
+            buf.truncate(n);
+            Ok(buf)
+        })
     }
 
     fn write_slice(
@@ -387,40 +438,30 @@ impl MutableBlobHandle for MemFileHandle {
         offset: WriteOffset,
         data: &[u8],
     ) -> MaybeAsync<VfsResult<usize>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        let mut g = self.file.data.write();
-        let start = match offset {
-            WriteOffset::At(off) => match usize::try_from(off) {
-                Ok(v) => v,
-                Err(_) => {
-                    return MaybeAsync::ready(Err(VfsError::new(
+        ready_vfs(ctx, || {
+            let mut g = self.file.data.write();
+            let start = match offset {
+                WriteOffset::At(off) => usize::try_from(off).map_err(|_| {
+                    VfsError::new(
                         VfsErrorKind::OutOfSpace,
                         "write offset exceeds addressable memory",
-                    )));
-                }
-            },
-            WriteOffset::Append => g.bytes.len(),
-        };
-        let Some(end) = start.checked_add(data.len()) else {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::OutOfSpace,
-                "write length overflow",
-            )));
-        };
-        if g.bytes.len() < end {
-            let growth = (end - g.bytes.len()) as u64;
-            if let Err(e) = self.file.quota.try_reserve(growth) {
-                return MaybeAsync::ready(Err(e));
+                    )
+                })?,
+                WriteOffset::Append => g.bytes.len(),
+            };
+            let end = start.checked_add(data.len()).ok_or_else(|| {
+                VfsError::new(VfsErrorKind::OutOfSpace, "write length overflow")
+            })?;
+            if g.bytes.len() < end {
+                self.file.quota.try_reserve((end - g.bytes.len()) as u64)?;
+                g.bytes.resize(end, 0);
             }
-            g.bytes.resize(end, 0);
-        }
-        g.bytes[start..end].copy_from_slice(data);
-        let now = Timestamp::now();
-        g.timestamps.modified = Some(now);
-        g.timestamps.changed = Some(now);
-        MaybeAsync::ready(Ok(data.len()))
+            g.bytes[start..end].copy_from_slice(data);
+            let now = Timestamp::now();
+            g.timestamps.modified = Some(now);
+            g.timestamps.changed = Some(now);
+            Ok(data.len())
+        })
     }
 
     fn write_owned(
@@ -433,30 +474,27 @@ impl MutableBlobHandle for MemFileHandle {
     }
 
     fn set_len(&self, ctx: &IoCtx, new_len: u64) -> MaybeAsync<VfsResult<()>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        let Ok(len) = usize::try_from(new_len) else {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::OutOfSpace,
-                "set_len exceeds addressable memory",
-            )));
-        };
-        let mut g = self.file.data.write();
-        let old = g.bytes.len();
-        if len > old {
-            if let Err(e) = self.file.quota.try_reserve((len - old) as u64) {
-                return MaybeAsync::ready(Err(e));
+        ready_vfs(ctx, || {
+            let len = usize::try_from(new_len).map_err(|_| {
+                VfsError::new(
+                    VfsErrorKind::OutOfSpace,
+                    "set_len exceeds addressable memory",
+                )
+            })?;
+            let mut g = self.file.data.write();
+            let old = g.bytes.len();
+            if len > old {
+                self.file.quota.try_reserve((len - old) as u64)?;
+                g.bytes.resize(len, 0);
+            } else if len < old {
+                g.bytes.truncate(len);
+                self.file.quota.release((old - len) as u64);
             }
-            g.bytes.resize(len, 0);
-        } else if len < old {
-            g.bytes.truncate(len);
-            self.file.quota.release((old - len) as u64);
-        }
-        let now = Timestamp::now();
-        g.timestamps.modified = Some(now);
-        g.timestamps.changed = Some(now);
-        MaybeAsync::ready(Ok(()))
+            let now = Timestamp::now();
+            g.timestamps.modified = Some(now);
+            g.timestamps.changed = Some(now);
+            Ok(())
+        })
     }
 
     fn flush(&self, ctx: &IoCtx) -> MaybeAsync<VfsResult<()>> {
@@ -464,22 +502,17 @@ impl MutableBlobHandle for MemFileHandle {
     }
 
     fn current_meta(&self, ctx: &IoCtx) -> MaybeAsync<VfsResult<NodeMeta>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        MaybeAsync::ready(Ok(self.file.snapshot_meta(Arc::clone(&self.name))))
+        ready_vfs(ctx, || Ok(self.file.snapshot_meta(Arc::clone(&self.name))))
     }
 
     fn set_basic_attrs(&self, ctx: &IoCtx, patch: BasicAttrPatch) -> MaybeAsync<VfsResult<()>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        let mut g = self.file.data.write();
-        let mut ts = g.timestamps;
-        let ro = &mut g.readonly_attr;
-        apply_attr_patch(&mut ts, ro, patch);
-        g.timestamps = ts;
-        MaybeAsync::ready(Ok(()))
+        ready_vfs(ctx, || {
+            let mut g = self.file.data.write();
+            let mut ts = g.timestamps;
+            apply_attr_patch(&mut ts, &mut g.readonly_attr, patch);
+            g.timestamps = ts;
+            Ok(())
+        })
     }
 }
 
@@ -492,23 +525,10 @@ impl FsNode for MemFs {
     }
 
     fn lookup(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        let res = self.state.resolve_entry(path).map(|(name, entry)| match entry {
-            MemEntry::File(f) => f.snapshot_meta(name),
-            MemEntry::Dir(d) => {
-                let g = d.read();
-                NodeMeta {
-                    key: g.key,
-                    canonical_name: name,
-                    kind: NodeKind::Tree,
-                    timestamps: g.timestamps,
-                    readonly_attr: g.readonly_attr,
-                }
-            }
-        });
-        MaybeAsync::ready(res)
+        ready_vfs(ctx, || {
+            let (name, entry) = self.state.resolve_entry(path)?;
+            Ok(entry.snapshot_meta(name))
+        })
     }
 
     fn list(
@@ -517,36 +537,16 @@ impl FsNode for MemFs {
         path: VfsPathRef<'_>,
         limit: Option<usize>,
     ) -> MaybeAsync<VfsResult<Vec<NodeMeta>>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        let dir = match self.state.resolve_dir(path) {
-            Ok(d) => d,
-            Err(e) => return MaybeAsync::ready(Err(e)),
-        };
-        let g = dir.read();
-        let cap = limit.unwrap_or(usize::MAX);
-        let mut entries = Vec::with_capacity(g.children.len().min(cap));
-        for (name, child) in &g.children {
-            if entries.len() >= cap {
-                break;
-            }
-            let meta = match child {
-                MemEntry::File(f) => f.snapshot_meta(Arc::clone(name)),
-                MemEntry::Dir(d) => {
-                    let dg = d.read();
-                    NodeMeta {
-                        key: dg.key,
-                        canonical_name: Arc::clone(name),
-                        kind: NodeKind::Tree,
-                        timestamps: dg.timestamps,
-                        readonly_attr: dg.readonly_attr,
-                    }
-                }
-            };
-            entries.push(meta);
-        }
-        MaybeAsync::ready(Ok(entries))
+        ready_vfs(ctx, || {
+            let dir = self.state.resolve_dir(path)?;
+            let g = dir.read();
+            let cap = limit.unwrap_or(usize::MAX);
+            Ok(g.children
+                .iter()
+                .take(cap)
+                .map(|(name, child)| child.snapshot_meta(Arc::clone(name)))
+                .collect())
+        })
     }
 
     fn open_read(
@@ -554,21 +554,16 @@ impl FsNode for MemFs {
         ctx: &IoCtx,
         path: VfsPathRef<'_>,
     ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        let res = self.state.resolve_entry(path).and_then(|(name, entry)| match entry {
-            MemEntry::File(file) => {
-                let meta = file.snapshot_meta(name);
-                let plan = BlobPlan::from_sync_leaf(file, LogicalRange::FULL_LIVE);
-                Ok((meta, plan))
-            }
-            MemEntry::Dir(_) => Err(VfsError::new(
+        ready_vfs(ctx, || match self.state.resolve_entry(path)? {
+            (name, MemEntry::File(file)) => Ok((
+                file.snapshot_meta(name),
+                BlobPlan::from_sync_leaf(file, LogicalRange::FULL_LIVE),
+            )),
+            (_, MemEntry::Dir(_)) => Err(VfsError::new(
                 VfsErrorKind::IsADirectory,
                 format!("cannot open_read directory: {path}"),
             )),
-        });
-        MaybeAsync::ready(res)
+        })
     }
 
     fn volume_space_hint(&self, _ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
@@ -593,138 +588,111 @@ impl FsNode for MemFs {
         disposition: CreateDisposition,
         _read_access: bool,
     ) -> MaybeAsync<VfsResult<(NodeMeta, Box<dyn MutableBlobHandle>)>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        if path.is_root() {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::IsADirectory,
-                "cannot open_mutable root directory",
-            )));
-        }
-        let (parent, name) = match self.state.resolve_parent_dir(path) {
-            Ok(v) => v,
-            Err(e) => return MaybeAsync::ready(Err(e)),
-        };
-
-        let mut pg = parent.write();
-        let now = Timestamp::now();
-        let file = match pg.children.get(name) {
-            Some(MemEntry::Dir(_)) => {
-                return MaybeAsync::ready(Err(VfsError::new(
+        ready_vfs(ctx, || {
+            if path.is_root() {
+                return Err(VfsError::new(
                     VfsErrorKind::IsADirectory,
-                    format!("path is a directory: {path}"),
-                )));
+                    "cannot open_mutable root directory",
+                ));
             }
-            Some(MemEntry::File(existing)) => match disposition {
-                CreateDisposition::CreateNew => {
-                    return MaybeAsync::ready(Err(VfsError::new(
-                        VfsErrorKind::AlreadyExists,
-                        format!("file already exists: {path}"),
-                    )));
+            let (parent, name) = self.state.resolve_parent_dir(path)?;
+            let mut pg = parent.write();
+            let now = Timestamp::now();
+            let file = match pg.children.get(name) {
+                Some(MemEntry::Dir(_)) => {
+                    return Err(VfsError::new(
+                        VfsErrorKind::IsADirectory,
+                        format!("path is a directory: {path}"),
+                    ));
                 }
-                CreateDisposition::TruncateExisting | CreateDisposition::CreateOrTruncate => {
-                    let mut fg = existing.data.write();
-                    let old = fg.bytes.len() as u64;
-                    fg.bytes.clear();
-                    existing.quota.release(old);
-                    fg.timestamps.modified = Some(now);
-                    fg.timestamps.changed = Some(now);
-                    Arc::clone(existing)
-                }
-                CreateDisposition::OpenExisting | CreateDisposition::OpenOrCreate => {
-                    Arc::clone(existing)
-                }
-            },
-            None => match disposition {
-                CreateDisposition::OpenExisting | CreateDisposition::TruncateExisting => {
-                    return MaybeAsync::ready(Err(VfsError::not_found(format!(
-                        "file not found: {path}"
-                    ))));
-                }
-                CreateDisposition::CreateNew
-                | CreateDisposition::OpenOrCreate
-                | CreateDisposition::CreateOrTruncate => {
-                    let key = self.state.alloc_key();
-                    let f = Arc::new(MemFile {
-                        key,
-                        data: RwLock::new(MemFileData {
-                            bytes: Vec::new(),
-                            timestamps: Timestamps {
-                                created: Some(now),
-                                modified: Some(now),
-                                accessed: Some(now),
-                                changed: Some(now),
-                            },
-                            readonly_attr: false,
-                        }),
-                        quota: Arc::clone(&self.state.quota),
-                    });
-                    pg.children.insert(Arc::from(name), MemEntry::File(Arc::clone(&f)));
-                    pg.timestamps.modified = Some(now);
-                    pg.timestamps.changed = Some(now);
-                    f
-                }
-            },
-        };
-        drop(pg);
+                Some(MemEntry::File(existing)) => match disposition {
+                    CreateDisposition::CreateNew => {
+                        return Err(VfsError::new(
+                            VfsErrorKind::AlreadyExists,
+                            format!("file already exists: {path}"),
+                        ));
+                    }
+                    CreateDisposition::TruncateExisting | CreateDisposition::CreateOrTruncate => {
+                        let mut fg = existing.data.write();
+                        let old = fg.bytes.len() as u64;
+                        fg.bytes.clear();
+                        existing.quota.release(old);
+                        fg.timestamps.modified = Some(now);
+                        fg.timestamps.changed = Some(now);
+                        Arc::clone(existing)
+                    }
+                    CreateDisposition::OpenExisting | CreateDisposition::OpenOrCreate => {
+                        Arc::clone(existing)
+                    }
+                },
+                None => match disposition {
+                    CreateDisposition::OpenExisting | CreateDisposition::TruncateExisting => {
+                        return Err(VfsError::not_found(format!("file not found: {path}")));
+                    }
+                    CreateDisposition::CreateNew
+                    | CreateDisposition::OpenOrCreate
+                    | CreateDisposition::CreateOrTruncate => {
+                        let f = Arc::new(MemFile {
+                            key: self.state.alloc_key(),
+                            data: RwLock::new(MemFileData {
+                                bytes: Vec::new(),
+                                timestamps: timestamps_now(now),
+                                readonly_attr: false,
+                            }),
+                            quota: Arc::clone(&self.state.quota),
+                        });
+                        pg.children.insert(Arc::from(name), MemEntry::File(Arc::clone(&f)));
+                        pg.timestamps.modified = Some(now);
+                        pg.timestamps.changed = Some(now);
+                        f
+                    }
+                },
+            };
+            drop(pg);
 
-        let arc_name: Arc<str> = Arc::from(name);
-        let meta = file.snapshot_meta(Arc::clone(&arc_name));
-        let handle: Box<dyn MutableBlobHandle> = Box::new(MemFileHandle {
-            file,
-            name: arc_name,
-        });
-        MaybeAsync::ready(Ok((meta, handle)))
+            let arc_name: Arc<str> = Arc::from(name);
+            let meta = file.snapshot_meta(Arc::clone(&arc_name));
+            Ok((meta, Box::new(MemFileHandle { file, name: arc_name }) as Box<dyn MutableBlobHandle>))
+        })
     }
 
     fn create_dir(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        if path.is_root() {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::AlreadyExists,
-                "root directory already exists",
-            )));
-        }
-        let (parent, name) = match self.state.resolve_parent_dir(path) {
-            Ok(v) => v,
-            Err(e) => return MaybeAsync::ready(Err(e)),
-        };
-        let mut pg = parent.write();
-        if pg.children.contains_key(name) {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::AlreadyExists,
-                format!("already exists: {path}"),
-            )));
-        }
-        let now = Timestamp::now();
-        let key = self.state.alloc_key();
-        let ts = Timestamps {
-            created: Some(now),
-            modified: Some(now),
-            accessed: Some(now),
-            changed: Some(now),
-        };
-        let dir = Arc::new(RwLock::new(MemDir {
-            key,
-            timestamps: ts,
-            readonly_attr: false,
-            children: BTreeMap::new(),
-        }));
-        let arc_name: Arc<str> = Arc::from(name);
-        pg.children.insert(Arc::clone(&arc_name), MemEntry::Dir(dir));
-        pg.timestamps.modified = Some(now);
-        pg.timestamps.changed = Some(now);
-
-        MaybeAsync::ready(Ok(NodeMeta {
-            key,
-            canonical_name: arc_name,
-            kind: NodeKind::Tree,
-            timestamps: ts,
-            readonly_attr: false,
-        }))
+        ready_vfs(ctx, || {
+            if path.is_root() {
+                return Err(VfsError::new(
+                    VfsErrorKind::AlreadyExists,
+                    "root directory already exists",
+                ));
+            }
+            let (parent, name) = self.state.resolve_parent_dir(path)?;
+            let mut pg = parent.write();
+            if pg.children.contains_key(name) {
+                return Err(VfsError::new(
+                    VfsErrorKind::AlreadyExists,
+                    format!("already exists: {path}"),
+                ));
+            }
+            let now = Timestamp::now();
+            let key = self.state.alloc_key();
+            let ts = timestamps_now(now);
+            let dir = Arc::new(RwLock::new(MemDir {
+                key,
+                timestamps: ts,
+                readonly_attr: false,
+                children: BTreeMap::new(),
+            }));
+            let arc_name: Arc<str> = Arc::from(name);
+            pg.children.insert(Arc::clone(&arc_name), MemEntry::Dir(dir));
+            pg.timestamps.modified = Some(now);
+            pg.timestamps.changed = Some(now);
+            Ok(NodeMeta {
+                key,
+                canonical_name: arc_name,
+                kind: NodeKind::Tree,
+                timestamps: ts,
+                readonly_attr: false,
+            })
+        })
     }
 
     fn check_deletable(
@@ -733,35 +701,13 @@ impl FsNode for MemFs {
         path: VfsPathRef<'_>,
         kind: DeleteKind,
     ) -> MaybeAsync<VfsResult<()>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        if path.is_root() {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::Busy,
-                "cannot delete root directory",
-            )));
-        }
-        let res = self.state.resolve_entry(path).and_then(|(_, entry)| match (entry, kind) {
-            (MemEntry::File(_), DeleteKind::DirOnly) => {
-                Err(VfsError::new(VfsErrorKind::NotADirectory, "not a directory"))
+        ready_vfs(ctx, || {
+            if path.is_root() {
+                return Err(VfsError::new(VfsErrorKind::Busy, "cannot delete root directory"));
             }
-            (MemEntry::Dir(_), DeleteKind::FileOnly) => {
-                Err(VfsError::new(VfsErrorKind::IsADirectory, "is a directory"))
-            }
-            (MemEntry::Dir(d), _) => {
-                if !d.read().children.is_empty() {
-                    Err(VfsError::new(
-                        VfsErrorKind::DirectoryNotEmpty,
-                        format!("directory not empty: {path}"),
-                    ))
-                } else {
-                    Ok(())
-                }
-            }
-            (MemEntry::File(_), _) => Ok(()),
-        });
-        MaybeAsync::ready(res)
+            let (_, entry) = self.state.resolve_entry(path)?;
+            validate_deletable(&entry, kind, path)
+        })
     }
 
     fn delete(
@@ -770,58 +716,29 @@ impl FsNode for MemFs {
         path: VfsPathRef<'_>,
         kind: DeleteKind,
     ) -> MaybeAsync<VfsResult<()>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        if path.is_root() {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::Busy,
-                "cannot delete root directory",
-            )));
-        }
-        let (parent, name) = match self.state.resolve_parent_dir(path) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = if e.kind() == VfsErrorKind::ParentNotFound {
+        ready_vfs(ctx, || {
+            if path.is_root() {
+                return Err(VfsError::new(VfsErrorKind::Busy, "cannot delete root directory"));
+            }
+            let (parent, name) = self.state.resolve_parent_dir(path).map_err(|e| {
+                if e.kind() == VfsErrorKind::ParentNotFound {
                     VfsError::not_found(format!("path not found: {path}"))
                 } else {
                     e
-                };
-                return MaybeAsync::ready(Err(err));
-            }
-        };
-        let mut pg = parent.write();
-        let Some(entry) = pg.children.get(name) else {
-            return MaybeAsync::ready(Err(VfsError::not_found(format!("path not found: {path}"))));
-        };
-        match (entry, kind) {
-            (MemEntry::File(_), DeleteKind::DirOnly) => {
-                return MaybeAsync::ready(Err(VfsError::new(
-                    VfsErrorKind::NotADirectory,
-                    "not a directory",
-                )));
-            }
-            (MemEntry::Dir(_), DeleteKind::FileOnly) => {
-                return MaybeAsync::ready(Err(VfsError::new(
-                    VfsErrorKind::IsADirectory,
-                    "is a directory",
-                )));
-            }
-            (MemEntry::Dir(d), _) => {
-                if !d.read().children.is_empty() {
-                    return MaybeAsync::ready(Err(VfsError::new(
-                        VfsErrorKind::DirectoryNotEmpty,
-                        format!("directory not empty: {path}"),
-                    )));
                 }
-            }
-            (MemEntry::File(_), _) => {}
-        }
-        pg.children.remove(name);
-        let now = Timestamp::now();
-        pg.timestamps.modified = Some(now);
-        pg.timestamps.changed = Some(now);
-        MaybeAsync::ready(Ok(()))
+            })?;
+            let mut pg = parent.write();
+            let entry = pg
+                .children
+                .get(name)
+                .ok_or_else(|| VfsError::not_found(format!("path not found: {path}")))?;
+            validate_deletable(entry, kind, path)?;
+            pg.children.remove(name);
+            let now = Timestamp::now();
+            pg.timestamps.modified = Some(now);
+            pg.timestamps.changed = Some(now);
+            Ok(())
+        })
     }
 
     fn rename(
@@ -831,78 +748,63 @@ impl FsNode for MemFs {
         to: VfsPathRef<'_>,
         replace_if_exists: bool,
     ) -> MaybeAsync<VfsResult<()>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        if from.is_root() || to.is_root() {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::Busy,
-                "cannot rename root directory",
-            )));
-        }
-        if from == to {
-            return MaybeAsync::ready(self.state.resolve_entry(from).map(|_| ()));
-        }
-        if to.strip_prefix(from).is_some() {
-            return MaybeAsync::ready(Err(VfsError::new(
-                VfsErrorKind::InvalidPath,
-                "cannot rename directory into its own descendant",
-            )));
-        }
-
-        let (from_parent, from_name) = match self.state.resolve_parent_dir(from) {
-            Ok(v) => v,
-            Err(e) => return MaybeAsync::ready(Err(e)),
-        };
-        let (to_parent, to_name) = match self.state.resolve_parent_dir(to) {
-            Ok(v) => v,
-            Err(e) => return MaybeAsync::ready(Err(e)),
-        };
-
-        let same_parent = Arc::ptr_eq(&from_parent, &to_parent);
-        let now = Timestamp::now();
-
-        if same_parent {
-            let mut pg = from_parent.write();
-            let Some(src_entry) = pg.children.get(from_name).cloned() else {
-                return MaybeAsync::ready(Err(VfsError::not_found(format!("not found: {from}"))));
-            };
-            if let Err(e) = validate_rename_target(pg.children.get(to_name), &src_entry, replace_if_exists) {
-                return MaybeAsync::ready(Err(e));
+        ready_vfs(ctx, || {
+            if from.is_root() || to.is_root() {
+                return Err(VfsError::new(VfsErrorKind::Busy, "cannot rename root directory"));
             }
-            pg.children.remove(from_name);
-            pg.children.insert(Arc::from(to_name), src_entry);
-            pg.timestamps.modified = Some(now);
-            pg.timestamps.changed = Some(now);
-            return MaybeAsync::ready(Ok(()));
-        }
+            if from == to {
+                self.state.resolve_entry(from)?;
+                return Ok(());
+            }
+            if to.strip_prefix(from).is_some() {
+                return Err(VfsError::new(
+                    VfsErrorKind::InvalidPath,
+                    "cannot rename directory into its own descendant",
+                ));
+            }
+            let (from_parent, from_name) = self.state.resolve_parent_dir(from)?;
+            let (to_parent, to_name) = self.state.resolve_parent_dir(to)?;
+            let now = Timestamp::now();
 
-        // Lock two distinct parent directories in canonical pointer address order to guarantee zero AB-BA deadlock.
-        let from_addr = Arc::as_ptr(&from_parent) as usize;
-        let to_addr = Arc::as_ptr(&to_parent) as usize;
-        let (mut fg, mut tg) = if from_addr < to_addr {
-            let a = from_parent.write();
-            let b = to_parent.write();
-            (a, b)
-        } else {
-            let b = to_parent.write();
-            let a = from_parent.write();
-            (a, b)
-        };
+            if Arc::ptr_eq(&from_parent, &to_parent) {
+                let mut pg = from_parent.write();
+                let src_entry = pg
+                    .children
+                    .get(from_name)
+                    .cloned()
+                    .ok_or_else(|| VfsError::not_found(format!("not found: {from}")))?;
+                validate_rename_target(pg.children.get(to_name), &src_entry, replace_if_exists)?;
+                pg.children.remove(from_name);
+                pg.children.insert(Arc::from(to_name), src_entry);
+                pg.timestamps.modified = Some(now);
+                pg.timestamps.changed = Some(now);
+                return Ok(());
+            }
 
-        let Some(src_entry) = fg.children.get(from_name).cloned() else {
-            return MaybeAsync::ready(Err(VfsError::not_found(format!("not found: {from}"))));
-        };
-        if let Err(e) = validate_rename_target(tg.children.get(to_name), &src_entry, replace_if_exists) {
-            return MaybeAsync::ready(Err(e));
-        }
-        fg.children.remove(from_name);
-        tg.children.insert(Arc::from(to_name), src_entry);
-        fg.timestamps.modified = Some(now);
-        fg.timestamps.changed = Some(now);
-        tg.timestamps.modified = Some(now);
-        tg.timestamps.changed = Some(now);
-        MaybeAsync::ready(Ok(()))
+            // Lock two distinct parents in canonical pointer address order (zero AB-BA deadlock).
+            let (mut fg, mut tg) = if (Arc::as_ptr(&from_parent) as usize)
+                < (Arc::as_ptr(&to_parent) as usize)
+            {
+                (from_parent.write(), to_parent.write())
+            } else {
+                let b = to_parent.write();
+                (from_parent.write(), b)
+            };
+
+            let src_entry = fg
+                .children
+                .get(from_name)
+                .cloned()
+                .ok_or_else(|| VfsError::not_found(format!("not found: {from}")))?;
+            validate_rename_target(tg.children.get(to_name), &src_entry, replace_if_exists)?;
+            fg.children.remove(from_name);
+            tg.children.insert(Arc::from(to_name), src_entry);
+            fg.timestamps.modified = Some(now);
+            fg.timestamps.changed = Some(now);
+            tg.timestamps.modified = Some(now);
+            tg.timestamps.changed = Some(now);
+            Ok(())
+        })
     }
 
     fn set_basic_attrs(
@@ -911,24 +813,23 @@ impl FsNode for MemFs {
         path: VfsPathRef<'_>,
         patch: BasicAttrPatch,
     ) -> MaybeAsync<VfsResult<()>> {
-        if let Err(e) = ctx.cancel.check() {
-            return MaybeAsync::ready(Err(e));
-        }
-        let res = self.state.resolve_entry(path).map(|(_, entry)| match entry {
-            MemEntry::File(f) => {
-                let mut g = f.data.write();
-                let mut ts = g.timestamps;
-                apply_attr_patch(&mut ts, &mut g.readonly_attr, patch);
-                g.timestamps = ts;
+        ready_vfs(ctx, || {
+            match self.state.resolve_entry(path)?.1 {
+                MemEntry::File(f) => {
+                    let mut g = f.data.write();
+                    let mut ts = g.timestamps;
+                    apply_attr_patch(&mut ts, &mut g.readonly_attr, patch);
+                    g.timestamps = ts;
+                }
+                MemEntry::Dir(d) => {
+                    let mut g = d.write();
+                    let mut ts = g.timestamps;
+                    apply_attr_patch(&mut ts, &mut g.readonly_attr, patch);
+                    g.timestamps = ts;
+                }
             }
-            MemEntry::Dir(d) => {
-                let mut g = d.write();
-                let mut ts = g.timestamps;
-                apply_attr_patch(&mut ts, &mut g.readonly_attr, patch);
-                g.timestamps = ts;
-            }
-        });
-        MaybeAsync::ready(res)
+            Ok(())
+        })
     }
 }
 
@@ -972,10 +873,7 @@ fn validate_rename_target(
 #[cfg(feature = "graph")]
 mod graph_binding {
     use super::*;
-    use anymount_graph::{
-        BuildCtx, GraphError, GraphRegistry, NodeFactory, NodeWiring, deserialize_params,
-        parse_byte_size, scope_tag_for,
-    };
+    use anymount_graph::{GraphError, GraphRegistry, NodeWiring, parse_byte_size, scope_tag_for};
     use serde::Deserialize;
 
     #[derive(Debug, Deserialize)]
@@ -985,53 +883,26 @@ mod graph_binding {
         quota: Option<String>,
     }
 
-    #[derive(Debug)]
-    struct MemFsFactory;
-
-    impl NodeFactory for MemFsFactory {
-        fn kind(&self) -> &str {
-            "mem_fs"
-        }
-
-        fn inspect(
-            &self,
-            node_id: &str,
-            params: &anymount_graph::toml::Table,
-        ) -> Result<NodeWiring, GraphError> {
-            let p: MemFsParams = deserialize_params(node_id, params)?;
-            if let Some(q) = &p.quota {
-                parse_byte_size(q).map_err(|detail| GraphError::InvalidParam {
-                    id: node_id.to_string(),
-                    detail,
-                })?;
-            }
-            Ok(NodeWiring::none())
-        }
-
-        fn build(
-            &self,
-            ctx: &BuildCtx<'_>,
-            params: &anymount_graph::toml::Table,
-        ) -> Result<Arc<dyn FsNode>, GraphError> {
-            let p: MemFsParams = deserialize_params(ctx.node_id, params)?;
-            let quota_bytes = match p.quota {
-                Some(q) => Some(parse_byte_size(&q).map_err(|detail| GraphError::InvalidParam {
-                    id: ctx.node_id.to_string(),
-                    detail,
-                })?),
-                None => None,
-            };
-            let scope_tag = scope_tag_for(ctx.node_id);
-            let state = ctx
-                .registry
-                .get_or_init_arc(ctx.node_id, || MemFsState::new(scope_tag, quota_bytes));
-            Ok(Arc::new(MemFs::from_state(state)))
-        }
-    }
-
-    /// Register the `"mem_fs"` source node factory into `registry`.
+    /// Register the `"memfs"` source node factory into `registry`.
     pub fn register(registry: &mut GraphRegistry) {
-        registry.register_node(MemFsFactory);
+        registry.register_parsed_node(
+            "memfs",
+            |id, p: MemFsParams| {
+                let quota_bytes = p
+                    .quota
+                    .as_deref()
+                    .map(|q| parse_byte_size(q).map_err(|d| GraphError::invalid_param(id, d)))
+                    .transpose()?;
+                Ok((NodeWiring::none(), quota_bytes))
+            },
+            |ctx, quota_bytes| {
+                let scope_tag = scope_tag_for(ctx.node_id);
+                let state = ctx
+                    .registry
+                    .get_or_init_arc(ctx.node_id, || MemFsState::new(scope_tag, quota_bytes));
+                Ok(Arc::new(MemFs::from_state(state)))
+            },
+        );
     }
 }
 

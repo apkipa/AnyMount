@@ -787,34 +787,11 @@ impl GuardedFileSystem<IoCtx> for AnyMountDavFs {
 }
 
 #[cfg(feature = "graph")]
-mod graph_binding {
-    use super::*;
-    use anymount_core::SinkExecModel;
-    use anymount_graph::{GraphError, GraphRegistry, SinkFactory, toml};
-
-    #[derive(Debug)]
-    struct WebDavSinkFactory;
-
-    impl SinkFactory for WebDavSinkFactory {
-        fn kind(&self) -> &str {
-            "webdav"
-        }
-
-        fn exec_model(&self) -> SinkExecModel {
-            SinkExecModel::AsyncEventLoop
-        }
-
-        fn validate(&self, sink_id: &str, params: &toml::Table) -> Result<(), GraphError> {
-            let _ = WebDavConfig::from_table(sink_id, params)?;
-            Ok(())
-        }
-    }
-
-    /// Register the `"webdav"` sink factory into `registry`.
-    pub fn register(registry: &mut GraphRegistry) {
-        registry.register_sink(WebDavSinkFactory);
-    }
+/// Register the `"webdav"` sink factory into `registry`.
+pub fn register(registry: &mut anymount_graph::GraphRegistry) {
+    registry.register_typed_sink(
+        "webdav",
+        anymount_core::SinkExecModel::AsyncEventLoop,
+        |_, _: WebDavConfig| Ok(()),
+    );
 }
-
-#[cfg(feature = "graph")]
-pub use graph_binding::register;

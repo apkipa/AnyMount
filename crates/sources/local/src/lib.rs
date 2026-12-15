@@ -47,6 +47,24 @@ use nt_io::{
     nt_query_standard_info, nt_rename_posix, nt_set_basic_attrs, nt_set_end_of_file,
 };
 
+#[cfg(any(windows, unix))]
+fn get_or_try_insert_weak<K, V>(
+    map: &Mutex<WeakValueHashMap<K, Weak<V>>>,
+    key: K,
+    create: impl FnOnce() -> VfsResult<V>,
+) -> VfsResult<Arc<V>>
+where
+    K: Eq + std::hash::Hash,
+{
+    let mut guard = map.lock();
+    if let Some(existing) = guard.get(&key) {
+        return Ok(existing);
+    }
+    let created = Arc::new(create()?);
+    guard.insert(key, Arc::clone(&created));
+    Ok(created)
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalConfig {
     pub root: PathBuf,
@@ -198,6 +216,39 @@ impl LocalSource {
     {
         let this = self.clone();
         MaybeAsync::pending(blocking::unblock(move || work(&this)))
+    }
+
+    fn dispatch_path<T, F>(
+        &self,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+        work: F,
+    ) -> MaybeAsync<VfsResult<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self, &IoCtx, VfsPathRef<'_>) -> VfsResult<T> + Send + 'static,
+    {
+        if !self.is_async() {
+            return MaybeAsync::ready(work(self, ctx, path));
+        }
+        let (ctx, path) = (ctx.clone(), path.to_owned_path());
+        self.spawn_meta(move |this| work(this, &ctx, path.as_ref()))
+    }
+
+    fn dispatch_writable_path<T, F>(
+        &self,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+        work: F,
+    ) -> MaybeAsync<VfsResult<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self, &IoCtx, VfsPathRef<'_>) -> VfsResult<T> + Send + 'static,
+    {
+        if !self.cfg.writable {
+            return MaybeAsync::ready(Err(VfsError::read_only("local source is read-only")));
+        }
+        self.dispatch_path(ctx, path, work)
     }
 
     #[cfg(windows)]
@@ -358,17 +409,11 @@ impl LocalSource {
 
             let plan = match self.driver.as_ref() {
                 LocalDriver::Sync { active_reads } => {
-                    let leaf = if let Some(fid) = id {
-                        let mut map = active_reads.lock();
-                        if let Some(existing) = map.get(&fid) {
-                            existing
-                        } else {
-                            let created = Arc::new(NtSyncLeaf::new(handle));
-                            map.insert(fid, Arc::clone(&created));
-                            created
+                    let leaf = match id {
+                        Some(fid) => {
+                            get_or_try_insert_weak(active_reads, fid, || Ok(NtSyncLeaf::new(handle)))?
                         }
-                    } else {
-                        Arc::new(NtSyncLeaf::new(handle))
+                        None => Arc::new(NtSyncLeaf::new(handle)),
                     };
                     BlobPlan::from_sync_leaf(leaf, LogicalRange::FULL_LIVE)
                 }
@@ -376,17 +421,13 @@ impl LocalSource {
                     reactor,
                     active_reads,
                 } => {
-                    let leaf = if let Some(fid) = id {
-                        let mut map = active_reads.lock();
-                        if let Some(existing) = map.get(&fid) {
-                            existing
-                        } else {
-                            let created = Arc::new(NtIocpLeaf::new(handle, reactor)?);
-                            map.insert(fid, Arc::clone(&created));
-                            created
+                    let leaf = match id {
+                        Some(fid) => {
+                            get_or_try_insert_weak(active_reads, fid, || {
+                                NtIocpLeaf::new(handle, reactor)
+                            })?
                         }
-                    } else {
-                        Arc::new(NtIocpLeaf::new(handle, reactor)?)
+                        None => Arc::new(NtIocpLeaf::new(handle, reactor)?),
                     };
                     BlobPlan::from_async_leaf(leaf, LogicalRange::FULL_LIVE)
                 }
@@ -413,31 +454,16 @@ impl LocalSource {
             }
             let plan = match self.driver.as_ref() {
                 LocalDriver::Sync { active_reads } => {
-                    let leaf = {
-                        let mut map = active_reads.lock();
-                        if let Some(existing) = map.get(&id) {
-                            existing
-                        } else {
-                            let created = Arc::new(UnixSyncLeaf::new(fd));
-                            map.insert(id, Arc::clone(&created));
-                            created
-                        }
-                    };
+                    let leaf = get_or_try_insert_weak(active_reads, id, || Ok(UnixSyncLeaf::new(fd)))?;
                     BlobPlan::from_sync_leaf(leaf, LogicalRange::FULL_LIVE)
                 }
                 LocalDriver::AsyncUnix { active_reads } => {
-                    let sync_leaf = {
-                        let mut map = active_reads.lock();
-                        if let Some(existing) = map.get(&id) {
-                            existing
-                        } else {
-                            let created = Arc::new(UnixSyncLeaf::new(fd));
-                            map.insert(id, Arc::clone(&created));
-                            created
-                        }
-                    };
-                    let async_leaf = Arc::new(UnixAsyncLeaf::new(sync_leaf));
-                    BlobPlan::from_async_leaf(async_leaf, LogicalRange::FULL_LIVE)
+                    let sync_leaf =
+                        get_or_try_insert_weak(active_reads, id, || Ok(UnixSyncLeaf::new(fd)))?;
+                    BlobPlan::from_async_leaf(
+                        Arc::new(UnixAsyncLeaf::new(sync_leaf)),
+                        LogicalRange::FULL_LIVE,
+                    )
                 }
             };
             Ok((node_meta, plan))
@@ -591,15 +617,9 @@ impl MutableBlobHandle for NtMutableHandle {
         use anymount_core::{AsyncBlobLeaf, SyncBlobLeaf};
         match &self.leaf {
             NtMutableLeaf::Sync(l) => Ok(ReadIntoOut::Filled(l.read_at(ctx, offset, dst)?)),
-            NtMutableLeaf::Async(l) => match l.read_at(ctx, offset, dst.len()).try_into_ready() {
-                Ok(Ok(bytes)) => {
-                    let n = bytes.len().min(dst.len());
-                    dst[..n].copy_from_slice(&bytes[..n]);
-                    Ok(ReadIntoOut::Filled(n))
-                }
-                Ok(Err(e)) => Err(e),
-                Err(fut) => Ok(ReadIntoOut::Pending(fut)),
-            },
+            NtMutableLeaf::Async(l) => {
+                ReadIntoOut::from_maybe_async(l.read_at(ctx, offset, dst.len()), dst)
+            }
         }
     }
 
@@ -680,12 +700,7 @@ impl FsNode for LocalSource {
     }
 
     fn lookup(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
-        if !self.is_async() {
-            return MaybeAsync::ready(self.lookup_sync(ctx, path));
-        }
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
-        self.spawn_meta(move |this| this.lookup_sync(&ctx, path.as_ref()))
+        self.dispatch_path(ctx, path, Self::lookup_sync)
     }
 
     fn list(
@@ -694,12 +709,9 @@ impl FsNode for LocalSource {
         path: VfsPathRef<'_>,
         limit: Option<usize>,
     ) -> MaybeAsync<VfsResult<Vec<NodeMeta>>> {
-        if !self.is_async() {
-            return MaybeAsync::ready(self.list_sync(ctx, path, limit));
-        }
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
-        self.spawn_meta(move |this| this.list_sync(&ctx, path.as_ref(), limit))
+        self.dispatch_path(ctx, path, move |this, ctx, path| {
+            this.list_sync(ctx, path, limit)
+        })
     }
 
     fn open_read(
@@ -707,12 +719,7 @@ impl FsNode for LocalSource {
         ctx: &IoCtx,
         path: VfsPathRef<'_>,
     ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
-        if !self.is_async() {
-            return MaybeAsync::ready(self.open_read_sync(ctx, path));
-        }
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
-        self.spawn_meta(move |this| this.open_read_sync(&ctx, path.as_ref()))
+        self.dispatch_path(ctx, path, Self::open_read_sync)
     }
 
     fn volume_space_hint(&self, _ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
@@ -737,24 +744,13 @@ impl FsNode for LocalSource {
         disposition: CreateDisposition,
         read_access: bool,
     ) -> MaybeAsync<VfsResult<(NodeMeta, Box<dyn MutableBlobHandle>)>> {
-        if !self.cfg.writable {
-            return MaybeAsync::ready(Err(VfsError::read_only("local source is read-only")));
-        }
-        if !self.is_async() {
-            return MaybeAsync::ready(self.open_mutable_sync(ctx, path, disposition, read_access));
-        }
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
-        self.spawn_meta(move |this| {
-            this.open_mutable_sync(&ctx, path.as_ref(), disposition, read_access)
+        self.dispatch_writable_path(ctx, path, move |this, ctx, path| {
+            this.open_mutable_sync(ctx, path, disposition, read_access)
         })
     }
 
     fn create_dir(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
-        if !self.cfg.writable {
-            return MaybeAsync::ready(Err(VfsError::read_only("local source is read-only")));
-        }
-        let work = move |this: &Self, ctx: &IoCtx, path: VfsPathRef<'_>| {
+        self.dispatch_writable_path(ctx, path, move |this, ctx, path| {
             ctx.cancel.check()?;
             if path.is_root() {
                 return Err(VfsError::new(
@@ -786,13 +782,7 @@ impl FsNode for LocalSource {
                 let _ = (this, path);
                 Err(VfsError::new(VfsErrorKind::Unsupported, "unsupported target"))
             }
-        };
-        if !self.is_async() {
-            return MaybeAsync::ready(work(self, ctx, path));
-        }
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
-        self.spawn_meta(move |this| work(this, &ctx, path.as_ref()))
+        })
     }
 
     fn check_deletable(
@@ -801,10 +791,7 @@ impl FsNode for LocalSource {
         path: VfsPathRef<'_>,
         kind: DeleteKind,
     ) -> MaybeAsync<VfsResult<()>> {
-        if !self.cfg.writable {
-            return MaybeAsync::ready(Err(VfsError::read_only("local source is read-only")));
-        }
-        let work = move |this: &Self, ctx: &IoCtx, path: VfsPathRef<'_>| {
+        self.dispatch_writable_path(ctx, path, move |this, ctx, path| {
             ctx.cancel.check()?;
             if path.is_root() {
                 return Err(VfsError::new(VfsErrorKind::Busy, "cannot delete root"));
@@ -851,13 +838,7 @@ impl FsNode for LocalSource {
                 let _ = (this, path, kind);
                 Err(VfsError::new(VfsErrorKind::Unsupported, "unsupported target"))
             }
-        };
-        if !self.is_async() {
-            return MaybeAsync::ready(work(self, ctx, path));
-        }
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
-        self.spawn_meta(move |this| work(this, &ctx, path.as_ref()))
+        })
     }
 
     fn delete(
@@ -866,10 +847,7 @@ impl FsNode for LocalSource {
         path: VfsPathRef<'_>,
         kind: DeleteKind,
     ) -> MaybeAsync<VfsResult<()>> {
-        if !self.cfg.writable {
-            return MaybeAsync::ready(Err(VfsError::read_only("local source is read-only")));
-        }
-        let work = move |this: &Self, ctx: &IoCtx, path: VfsPathRef<'_>| {
+        self.dispatch_writable_path(ctx, path, move |this, ctx, path| {
             ctx.cancel.check()?;
             if path.is_root() {
                 return Err(VfsError::new(VfsErrorKind::Busy, "cannot delete root"));
@@ -901,13 +879,7 @@ impl FsNode for LocalSource {
                 let _ = (this, path, kind);
                 Err(VfsError::new(VfsErrorKind::Unsupported, "unsupported target"))
             }
-        };
-        if !self.is_async() {
-            return MaybeAsync::ready(work(self, ctx, path));
-        }
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
-        self.spawn_meta(move |this| work(this, &ctx, path.as_ref()))
+        })
     }
 
     fn rename(
@@ -987,9 +959,7 @@ impl FsNode for LocalSource {
         if !self.is_async() {
             return MaybeAsync::ready(work(self, ctx, from, to));
         }
-        let ctx = ctx.clone();
-        let from = from.to_owned_path();
-        let to = to.to_owned_path();
+        let (ctx, from, to) = (ctx.clone(), from.to_owned_path(), to.to_owned_path());
         self.spawn_meta(move |this| work(this, &ctx, from.as_ref(), to.as_ref()))
     }
 
@@ -999,10 +969,7 @@ impl FsNode for LocalSource {
         path: VfsPathRef<'_>,
         patch: BasicAttrPatch,
     ) -> MaybeAsync<VfsResult<()>> {
-        if !self.cfg.writable {
-            return MaybeAsync::ready(Err(VfsError::read_only("local source is read-only")));
-        }
-        let work = move |this: &Self, ctx: &IoCtx, path: VfsPathRef<'_>| {
+        self.dispatch_writable_path(ctx, path, move |this, ctx, path| {
             ctx.cancel.check()?;
             #[cfg(windows)]
             {
@@ -1026,23 +993,14 @@ impl FsNode for LocalSource {
                 let _ = (this, path, patch);
                 Err(VfsError::new(VfsErrorKind::Unsupported, "unsupported target"))
             }
-        };
-        if !self.is_async() {
-            return MaybeAsync::ready(work(self, ctx, path));
-        }
-        let ctx = ctx.clone();
-        let path = path.to_owned_path();
-        self.spawn_meta(move |this| work(this, &ctx, path.as_ref()))
+        })
     }
 }
 
 #[cfg(feature = "graph")]
 mod graph_binding {
     use super::*;
-    use anymount_graph::{
-        BuildCtx, GraphError, GraphRegistry, NodeFactory, NodeWiring, deserialize_params,
-        scope_tag_for,
-    };
+    use anymount_graph::{GraphError, GraphRegistry, NodeWiring, scope_tag_for};
     use serde::Deserialize;
 
     #[derive(Debug, Deserialize)]
@@ -1055,67 +1013,46 @@ mod graph_binding {
         block_symlinks: bool,
     }
 
-    #[derive(Debug)]
-    struct LocalFactory;
-
-    impl NodeFactory for LocalFactory {
-        fn kind(&self) -> &str {
-            "local"
-        }
-
-        fn inspect(
-            &self,
-            node_id: &str,
-            params: &anymount_graph::toml::Table,
-        ) -> Result<NodeWiring, GraphError> {
-            let _: LocalParams = deserialize_params(node_id, params)?;
-            Ok(NodeWiring::none())
-        }
-
-        fn build(
-            &self,
-            ctx: &BuildCtx<'_>,
-            params: &anymount_graph::toml::Table,
-        ) -> Result<Arc<dyn FsNode>, GraphError> {
-            let p: LocalParams = deserialize_params(ctx.node_id, params)?;
-            let cfg = LocalConfig {
-                root: p.path,
-                scope_tag: scope_tag_for(ctx.node_id),
-                writable: p.writable,
-                block_symlinks: p.block_symlinks,
-            };
-
-            #[cfg(windows)]
-            let iocp = if ctx.exec_model == SinkExecModel::AsyncEventLoop {
-                let reactor = ctx
-                    .registry
-                    .get_or_try_init_arc("anymount:local:iocp", IocpReactor::new)
-                    .map_err(|e| GraphError::RuntimeInit {
-                        node: ctx.node_id.to_string(),
-                        detail: e.to_string(),
-                    })?;
-                Some(reactor)
-            } else {
-                None
-            };
-
-            let src = LocalSource::bind(
-                cfg,
-                ctx.exec_model,
-                #[cfg(windows)]
-                iocp,
-            )
-            .map_err(|e| GraphError::RuntimeInit {
-                node: ctx.node_id.to_string(),
-                detail: e.to_string(),
-            })?;
-            Ok(Arc::new(src))
-        }
-    }
-
     /// Register the `"local"` source node factory into `registry`.
     pub fn register(registry: &mut GraphRegistry) {
-        registry.register_node(LocalFactory);
+        registry.register_typed_node(
+            "local",
+            |_, _: &LocalParams| Ok(NodeWiring::none()),
+            |ctx, p| {
+                let cfg = LocalConfig {
+                    root: p.path,
+                    scope_tag: scope_tag_for(ctx.node_id),
+                    writable: p.writable,
+                    block_symlinks: p.block_symlinks,
+                };
+
+                #[cfg(windows)]
+                let iocp = if ctx.exec_model == SinkExecModel::AsyncEventLoop {
+                    let reactor = ctx
+                        .registry
+                        .get_or_try_init_arc("anymount:local:iocp", IocpReactor::new)
+                        .map_err(|e| GraphError::RuntimeInit {
+                            node: ctx.node_id.to_string(),
+                            detail: e.to_string(),
+                        })?;
+                    Some(reactor)
+                } else {
+                    None
+                };
+
+                let src = LocalSource::bind(
+                    cfg,
+                    ctx.exec_model,
+                    #[cfg(windows)]
+                    iocp,
+                )
+                .map_err(|e| GraphError::RuntimeInit {
+                    node: ctx.node_id.to_string(),
+                    detail: e.to_string(),
+                })?;
+                Ok(Arc::new(src))
+            },
+        );
     }
 }
 

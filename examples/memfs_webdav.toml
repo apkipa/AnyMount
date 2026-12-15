@@ -6,7 +6,7 @@
 version = 1
 
 [nodes.scratch]
-type = "mem_fs"
+type = "memfs"
 quota = "64MB"
 
 [nodes.workspace]

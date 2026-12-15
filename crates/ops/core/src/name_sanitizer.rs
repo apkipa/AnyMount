@@ -584,6 +584,110 @@ async fn resolve_upstream_path(
     Ok((cur_orig, last_disp))
 }
 
+trait SanitizeQuery: Copy + Send + Sync + 'static {
+    type Output: Send + 'static;
+
+    fn call(upstream: &dyn FsNode, ctx: &IoCtx, path: VfsPathRef<'_>)
+    -> MaybeAsync<VfsResult<Self::Output>>;
+
+    fn map_out(node: &NameSanitizerNode, out: Self::Output, disp: Option<Arc<str>>) -> Self::Output;
+}
+
+#[derive(Clone, Copy)]
+struct LookupQuery;
+
+impl SanitizeQuery for LookupQuery {
+    type Output = NodeMeta;
+
+    fn call(
+        upstream: &dyn FsNode,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+    ) -> MaybeAsync<VfsResult<NodeMeta>> {
+        upstream.lookup(ctx, path)
+    }
+
+    fn map_out(node: &NameSanitizerNode, out: NodeMeta, disp: Option<Arc<str>>) -> NodeMeta {
+        node.map_meta(out, disp)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OpenReadQuery;
+
+impl SanitizeQuery for OpenReadQuery {
+    type Output = (NodeMeta, BlobPlan);
+
+    fn call(
+        upstream: &dyn FsNode,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+    ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
+        upstream.open_read(ctx, path)
+    }
+
+    fn map_out(
+        node: &NameSanitizerNode,
+        (meta, plan): (NodeMeta, BlobPlan),
+        disp: Option<Arc<str>>,
+    ) -> (NodeMeta, BlobPlan) {
+        (node.map_meta(meta, disp), plan)
+    }
+}
+
+impl NameSanitizerNode {
+    fn execute_path_query<Q: SanitizeQuery>(
+        &self,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+    ) -> MaybeAsync<VfsResult<Q::Output>> {
+        let fold_case = self.effective_case_fold();
+
+        // Fast path 1: strict bijective Percent mode (O(1) string inverse, zero list() calls).
+        if self.cfg.mode == SanitizeMode::Percent && !fold_case {
+            let (orig_path, disp) = match decode_percent_path(path, self.cfg.profile) {
+                Ok(v) => v,
+                Err(e) => return MaybeAsync::ready(Err(e)),
+            };
+            let this = self.clone();
+            return Q::call(self.upstream.as_ref(), ctx, orig_path.as_ref())
+                .map(move |r| r.map(|out| Q::map_out(&this, out, Some(disp))));
+        }
+
+        // Fast path 2: clean Fullwidth path without case folding or trigger chars -> 1 direct lookup.
+        match self.classify_fullwidth_path(path, fold_case) {
+            FullwidthFastPath::RejectDirty => {
+                return MaybeAsync::ready(Err(VfsError::not_found(format!(
+                    "unsanitized path not exposed by name_sanitizer: {path}"
+                ))));
+            }
+            FullwidthFastPath::DirectClean => {
+                let this = self.clone();
+                return Q::call(self.upstream.as_ref(), ctx, path)
+                    .map(move |r| r.map(|out| Q::map_out(&this, out, None)));
+            }
+            FullwidthFastPath::NeedsResolve => {}
+        }
+
+        // General path: resolve dirty/trigger or case-disambiguated segments cleanly.
+        let (this, ctx, owned_path) = (self.clone(), ctx.clone(), path.to_owned_path());
+        MaybeAsync::pending(async move {
+            // Even when a trigger char is present in non-case-folding mode, try direct lookup
+            // first: if the clean name literally exists upstream (e.g. genuine Japanese `表：1.txt`),
+            // Pass 1 guarantees it keeps its own name.
+            if !fold_case
+                && let Ok(out) = Q::call(this.upstream.as_ref(), &ctx, owned_path.as_ref()).await
+            {
+                return Ok(Q::map_out(&this, out, None));
+            }
+            let (orig_path, disp_name) =
+                resolve_upstream_path(&this, &ctx, owned_path.as_ref()).await?;
+            let out = Q::call(this.upstream.as_ref(), &ctx, orig_path.as_ref()).await?;
+            Ok(Q::map_out(&this, out, Some(disp_name)))
+        })
+    }
+}
+
 impl FsNode for NameSanitizerNode {
     fn capabilities(&self) -> Capabilities {
         let mut caps = self.upstream.capabilities();
@@ -605,58 +709,7 @@ impl FsNode for NameSanitizerNode {
                 .lookup(ctx, VfsPathRef::ROOT)
                 .map(move |r| r.map(|m| this.map_meta(m, None)));
         }
-
-        let fold_case = self.effective_case_fold();
-
-        // Fast path 1: strict bijective Percent mode (O(1) string inverse, zero list() calls!).
-        if self.cfg.mode == SanitizeMode::Percent && !fold_case {
-            let (orig_path, disp) = match decode_percent_path(path, self.cfg.profile) {
-                Ok(v) => v,
-                Err(e) => return MaybeAsync::ready(Err(e)),
-            };
-            let this = self.clone();
-            return self
-                .upstream
-                .lookup(ctx, orig_path.as_ref())
-                .map(move |r| r.map(|m| this.map_meta(m, Some(disp))));
-        }
-
-        // Fast path 2: Fullwidth mode without case folding when the entire queried path is clean
-        // and contains no sanitizer trigger chars -> 1 direct upstream lookup for BOTH hits and misses!
-        match self.classify_fullwidth_path(path, fold_case) {
-            FullwidthFastPath::RejectDirty => {
-                return MaybeAsync::ready(Err(VfsError::not_found(format!(
-                    "unsanitized path not exposed by name_sanitizer: {path}"
-                ))));
-            }
-            FullwidthFastPath::DirectClean => {
-                let this = self.clone();
-                return self
-                    .upstream
-                    .lookup(ctx, path)
-                    .map(move |r| r.map(|m| this.map_meta(m, None)));
-            }
-            FullwidthFastPath::NeedsResolve => {}
-        }
-
-        // General path: resolve dirty/trigger or case-disambiguated path segments cleanly.
-        let this = self.clone();
-        let ctx = ctx.clone();
-        let owned_path = path.to_owned_path();
-        MaybeAsync::pending(async move {
-            // Even when a trigger char is present in non-case-folding mode, try direct lookup first:
-            // if the original clean name literally exists in upstream (e.g. genuine Japanese `表：1.txt`),
-            // Pass 1 guarantees it keeps its own name!
-            if !fold_case
-                && let Ok(meta) = this.upstream.lookup(&ctx, owned_path.as_ref()).await
-            {
-                return Ok(this.map_meta(meta, None));
-            }
-            let (orig_path, disp_name) =
-                resolve_upstream_path(&this, &ctx, owned_path.as_ref()).await?;
-            let meta = this.upstream.lookup(&ctx, orig_path.as_ref()).await?;
-            Ok(this.map_meta(meta, Some(disp_name)))
-        })
+        self.execute_path_query::<LookupQuery>(ctx, path)
     }
 
     fn list(
@@ -669,9 +722,7 @@ impl FsNode for NameSanitizerNode {
             return MaybeAsync::ready(Err(e));
         }
 
-        let this = self.clone();
-        let ctx = ctx.clone();
-        let owned_path = path.to_owned_path();
+        let (this, ctx, owned_path) = (self.clone(), ctx.clone(), path.to_owned_path());
         MaybeAsync::pending(async move {
             let fold_case = this.effective_case_fold();
             let orig_dir = if owned_path.is_root() {
@@ -710,52 +761,6 @@ impl FsNode for NameSanitizerNode {
                 "cannot open_read root directory",
             )));
         }
-
-        let fold_case = self.effective_case_fold();
-
-        // Fast path 1: strict bijective Percent mode (O(1) inverse).
-        if self.cfg.mode == SanitizeMode::Percent && !fold_case {
-            let (orig_path, disp) = match decode_percent_path(path, self.cfg.profile) {
-                Ok(v) => v,
-                Err(e) => return MaybeAsync::ready(Err(e)),
-            };
-            let this = self.clone();
-            return self
-                .upstream
-                .open_read(ctx, orig_path.as_ref())
-                .map(move |r| r.map(|(m, out)| (this.map_meta(m, Some(disp)), out)));
-        }
-
-        // Fast path 2: clean Fullwidth path with no trigger chars -> direct O(1) open_read!
-        match self.classify_fullwidth_path(path, fold_case) {
-            FullwidthFastPath::RejectDirty => {
-                return MaybeAsync::ready(Err(VfsError::not_found(format!(
-                    "unsanitized path not exposed by name_sanitizer: {path}"
-                ))));
-            }
-            FullwidthFastPath::DirectClean => {
-                let this = self.clone();
-                return self
-                    .upstream
-                    .open_read(ctx, path)
-                    .map(move |r| r.map(|(m, out)| (this.map_meta(m, None), out)));
-            }
-            FullwidthFastPath::NeedsResolve => {}
-        }
-
-        let this = self.clone();
-        let ctx = ctx.clone();
-        let owned_path = path.to_owned_path();
-        MaybeAsync::pending(async move {
-            if !fold_case
-                && let Ok((meta, out)) = this.upstream.open_read(&ctx, owned_path.as_ref()).await
-            {
-                return Ok((this.map_meta(meta, None), out));
-            }
-            let (orig_path, disp_name) =
-                resolve_upstream_path(&this, &ctx, owned_path.as_ref()).await?;
-            let (meta, out) = this.upstream.open_read(&ctx, orig_path.as_ref()).await?;
-            Ok((this.map_meta(meta, Some(disp_name)), out))
-        })
+        self.execute_path_query::<OpenReadQuery>(ctx, path)
     }
 }

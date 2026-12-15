@@ -733,3 +733,162 @@ fn cancel_token_aborts_read_cleanly() {
     let err = BlobExecutor::read_into(&plan, &ctx, 0, &mut [0u8; 5]).unwrap_err();
     assert_eq!(err.kind(), VfsErrorKind::Cancelled);
 }
+
+#[test]
+fn gather_transform_polls_async_upstreams_concurrently() {
+    // 3 independent async upstreams, each yielding Pending 3 times before Ready.
+    // Serial execution would take >= 10 polls; concurrent TryJoinAll finishes in 4 polls.
+    let r = Arc::new(BlobPlan::from_async_leaf(
+        Arc::new(MockAsyncLeaf {
+            data: Arc::from(&[10u8, 20, 30, 40][..]),
+            yields: 3,
+        }),
+        LogicalRange::exact(0, 4),
+    ));
+    let g = Arc::new(BlobPlan::from_async_leaf(
+        Arc::new(MockAsyncLeaf {
+            data: Arc::from(&[11u8, 21, 31, 41][..]),
+            yields: 3,
+        }),
+        LogicalRange::exact(0, 4),
+    ));
+    let b = Arc::new(BlobPlan::from_async_leaf(
+        Arc::new(MockAsyncLeaf {
+            data: Arc::from(&[12u8, 22, 32, 42][..]),
+            yields: 3,
+        }),
+        LogicalRange::exact(0, 4),
+    ));
+
+    let plan = BlobPlan::from_transform(
+        Arc::from([r, g, b]),
+        Arc::new(PlanarRgbInterleave {
+            pixel_count: 4,
+            max_gather: 64,
+        }),
+    );
+
+    let ctx = IoCtx::default();
+    let (res, polls) = block_on_multi_poll(BlobExecutor::read_owned(&plan, &ctx, 0, 12));
+    assert_eq!(
+        polls, 4,
+        "3 async spans with yields=3 must overlap concurrently (4 polls, not 10 serial polls)"
+    );
+    assert_eq!(res.unwrap(), vec![10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 41, 42]);
+}
+
+#[test]
+fn gather_transform_coalesce_gap_bytes_merges_and_respects_budget() {
+    struct CountingSyncLeaf {
+        data: Vec<u8>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl SyncBlobLeaf for CountingSyncLeaf {
+        fn read_at(&self, _ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let s = (offset as usize).min(self.data.len());
+            let n = dst.len().min(self.data.len() - s);
+            dst[..n].copy_from_slice(&self.data[s..s + n]);
+            Ok(n)
+        }
+    }
+
+    struct TwoGappedSpans {
+        max_gather: usize,
+        gap: u64,
+    }
+    impl GatherTransform for TwoGappedSpans {
+        fn logical_size(&self) -> u64 {
+            8
+        }
+        fn max_gather_bytes(&self) -> usize {
+            self.max_gather
+        }
+        fn coalesce_gap_bytes(&self) -> u64 {
+            self.gap
+        }
+        fn plan_gather(&self, _offset: u64, _len: usize, out: &mut Vec<GatherRead>) -> VfsResult<()> {
+            // Two 4-byte spans separated by a 6-byte gap: [0..4] and [10..14]
+            out.push(GatherRead {
+                upstream_idx: 0,
+                span: ReadSpan { offset: 0, len: 4 },
+            });
+            out.push(GatherRead {
+                upstream_idx: 0,
+                span: ReadSpan { offset: 10, len: 4 },
+            });
+            Ok(())
+        }
+        fn execute(&self, _offset: u64, fetched: &[&[u8]], dst: &mut [u8]) -> VfsResult<usize> {
+            dst[0..4].copy_from_slice(fetched[0]);
+            dst[4..8].copy_from_slice(fetched[1]);
+            Ok(8)
+        }
+    }
+
+    let raw: Vec<u8> = (0u8..16).collect();
+    let expected = [0u8, 1, 2, 3, 10, 11, 12, 13];
+    let ctx = IoCtx::default();
+
+    let run = |max_gather: usize, gap: u64| -> (Vec<u8>, usize) {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let up = Arc::new(BlobPlan::from_sync_leaf(
+            Arc::new(CountingSyncLeaf {
+                data: raw.clone(),
+                reads: Arc::clone(&reads),
+            }),
+            LogicalRange::exact(0, raw.len() as u64),
+        ));
+        let plan = BlobPlan::from_transform(Arc::from([up]), Arc::new(TwoGappedSpans { max_gather, gap }));
+        let mut dst = vec![0u8; 8];
+        let ReadIntoOut::Filled(n) = BlobExecutor::read_into(&plan, &ctx, 0, &mut dst).unwrap() else {
+            panic!("expected sync Filled");
+        };
+        assert_eq!(n, 8);
+        (dst, reads.load(std::sync::atomic::Ordering::Relaxed))
+    };
+
+    // gap=0: stays 2 separate reads
+    let (out0, r0) = run(64, 0);
+    assert_eq!(out0, expected);
+    assert_eq!(r0, 2);
+
+    // gap=8 with generous budget: bridges the 6-byte gap into 1 read of 14 bytes
+    let (out1, r1) = run(64, 8);
+    assert_eq!(out1, expected);
+    assert_eq!(r1, 1);
+
+    // gap=8 with tight budget=10 (4+4=8 fits, bridged 14 exceeds 10): does NOT bridge & succeeds
+    let (out2, r2) = run(10, 8);
+    assert_eq!(out2, expected);
+    assert_eq!(r2, 2);
+}
+
+#[test]
+fn async_blob_leaf_read_into_fast_path_applies_kernels_without_read_at() {
+    struct DirectOnlyAsyncLeaf(Vec<u8>);
+    impl AsyncBlobLeaf for DirectOnlyAsyncLeaf {
+        fn read_at(&self, _ctx: &IoCtx, _offset: u64, _len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+            panic!("read_into fast path must not fall back to allocating read_at");
+        }
+        fn read_into(&self, _ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
+            let s = (offset as usize).min(self.0.len());
+            let n = dst.len().min(self.0.len() - s);
+            dst[..n].copy_from_slice(&self.0[s..s + n]);
+            Ok(ReadIntoOut::Filled(n))
+        }
+    }
+
+    let plan = BlobPlan::from_async_leaf(
+        Arc::new(DirectOnlyAsyncLeaf(vec![1, 2, 3, 4])),
+        LogicalRange::exact(0, 4),
+    )
+    .with_kernel(Arc::new(AddByteKernel(10)));
+    let ctx = IoCtx::default();
+    let mut dst = [0u8; 4];
+    match BlobExecutor::read_into(&plan, &ctx, 0, &mut dst).unwrap() {
+        ReadIntoOut::Filled(4) => assert_eq!(dst, [11, 12, 13, 14]),
+        other => panic!("expected Filled(4), got {other:?}"),
+    }
+}

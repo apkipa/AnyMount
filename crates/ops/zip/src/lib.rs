@@ -1,6 +1,7 @@
 //! ZIP / ZIP64 / SFX [`ArchiveFormat`] driver powered by `rawzip` + `flate2` (`zlib-rs`),
 //! supporting Info-ZIP `0x7075` + Bit 11 + `0x5C`-safe legacy filename encoding detection via
-//! `anymount-encoding`, zero-copy `subrange` for `STORE`, and `GatherTransform` for `DEFLATE`.
+//! `anymount-encoding`, zero-copy `subrange` for `STORE`, and reusable live-cursor streaming
+//! ([`FlateStreamLeaf`]) for `DEFLATE`.
 
 use std::fmt;
 use std::io;
@@ -8,12 +9,12 @@ use std::sync::Arc;
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc,
-    ArchiveTree, ArchiveTreeBuilder, DuplicateEntryPolicy, FlateGatherTransform, FlateKind,
+    ArchiveTree, ArchiveTreeBuilder, DuplicateEntryPolicy, FlateKind, FlateStreamLeaf,
     hash_encoding_tag,
 };
 use anymount_core::{
-    BlobExecutor, BlobPlan, IoCtx, LogicalRange, MaybeAsync, NodeKey, ReadSpan, Timestamps,
-    VfsError, VfsErrorKind, VfsResult,
+    BlobExecutor, BlobPlan, IoCtx, LogicalRange, MaybeAsync, NodeKey, Timestamps, VfsError,
+    VfsErrorKind, VfsResult,
 };
 use anymount_encoding::{
     EncodingDetector, FilenameEncoding, RawEntryName, parse_infozip_upath, resolve_entry_names,
@@ -27,7 +28,6 @@ use rawzip::{
 
 const LFH_FIXED_SIZE: usize = 30;
 const MAX_CENTRAL_DIR_BYTES: usize = 64 * 1024 * 1024;
-const MAX_DEFLATE_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 const EOCD_SEARCH_TAIL_BYTES: usize = 65_557;
 const MAX_PREFETCH_ROUNDS: usize = 8;
 
@@ -104,18 +104,23 @@ impl ArchiveToc for ZipToc {
                 CompressionMethod::STORE => {
                     archive_plan.subrange(LogicalRange::exact(data_offset, rec.uncompressed_size))
                 }
-                CompressionMethod::DEFLATE => Ok(BlobPlan::from_transform(
-                    Arc::from([Arc::new(archive_plan)]),
-                    Arc::new(FlateGatherTransform {
-                        kind: FlateKind::RawDeflate,
-                        compressed_span: ReadSpan {
-                            offset: data_offset,
-                            len: compressed_len,
-                        },
-                        uncompressed_size: rec.uncompressed_size,
-                        max_gather_bytes: MAX_DEFLATE_ENTRY_BYTES,
-                    }),
-                )),
+                CompressionMethod::DEFLATE => {
+                    if rec.uncompressed_size == 0 {
+                        return Ok(BlobPlan::from_memory(Arc::from([])));
+                    }
+                    let compressed_plan =
+                        archive_plan.subrange(LogicalRange::exact(data_offset, compressed_len))?;
+                    let leaf = Arc::new(FlateStreamLeaf::new(
+                        compressed_plan,
+                        compressed_len,
+                        FlateKind::RawDeflate,
+                        rec.uncompressed_size,
+                    ));
+                    Ok(BlobPlan::from_async_leaf(
+                        leaf,
+                        LogicalRange::exact(0, rec.uncompressed_size),
+                    ))
+                }
                 other => Err(VfsError::new(
                     VfsErrorKind::Unsupported,
                     format!(

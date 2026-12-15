@@ -557,3 +557,110 @@ fn unpack_zip_reads_zip64_archives_via_rawzip() {
         b"sfx_payload_ok"
     );
 }
+
+#[test]
+fn unpack_zip_deflate_reuses_live_stream_cursor_for_sequential_skip_and_rewind() {
+    let payload: Vec<u8> = (0..192 * 1024).map(|i| ((i * 53 + 11) & 0xFF) as u8).collect();
+    let zip_bytes = build_zip(&[("stream/big.bin", &payload, true)]);
+
+    let ctx = IoCtx::default();
+    let base = Arc::new(MemFs::new(720));
+    base.state()
+        .insert_file(VfsPath::parse_posix("/stream.zip").unwrap().as_ref(), zip_bytes)
+        .unwrap();
+
+    let reg = ArchiveRegistry::new().with_format(ZipFormat::new());
+    let unpack = UnpackNode::from_registry(
+        base as Arc<dyn FsNode>,
+        &reg,
+        ArchivePool::new(1024 * 1024, 0),
+        721,
+    );
+    let (_, plan) = block_on_sync_future(unpack.open_read(
+        &ctx,
+        VfsPath::parse_posix("/stream.zip/stream/big.bin").unwrap().as_ref(),
+    ))
+    .unwrap();
+
+    let mut reconstructed = Vec::new();
+    let mut off = 0u64;
+    while (off as usize) < payload.len() {
+        let mut dst = vec![0u8; 32 * 1024];
+        let anymount_core::ReadIntoOut::Filled(n) =
+            BlobExecutor::read_into(&plan, &ctx, off, &mut dst).unwrap()
+        else {
+            panic!("pure sync upstream must inflate inline synchronously");
+        };
+        assert!(n > 0);
+        reconstructed.extend_from_slice(&dst[..n]);
+        off += n as u64;
+    }
+    assert_eq!(reconstructed, payload);
+
+    let mid = block_on_sync_future(BlobExecutor::read_owned(&plan, &ctx, 60_000, 1024)).unwrap();
+    assert_eq!(mid, &payload[60_000..61_024]);
+    let jumped = block_on_sync_future(BlobExecutor::read_owned(&plan, &ctx, 130_000, 2048)).unwrap();
+    assert_eq!(jumped, &payload[130_000..132_048]);
+    let rewound = block_on_sync_future(BlobExecutor::read_owned(&plan, &ctx, 99, 512)).unwrap();
+    assert_eq!(rewound, &payload[99..611]);
+
+    // Also verify true Sans-I/O streaming over an async upstream (yielding Future, zero blocking pool).
+    struct YieldOnce(bool);
+    impl Future for YieldOnce {
+        type Output = ();
+        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0 {
+                Poll::Ready(())
+            } else {
+                self.0 = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+    struct AsyncBytesLeaf(Arc<[u8]>);
+    impl anymount_core::AsyncBlobLeaf for AsyncBytesLeaf {
+        fn read_at(
+            &self,
+            _ctx: &IoCtx,
+            offset: u64,
+            len: usize,
+        ) -> anymount_core::MaybeAsync<anymount_core::VfsResult<Vec<u8>>> {
+            let data = Arc::clone(&self.0);
+            anymount_core::MaybeAsync::pending(async move {
+                YieldOnce(false).await;
+                let s = (offset as usize).min(data.len());
+                let e = s.saturating_add(len).min(data.len());
+                Ok(data[s..e].to_vec())
+            })
+        }
+    }
+
+    let compressed = deflate_raw(&payload);
+    let comp_len = compressed.len() as u64;
+    let async_plan = anymount_core::BlobPlan::from_async_leaf(
+        Arc::new(AsyncBytesLeaf(Arc::from(compressed))),
+        anymount_core::LogicalRange::exact(0, comp_len),
+    );
+    let flate_leaf = Arc::new(anymount_archive::FlateStreamLeaf::new(
+        async_plan,
+        comp_len,
+        anymount_archive::FlateKind::RawDeflate,
+        payload.len() as u64,
+    ));
+    let flate_plan = anymount_core::BlobPlan::from_async_leaf(
+        flate_leaf,
+        anymount_core::LogicalRange::exact(0, payload.len() as u64),
+    );
+
+    let mut async_reconstructed = Vec::new();
+    let mut aoff = 0u64;
+    while (aoff as usize) < payload.len() {
+        let ma = BlobExecutor::read_owned(&flate_plan, &ctx, aoff, 32 * 1024);
+        let chunk = block_on_sync_future(ma).unwrap();
+        assert!(!chunk.is_empty());
+        async_reconstructed.extend_from_slice(&chunk);
+        aoff += chunk.len() as u64;
+    }
+    assert_eq!(async_reconstructed, payload);
+}

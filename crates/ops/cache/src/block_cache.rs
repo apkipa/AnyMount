@@ -19,10 +19,19 @@ type BlockKey = (BlobFingerprint, u64);
 /// Shared bounded W-TinyLFU concurrent block cache pool backed by `moka::sync::Cache`,
 /// keyed by `(BlobFingerprint, block_index)` and weighted by exact block byte size.
 /// Zero OS handles are retained; shared across multi-Sink bindings via `StatefulRegistry`.
+///
+/// TODO(v0.2):
+/// 1. Wire OS memory-pressure notifications (Windows `CreateMemoryResourceNotification` /
+///    Linux PSI `/proc/pressure/memory`) to proactively evict cold blocks and trigger allocator
+///    purge under host memory pressure, while allowing read-only FUSE3 mounts to opt into kernel
+///    Page Cache (`FOPEN_KEEP_CACHE`) to avoid double caching.
+/// 2. `moka::sync::Cache` runs eviction lazily on periodic maintenance; pure-miss sequential scans
+///    can transiently overshoot `budget_bytes` until read hits or `run_pending_tasks()` trigger
+///    housekeeping. Evaluate periodic budgeted housekeeping if strict hard-cap RSS is required.
 pub struct BlockCachePool {
     budget_bytes: usize,
     block_size: usize,
-    cache: Cache<BlockKey, Arc<[u8]>>,
+    cache: Cache<BlockKey, Arc<Vec<u8>>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -48,7 +57,7 @@ impl BlockCachePool {
         }
         let cache = Cache::builder()
             .max_capacity(budget_bytes as u64)
-            .weigher(|_key: &BlockKey, value: &Arc<[u8]>| value.len().min(u32::MAX as usize) as u32)
+            .weigher(|_key: &BlockKey, value: &Arc<Vec<u8>>| value.len().min(u32::MAX as usize) as u32)
             .support_invalidation_closures()
             .build();
         Ok(Arc::new(Self {
@@ -72,7 +81,7 @@ impl BlockCachePool {
         self.misses.load(Ordering::Relaxed)
     }
 
-    fn get(&self, key: BlockKey) -> Option<Arc<[u8]>> {
+    fn get(&self, key: BlockKey) -> Option<Arc<Vec<u8>>> {
         let hit = self.cache.get(&key)?;
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(hit)
@@ -82,11 +91,17 @@ impl BlockCachePool {
         self.misses.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn insert(&self, key: BlockKey, data: Arc<[u8]>) {
-        if self.budget_bytes == 0 || data.len() > self.budget_bytes {
-            return;
+    /// Moves `data` into `Arc<Vec<u8>>` without copying the payload buffer (shrinking only
+    /// significantly oversized short tail blocks) and inserts it when within budget.
+    fn insert_owned(&self, key: BlockKey, mut data: Vec<u8>) -> Arc<Vec<u8>> {
+        if data.capacity() > data.len().saturating_add(4096) {
+            data.shrink_to_fit();
         }
-        self.cache.insert(key, data);
+        let arc_block = Arc::new(data);
+        if self.budget_bytes > 0 && arc_block.len() <= self.budget_bytes {
+            self.cache.insert(key, Arc::clone(&arc_block));
+        }
+        arc_block
     }
 
     /// Evicts all cached blocks belonging to `node_key` (write-through coherence).
@@ -115,6 +130,109 @@ struct CachedBlobLeaf {
     block_size: usize,
 }
 
+struct BlockMiss {
+    key: BlockKey,
+    blk_off: u64,
+    in_blk: usize,
+    want: usize,
+}
+
+struct BlockReadCursor {
+    out: Vec<u8>,
+    cur_off: u64,
+    remaining: usize,
+    block_size: usize,
+}
+
+impl BlockReadCursor {
+    fn new(offset: u64, len: usize, block_size: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(len),
+            cur_off: offset,
+            remaining: len,
+            block_size,
+        }
+    }
+
+    fn consume_block(&mut self, block: &[u8], in_blk: usize, want: usize) -> bool {
+        if in_blk >= block.len() {
+            return false;
+        }
+        let take = want.min(block.len() - in_blk);
+        self.out.extend_from_slice(&block[in_blk..in_blk + take]);
+        self.cur_off += take as u64;
+        self.remaining -= take;
+        block.len() >= self.block_size
+    }
+
+    /// Serves consecutive cache hits inline; returns `Ok(None)` when done/EOF or
+    /// `Ok(Some(miss))` on the next uncached block.
+    fn advance_cached(
+        &mut self,
+        ctx: &IoCtx,
+        pool: &BlockCachePool,
+        fp: BlobFingerprint,
+    ) -> VfsResult<Option<BlockMiss>> {
+        let bs = self.block_size as u64;
+        while self.remaining > 0 {
+            ctx.cancel.check()?;
+            let blk_idx = self.cur_off / bs;
+            let in_blk = (self.cur_off % bs) as usize;
+            let want = self.remaining.min(self.block_size - in_blk);
+            let key = (fp, blk_idx);
+            if let Some(block) = pool.get(key) {
+                if !self.consume_block(&block, in_blk, want) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            pool.record_miss();
+            return Ok(Some(BlockMiss {
+                key,
+                blk_off: blk_idx * bs,
+                in_blk,
+                want,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn apply_fetched(&mut self, pool: &BlockCachePool, miss: BlockMiss, fetched: Vec<u8>) -> bool {
+        let arc_block = pool.insert_owned(miss.key, fetched);
+        self.consume_block(&arc_block, miss.in_blk, miss.want)
+    }
+}
+
+impl CachedBlobLeaf {
+    fn resume_async(
+        &self,
+        ctx: &IoCtx,
+        mut cursor: BlockReadCursor,
+        miss: BlockMiss,
+        first_fut: anymount_core::BoxFuture<'static, VfsResult<Vec<u8>>>,
+    ) -> anymount_core::BoxFuture<'static, VfsResult<Vec<u8>>> {
+        let pool = Arc::clone(&self.pool);
+        let fp = self.fp;
+        let upstream = self.upstream.clone();
+        let block_size = self.block_size;
+        let ctx = ctx.clone();
+        Box::pin(async move {
+            let first = first_fut.await?;
+            if !cursor.apply_fetched(&pool, miss, first) {
+                return Ok(cursor.out);
+            }
+            while let Some(next) = cursor.advance_cached(&ctx, &pool, fp)? {
+                let fetched =
+                    BlobExecutor::read_owned(&upstream, &ctx, next.blk_off, block_size).await?;
+                if !cursor.apply_fetched(&pool, next, fetched) {
+                    break;
+                }
+            }
+            Ok(cursor.out)
+        })
+    }
+}
+
 impl AsyncBlobLeaf for CachedBlobLeaf {
     fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
         if let Err(e) = ctx.cancel.check() {
@@ -124,113 +242,94 @@ impl AsyncBlobLeaf for CachedBlobLeaf {
             return MaybeAsync::ready(Ok(Vec::new()));
         }
 
+        let mut cursor = BlockReadCursor::new(offset, len, self.block_size);
+        loop {
+            let miss = match cursor.advance_cached(ctx, &self.pool, self.fp) {
+                Ok(Some(miss)) => miss,
+                Ok(None) => return MaybeAsync::ready(Ok(cursor.out)),
+                Err(e) => return MaybeAsync::ready(Err(e)),
+            };
+            match BlobExecutor::read_owned(&self.upstream, ctx, miss.blk_off, self.block_size)
+                .try_into_ready()
+            {
+                Ok(Ok(fetched)) => {
+                    if !cursor.apply_fetched(&self.pool, miss, fetched) {
+                        return MaybeAsync::ready(Ok(cursor.out));
+                    }
+                }
+                Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
+                Err(first_fut) => {
+                    return MaybeAsync::from_boxed(self.resume_async(ctx, cursor, miss, first_fut));
+                }
+            }
+        }
+    }
+
+    fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
+        ctx.cancel.check()?;
+        if dst.is_empty() {
+            return Ok(ReadIntoOut::Filled(0));
+        }
+
         let bs = self.block_size as u64;
-        let mut out = Vec::with_capacity(len);
+        let mut written = 0usize;
         let mut cur_off = offset;
-        let mut remaining = len;
+        let mut remaining = dst.len();
 
         while remaining > 0 {
-            if let Err(e) = ctx.cancel.check() {
-                return MaybeAsync::ready(Err(e));
-            }
+            ctx.cancel.check()?;
             let blk_idx = cur_off / bs;
             let in_blk = (cur_off % bs) as usize;
             let want = remaining.min(self.block_size - in_blk);
             let key = (self.fp, blk_idx);
 
-            if let Some(block) = self.pool.get(key) {
-                if in_blk >= block.len() {
-                    break;
+            let block = if let Some(hit) = self.pool.get(key) {
+                hit
+            } else {
+                self.pool.record_miss();
+                let blk_off = blk_idx * bs;
+                let mut block_buf = vec![0u8; self.block_size];
+                match BlobExecutor::read_into(&self.upstream, ctx, blk_off, &mut block_buf)? {
+                    ReadIntoOut::Filled(n) => {
+                        block_buf.truncate(n);
+                        self.pool.insert_owned(key, block_buf)
+                    }
+                    ReadIntoOut::Pending(first_fut) => {
+                        drop(block_buf);
+                        let mut out = Vec::with_capacity(dst.len());
+                        out.extend_from_slice(&dst[..written]);
+                        let cursor = BlockReadCursor {
+                            out,
+                            cur_off,
+                            remaining,
+                            block_size: self.block_size,
+                        };
+                        let miss = BlockMiss {
+                            key,
+                            blk_off,
+                            in_blk,
+                            want,
+                        };
+                        return Ok(ReadIntoOut::Pending(
+                            self.resume_async(ctx, cursor, miss, first_fut),
+                        ));
+                    }
                 }
-                let take = want.min(block.len() - in_blk);
-                out.extend_from_slice(&block[in_blk..in_blk + take]);
-                cur_off += take as u64;
-                remaining -= take;
-                if block.len() < self.block_size {
-                    break;
-                }
-                continue;
+            };
+
+            if in_blk >= block.len() {
+                break;
             }
-
-            self.pool.record_miss();
-            let blk_off = blk_idx * bs;
-            match BlobExecutor::read_owned(&self.upstream, ctx, blk_off, self.block_size)
-                .try_into_ready()
-            {
-                Ok(Ok(fetched)) => {
-                    let fetched_len = fetched.len();
-                    let arc_block: Arc<[u8]> = Arc::from(fetched);
-                    self.pool.insert(key, Arc::clone(&arc_block));
-                    if in_blk >= fetched_len {
-                        break;
-                    }
-                    let take = want.min(fetched_len - in_blk);
-                    out.extend_from_slice(&arc_block[in_blk..in_blk + take]);
-                    cur_off += take as u64;
-                    remaining -= take;
-                    if fetched_len < self.block_size {
-                        break;
-                    }
-                }
-                Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
-                Err(first_fut) => {
-                    let pool = Arc::clone(&self.pool);
-                    let fp = self.fp;
-                    let upstream = self.upstream.clone();
-                    let block_size = self.block_size;
-                    let ctx = ctx.clone();
-                    return MaybeAsync::pending(async move {
-                        let fetched = first_fut.await?;
-                        let fetched_len = fetched.len();
-                        let arc_block: Arc<[u8]> = Arc::from(fetched);
-                        pool.insert(key, Arc::clone(&arc_block));
-                        if in_blk < fetched_len {
-                            let take = want.min(fetched_len - in_blk);
-                            out.extend_from_slice(&arc_block[in_blk..in_blk + take]);
-                            cur_off += take as u64;
-                            remaining -= take;
-                        } else {
-                            return Ok(out);
-                        }
-                        if fetched_len < block_size {
-                            return Ok(out);
-                        }
-
-                        while remaining > 0 {
-                            ctx.cancel.check()?;
-                            let blk_idx = cur_off / bs;
-                            let in_blk = (cur_off % bs) as usize;
-                            let want = remaining.min(block_size - in_blk);
-                            let key = (fp, blk_idx);
-                            let block = if let Some(hit) = pool.get(key) {
-                                hit
-                            } else {
-                                pool.record_miss();
-                                let fetched =
-                                    BlobExecutor::read_owned(&upstream, &ctx, blk_idx * bs, block_size)
-                                        .await?;
-                                let arc_b: Arc<[u8]> = Arc::from(fetched);
-                                pool.insert(key, Arc::clone(&arc_b));
-                                arc_b
-                            };
-                            if in_blk >= block.len() {
-                                break;
-                            }
-                            let take = want.min(block.len() - in_blk);
-                            out.extend_from_slice(&block[in_blk..in_blk + take]);
-                            cur_off += take as u64;
-                            remaining -= take;
-                            if block.len() < block_size {
-                                break;
-                            }
-                        }
-                        Ok(out)
-                    });
-                }
+            let take = want.min(block.len() - in_blk);
+            dst[written..written + take].copy_from_slice(&block[in_blk..in_blk + take]);
+            written += take;
+            cur_off += take as u64;
+            remaining -= take;
+            if block.len() < self.block_size {
+                break;
             }
         }
-
-        MaybeAsync::ready(Ok(out))
+        Ok(ReadIntoOut::Filled(written))
     }
 }
 

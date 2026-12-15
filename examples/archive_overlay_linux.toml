@@ -12,7 +12,7 @@ path = "."
 writable = false
 
 [nodes.upper]
-type = "mem_fs"
+type = "memfs"
 quota = "256MB"
 
 [nodes.unpacked]

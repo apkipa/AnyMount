@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc,
-    ArchiveTree, ArchiveTreeBuilder, BlobPlanReadSeek, DecodedEntryCache, DecodedEntryKey,
-    DuplicateEntryPolicy, hash_password_tag, slice_bytes, stream_read_window,
+    ArchiveTree, ArchiveTreeBuilder, BlobPlanReadSeek, ChannelStreamReader, DecodedEntryCache,
+    DecodedEntryKey, DuplicateEntryPolicy, SolidStreamPool, SolidStreamSegment, hash_password_tag,
+    slice_bytes,
 };
 use anymount_core::{
     AsyncBlobLeaf, BlobFingerprint, BlobPlan, IoCtx, LogicalRange, MaybeAsync, NodeKey, Timestamp,
@@ -20,6 +21,7 @@ use anymount_core::{
 use sevenz_rust2::{Archive, BlockDecoder, EncoderMethod, NtTime, Password, SIGNATURE_HEADER_SIZE};
 
 const SEVENZ_MAGIC: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+const MAX_LIVE_BLOCK_STREAMS: usize = 8;
 
 #[derive(Debug, Clone)]
 struct SevenzEntryRecord {
@@ -27,6 +29,7 @@ struct SevenzEntryRecord {
     size: u64,
     has_stream: bool,
     block_index: Option<usize>,
+    segment_index: Option<usize>,
     /// Populated when the entry lives alone in a single unencrypted `COPY` block for zero-copy `subrange`.
     copy_data_offset: Option<u64>,
 }
@@ -36,8 +39,11 @@ struct SevenzToc {
     archive: Arc<Archive>,
     tree: ArchiveTree,
     records: Vec<SevenzEntryRecord>,
-    /// Set of `Archive::files` indices still referenced by `tree` (for opportunistic solid caching).
-    valid_file_indices: HashSet<usize>,
+    /// Per-block continuous stream layout (`block_index -> ordered segments`).
+    block_segments: Vec<Vec<SolidStreamSegment>>,
+    /// Block-level live decompression streams keyed by `block_index` (shared across entries in
+    /// the same solid block so sequential traversal decodes the block in a single O(B) pass).
+    block_streams: SolidStreamPool<ChannelStreamReader>,
     password: Option<Arc<str>>,
     memory_limit_kb: usize,
     decode_pool: Arc<DecodedEntryCache>,
@@ -50,6 +56,7 @@ impl fmt::Debug for SevenzToc {
             .field("fingerprint", &self.fingerprint)
             .field("entries", &self.tree.entries.len())
             .field("is_solid", &self.archive.is_solid)
+            .field("block_streams", &self.block_streams)
             .field("approx_bytes", &self.approx_bytes)
             .finish()
     }
@@ -88,9 +95,9 @@ impl ArchiveToc for SevenzToc {
             );
         }
 
-        let Some(block_index) = rec.block_index else {
+        let (Some(block_index), Some(segment_index)) = (rec.block_index, rec.segment_index) else {
             return MaybeAsync::ready(Err(VfsError::corrupt_archive(format!(
-                "7z entry {} has stream but no block index",
+                "7z entry {} has stream but no block mapping",
                 entry.path
             ))));
         };
@@ -101,6 +108,7 @@ impl ArchiveToc for SevenzToc {
             toc: self,
             file_index: rec.file_index,
             block_index,
+            segment_index,
             file_size: rec.size,
         });
         MaybeAsync::ready(Ok(BlobPlan::from_async_leaf(
@@ -110,14 +118,66 @@ impl ArchiveToc for SevenzToc {
     }
 }
 
-/// Async random-access leaf for compressed / solid / encrypted 7z entries.
+/// Async random-access leaf for compressed / solid / encrypted 7z entries backed by
+/// `SevenzToc::block_streams` (one continuous live stream per `block_index`).
+///
+/// TODO(v0.2/7z): Evaluate `sevenz-turbo` (`default-features = false` + `native-crypto` +
+/// `bzip2-permissive` to avoid LGPL/`aws-lc-rs`) as an optional high-speed `lzma-turbo` backend.
 struct SevenzEntryLeaf {
     archive_plan: BlobPlan,
     archive_size: u64,
     toc: Arc<SevenzToc>,
     file_index: usize,
     block_index: usize,
+    segment_index: usize,
     file_size: u64,
+}
+
+fn open_sevenz_block_stream(
+    archive_plan: BlobPlan,
+    archive_size: u64,
+    toc: Arc<SevenzToc>,
+    block_index: usize,
+    ctx: &IoCtx,
+) -> VfsResult<ChannelStreamReader> {
+    ChannelStreamReader::spawn(
+        "anymount-7z-block",
+        ctx.cancel.clone(),
+        move |mut writer, stream_cancel| {
+            let stream_ctx = IoCtx::new(stream_cancel);
+            let mut src = BlobPlanReadSeek::new(archive_plan, stream_ctx, archive_size);
+            let pw = make_password(toc.password.as_deref());
+
+            let dec = BlockDecoder::new_with_memory_limit(
+                1,
+                toc.memory_limit_kb,
+                block_index,
+                &toc.archive,
+                &pw,
+                &mut src,
+            );
+            let res = dec.for_each_entries(&mut |entry, reader| {
+                if writer.is_stopped() {
+                    return Ok(false);
+                }
+                if entry.has_stream && entry.size > 0 {
+                    writer.pump_from(reader).map_err(|e| {
+                        sevenz_rust2::Error::Io(e, "7z block stream pump".into())
+                    })?;
+                }
+                Ok(!writer.is_stopped())
+            });
+            if let Err(e) = res {
+                let kind = match &e {
+                    sevenz_rust2::Error::PasswordRequired
+                    | sevenz_rust2::Error::MaybeBadPassword(_) => io::ErrorKind::PermissionDenied,
+                    _ => io::ErrorKind::Other,
+                };
+                writer.send_err(io::Error::new(kind, e.to_string()));
+            }
+        },
+    )
+    .map_err(|e| VfsError::new(VfsErrorKind::Io, format!("spawn 7z stream thread failed: {e}")))
 }
 
 impl AsyncBlobLeaf for SevenzEntryLeaf {
@@ -140,9 +200,8 @@ impl AsyncBlobLeaf for SevenzEntryLeaf {
         let archive_plan = self.archive_plan.clone();
         let archive_size = self.archive_size;
         let toc = Arc::clone(&self.toc);
-        let target_index = self.file_index;
         let block_index = self.block_index;
-        let file_size = self.file_size;
+        let segment_index = self.segment_index;
         let ctx = ctx.clone();
 
         MaybeAsync::pending(async move {
@@ -152,104 +211,27 @@ impl AsyncBlobLeaf for SevenzEntryLeaf {
                     return Ok(slice_bytes(&cached, offset, len));
                 }
 
-                let mut src = BlobPlanReadSeek::new(archive_plan, ctx.clone(), archive_size);
-                let pw = make_password(toc.password.as_deref());
-                let max_cache_entry = toc.decode_pool.budget_bytes();
-                let solid_prefetch_cap = toc.decode_pool.solid_prefetch_cap() as usize;
-
-                let base_ptr = toc.archive.files.as_ptr() as usize;
-                let stride = std::mem::size_of::<sevenz_rust2::ArchiveEntry>().max(1);
-                let mut target_slice: Option<Vec<u8>> = None;
-                let mut cached_in_block: usize = 0;
-                let mut cancelled = false;
-
-                let dec = BlockDecoder::new_with_memory_limit(
-                    1,
-                    toc.memory_limit_kb,
-                    block_index,
-                    &toc.archive,
-                    &pw,
-                    &mut src,
-                );
-                let res = dec.for_each_entries(&mut |entry, reader| {
-                    if ctx.cancel.is_cancelled() {
-                        cancelled = true;
-                        return Ok(false);
-                    }
-                    let entry_ptr = entry as *const sevenz_rust2::ArchiveEntry as usize;
-                    let idx = entry_ptr.saturating_sub(base_ptr) / stride;
-                    let is_target = idx == target_index;
-
-                    if !entry.has_stream || entry.size == 0 {
-                        if is_target {
-                            target_slice = Some(Vec::new());
-                            return Ok(false);
-                        }
-                        return Ok(true);
-                    }
-
-                    let entry_size_usize = usize::try_from(entry.size).unwrap_or(usize::MAX);
-                    let entry_key = DecodedEntryKey {
-                        fingerprint: toc.fingerprint,
-                        entry_index: idx,
-                    };
-
-                    if is_target {
-                        if entry_size_usize <= max_cache_entry {
-                            let mut buf = Vec::with_capacity(entry_size_usize.min(4 << 20));
-                            reader.read_to_end(&mut buf)?;
-                            let out = slice_bytes(&buf, offset, len);
-                            let arc_buf: Arc<[u8]> = Arc::from(buf);
-                            cached_in_block = cached_in_block.saturating_add(arc_buf.len());
-                            toc.decode_pool.insert(entry_key, arc_buf);
-                            target_slice = Some(out);
-                            let keep_prefetching = toc.archive.is_solid
-                                && solid_prefetch_cap > 0
-                                && cached_in_block < solid_prefetch_cap;
-                            return Ok(keep_prefetching);
-                        }
-
-                        let want = file_size.saturating_sub(offset).min(len as u64) as usize;
-                        let out = stream_read_window(reader, offset, want, &ctx).map_err(|e| {
-                            sevenz_rust2::Error::Io(e, "7z stream read".into())
-                        })?;
-                        target_slice = Some(out);
-                        return Ok(false);
-                    }
-
-                    let should_cache = toc.valid_file_indices.contains(&idx)
-                        && entry_size_usize <= max_cache_entry
-                        && cached_in_block.saturating_add(entry_size_usize) <= solid_prefetch_cap
-                        && toc.decode_pool.get(entry_key).is_none();
-
-                    if should_cache {
-                        let mut buf = Vec::with_capacity(entry_size_usize.min(4 << 20));
-                        reader.read_to_end(&mut buf)?;
-                        let arc_buf: Arc<[u8]> = Arc::from(buf);
-                        cached_in_block = cached_in_block.saturating_add(arc_buf.len());
-                        toc.decode_pool.insert(entry_key, arc_buf);
-                    } else if target_slice.is_some() {
-                        return Ok(false);
-                    } else {
-                        io::copy(reader, &mut io::sink())?;
-                    }
-
-                    if target_slice.is_some() && cached_in_block >= solid_prefetch_cap {
-                        return Ok(false);
-                    }
-                    Ok(true)
-                });
-
-                if cancelled || ctx.cancel.is_cancelled() {
-                    return Err(VfsError::cancelled());
-                }
-                res.map_err(map_sevenz_err)?;
-
-                target_slice.ok_or_else(|| {
-                    VfsError::corrupt_archive(format!(
-                        "7z entry index {target_index} missing from block {block_index}"
-                    ))
-                })
+                let segments = &toc.block_segments[block_index];
+                toc.block_streams.read_entry_window(
+                    block_index as u64,
+                    segments,
+                    segment_index,
+                    offset,
+                    len,
+                    &toc.decode_pool,
+                    toc.fingerprint,
+                    &ctx,
+                    || {
+                        open_sevenz_block_stream(
+                            archive_plan.clone(),
+                            archive_size,
+                            Arc::clone(&toc),
+                            block_index,
+                            &ctx,
+                        )
+                    },
+                    |r| r.set_request_cancel(ctx.cancel.clone()),
+                )
             })
             .await
         })
@@ -374,6 +356,7 @@ fn parse_7z_toc(
                 size: entry.size,
                 has_stream: entry.has_stream,
                 block_index,
+                segment_index: None,
                 copy_data_offset,
             });
         }
@@ -385,14 +368,41 @@ fn parse_7z_toc(
         .values()
         .map(|meta| records[meta.entry_id].file_index)
         .collect();
-    let approx_bytes = tree.approx_bytes() + archive.files.len() * 96 + records.len() * 48;
+
+    let mut file_to_seg = vec![None; archive.files.len()];
+    let mut block_segments = vec![Vec::new(); archive.blocks.len()];
+    let mut block_offsets = vec![0u64; archive.blocks.len()];
+    for (file_index, entry) in archive.files.iter().enumerate() {
+        if entry.has_stream
+            && entry.size > 0
+            && let Some(Some(bidx)) = archive.stream_map.file_block_index.get(file_index)
+            && let Some(segs) = block_segments.get_mut(*bidx)
+        {
+            let seg_idx = segs.len();
+            file_to_seg[file_index] = Some(seg_idx);
+            let stream_offset = block_offsets[*bidx];
+            segs.push(SolidStreamSegment {
+                entry_index: file_index,
+                stream_offset,
+                size: entry.size,
+                cacheable: valid_file_indices.contains(&file_index),
+            });
+            block_offsets[*bidx] = stream_offset.saturating_add(entry.size);
+        }
+    }
+    for rec in &mut records {
+        rec.segment_index = file_to_seg.get(rec.file_index).copied().flatten();
+    }
+
+    let approx_bytes = tree.approx_bytes() + archive.files.len() * 96 + records.len() * 56;
 
     Ok(SevenzToc {
         fingerprint: fp,
         archive: Arc::new(archive),
         tree,
         records,
-        valid_file_indices,
+        block_segments,
+        block_streams: SolidStreamPool::new(MAX_LIVE_BLOCK_STREAMS),
         password,
         memory_limit_kb,
         decode_pool,

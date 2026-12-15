@@ -135,6 +135,62 @@ impl<T> Future for MaybeAsync<T> {
     }
 }
 
+/// Polls a batch of `BoxFuture<'static, VfsResult<T>>` concurrently without extra dependencies,
+/// preserving output order and cancelling (dropping) all sibling futures on the first error.
+pub(crate) struct TryJoinAll<T> {
+    futs: Vec<Option<BoxFuture<'static, VfsResult<T>>>>,
+    results: Vec<Option<T>>,
+    remaining: usize,
+}
+
+impl<T> Unpin for TryJoinAll<T> {}
+
+impl<T> TryJoinAll<T> {
+    pub(crate) fn new(futs: Vec<BoxFuture<'static, VfsResult<T>>>) -> Self {
+        let len = futs.len();
+        Self {
+            futs: futs.into_iter().map(Some).collect(),
+            results: (0..len).map(|_| None).collect(),
+            remaining: len,
+        }
+    }
+}
+
+impl<T> Future for TryJoinAll<T> {
+    type Output = VfsResult<Vec<T>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        for idx in 0..this.futs.len() {
+            let Some(fut) = this.futs[idx].as_mut() else {
+                continue;
+            };
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(val)) => {
+                    this.futs[idx] = None;
+                    this.results[idx] = Some(val);
+                    this.remaining -= 1;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.futs.clear();
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {}
+            }
+        }
+        if this.remaining == 0 {
+            let out = this
+                .results
+                .iter_mut()
+                .map(|slot| slot.take().expect("TryJoinAll result missing"))
+                .collect();
+            Poll::Ready(Ok(out))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
 /// Cooperative cancellation token backed by `tokio_util::sync::CancellationToken`
 /// (runtime-agnostic; parent->child propagation and zero-leak async waiters).
 #[derive(Debug, Clone, Default)]

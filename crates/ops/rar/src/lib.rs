@@ -1,18 +1,21 @@
 //! Pure-Rust Apache-2.0 RAR (RAR 1.3–5/7, solid, AES) [`ArchiveFormat`] driver powered by
 //! `rars`, with `anymount-encoding` `0x5C`-safe legacy filename decoding, zero-copy `subrange`
-//! for stored unencrypted members, and single-pass solid batch caching via the shared
-//! [`DecodedEntryCache`].
+//! for stored unencrypted members, and stream-level live cursors via [`SolidStreamPool`].
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, Read, Write};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc,
-    ArchiveTree, ArchiveTreeBuilder, BlobPlanReadSeek, DecodedEntryCache, DecodedEntryKey,
-    DuplicateEntryPolicy, hash_encoding_tag, hash_password_tag, slice_bytes, stream_read_window,
+    ArchiveTree, ArchiveTreeBuilder, BlobPlanReadSeek, ChannelStreamReader, ChannelStreamWriter,
+    DecodedEntryCache, DecodedEntryKey, DuplicateEntryPolicy, SolidStreamPool, SolidStreamSegment,
+    hash_encoding_tag, hash_password_tag, slice_bytes,
 };
 use anymount_core::{
     AsyncBlobLeaf, BlobFingerprint, BlobPlan, CancelToken, IoCtx, LogicalRange, MaybeAsync,
@@ -21,29 +24,62 @@ use anymount_core::{
 use anymount_encoding::{EncodingDetector, FilenameEncoding, RawEntryName, resolve_entry_names};
 use rars::{
     Archive as RarArchive, ArchiveReadOptions, ArchiveReader, Error as RarError,
-    ErrorKind as RarErrorKind, ReadCancellation,
+    ErrorKind as RarErrorKind, ExtractionDecision, ReadCancellation,
 };
 
 const RAR4_MAGIC: [u8; 7] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00];
 const RAR5_MAGIC: [u8; 8] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00];
 const RAR14_MAGIC: [u8; 4] = *b"RE~^";
 const DEFAULT_MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LIVE_RAR_STREAMS: usize = 8;
 
 #[derive(Debug, Clone)]
 struct RarEntryRecord {
     member_index: usize,
     unpacked_size: u64,
+    /// Index into `RarToc::solid_segments` when `is_solid == true`.
+    solid_segment_index: Option<usize>,
     /// Populated when unencrypted, stored without compression, non-split, and packed range matches
     /// `unpacked_size` for zero-copy `BlobPlan::subrange`.
     stored_data_offset: Option<u64>,
+}
+
+enum RarStreamReader {
+    /// Continuous single stream spanning all payload members of a solid RAR archive.
+    Solid(ChannelStreamReader),
+    /// Per-member streaming reader for non-solid RAR archives.
+    Member(rars::MemberReader),
+}
+
+impl Read for RarStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Solid(r) => r.read(buf),
+            Self::Member(r) => r.read(buf),
+        }
+    }
+}
+
+struct SharedChannelWrite(Rc<RefCell<ChannelStreamWriter>>);
+
+impl Write for SharedChannelWrite {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.borrow_mut().flush()
+    }
 }
 
 struct RarToc {
     fingerprint: BlobFingerprint,
     archive: Arc<RarArchive>,
     is_solid: bool,
-    /// Archive-order list of `(member_index, unpacked_size)` for compressed payload members.
-    compressed_members: Vec<(usize, u64)>,
+    /// Continuous archive-order payload segments for solid RAR streams.
+    solid_segments: Vec<SolidStreamSegment>,
+    /// Stream-level live decompression pool (`stream_id = 0` for solid RAR, `member_index` for non-solid).
+    streams: SolidStreamPool<RarStreamReader>,
     tree: ArchiveTree,
     records: Vec<RarEntryRecord>,
     password: Option<Arc<[u8]>>,
@@ -58,6 +94,7 @@ impl fmt::Debug for RarToc {
             .field("fingerprint", &self.fingerprint)
             .field("entries", &self.tree.entries.len())
             .field("is_solid", &self.is_solid)
+            .field("streams", &self.streams)
             .field("approx_bytes", &self.approx_bytes)
             .finish()
     }
@@ -99,6 +136,7 @@ impl ArchiveToc for RarToc {
         let leaf = Arc::new(RarEntryLeaf {
             toc: self,
             member_index: rec.member_index,
+            solid_segment_index: rec.solid_segment_index,
             file_size: rec.unpacked_size,
         });
         MaybeAsync::ready(Ok(BlobPlan::from_async_leaf(
@@ -108,11 +146,49 @@ impl ArchiveToc for RarToc {
     }
 }
 
-/// Async random-access leaf for compressed / solid / encrypted RAR entries.
+/// Async random-access leaf for compressed / solid / encrypted RAR entries backed by
+/// `RarToc::streams` (one continuous live stream for solid RAR; per-member live cursor otherwise).
 struct RarEntryLeaf {
     toc: Arc<RarToc>,
     member_index: usize,
+    solid_segment_index: Option<usize>,
     file_size: u64,
+}
+
+fn open_rar_solid_stream(toc: Arc<RarToc>, ctx: &IoCtx) -> VfsResult<RarStreamReader> {
+    let reader = ChannelStreamReader::spawn(
+        "anymount-rar-solid",
+        ctx.cancel.clone(),
+        move |writer, _stream_cancel| {
+            let shared = Rc::new(RefCell::new(writer));
+            let mut opts = ArchiveReadOptions::with_optional_password(toc.password.as_deref());
+            opts.rar50_dictionary_size_limit = Some(toc.max_dictionary_bytes);
+            let res = toc.archive.extract_with_control(opts, |member| {
+                if shared.borrow().is_stopped() {
+                    return Ok(ExtractionDecision::Stop);
+                }
+                if !member.meta.has_payload() || member.meta.unpacked_size == 0 {
+                    return Ok(ExtractionDecision::Skip);
+                }
+                Ok(ExtractionDecision::Extract(Box::new(SharedChannelWrite(
+                    Rc::clone(&shared),
+                ))))
+            });
+            let _ = shared.borrow_mut().flush();
+            if let Err(e) = res {
+                let kind = match e.kind() {
+                    RarErrorKind::PasswordRequired | RarErrorKind::BadPassword => {
+                        io::ErrorKind::PermissionDenied
+                    }
+                    RarErrorKind::Cancelled => io::ErrorKind::Interrupted,
+                    _ => io::ErrorKind::Other,
+                };
+                shared.borrow().send_err(io::Error::new(kind, e.to_string()));
+            }
+        },
+    )
+    .map_err(|e| VfsError::new(VfsErrorKind::Io, format!("spawn RAR stream thread failed: {e}")))?;
+    Ok(RarStreamReader::Solid(reader))
 }
 
 impl AsyncBlobLeaf for RarEntryLeaf {
@@ -134,127 +210,76 @@ impl AsyncBlobLeaf for RarEntryLeaf {
 
         let toc = Arc::clone(&self.toc);
         let target_index = self.member_index;
+        let solid_seg_idx = self.solid_segment_index;
         let file_size = self.file_size;
         let ctx = ctx.clone();
 
         MaybeAsync::pending(async move {
-            let cancel = ctx.cancel.clone();
-            run_cancellable_rar(cancel, move |rars_cancel| {
+            blocking::unblock(move || {
                 ctx.cancel.check()?;
                 if let Some(cached) = toc.decode_pool.get(target_key) {
                     return Ok(slice_bytes(&cached, offset, len));
                 }
 
-                let max_cache_entry = toc.decode_pool.budget_bytes() as u64;
-                if file_size > max_cache_entry {
-                    let mut opts =
-                        ArchiveReadOptions::with_optional_password(toc.password.as_deref())
-                            .with_cancellation(&rars_cancel);
-                    opts.rar50_dictionary_size_limit = Some(toc.max_dictionary_bytes);
-                    let mut reader = toc
-                        .archive
-                        .open_member(target_index, opts)
-                        .map_err(|e| {
-                            if ctx.cancel.is_cancelled() {
-                                VfsError::cancelled()
-                            } else {
-                                map_rar_err(e)
+                if toc.is_solid
+                    && let Some(seg_idx) = solid_seg_idx
+                {
+                    return toc.streams.read_entry_window(
+                        0,
+                        &toc.solid_segments,
+                        seg_idx,
+                        offset,
+                        len,
+                        &toc.decode_pool,
+                        toc.fingerprint,
+                        &ctx,
+                        || open_rar_solid_stream(Arc::clone(&toc), &ctx),
+                        |r| {
+                            if let RarStreamReader::Solid(sr) = r {
+                                sr.set_request_cancel(ctx.cancel.clone());
                             }
-                        })?;
-                    let want = file_size.saturating_sub(offset).min(len as u64) as usize;
-                    return stream_read_window(&mut reader, offset, want, &ctx).map_err(|e| {
-                        if e.kind() == io::ErrorKind::Interrupted {
-                            VfsError::cancelled()
-                        } else {
-                            VfsError::corrupt_archive(format!("RAR stream read failed: {e}"))
-                        }
-                    });
+                        },
+                    );
                 }
 
-                let mut opts = ArchiveReadOptions::with_optional_password(toc.password.as_deref())
-                    .with_cancellation(&rars_cancel);
-                opts.rar50_dictionary_size_limit = Some(toc.max_dictionary_bytes);
-
-                let batch_indices = if toc.is_solid {
-                    plan_solid_batch(&toc, target_index, file_size)
-                } else {
-                    vec![target_index]
-                };
-
-                let results = toc
-                    .archive
-                    .read_members_at_with_options(&batch_indices, opts)
-                    .map_err(|e| {
-                        if ctx.cancel.is_cancelled() {
-                            VfsError::cancelled()
-                        } else {
-                            map_rar_err(e)
-                        }
-                    })?;
-
-                ctx.cancel.check()?;
-
-                let mut target_slice: Option<Vec<u8>> = None;
-                for (idx, maybe_bytes) in batch_indices.into_iter().zip(results) {
-                    let Some(bytes) = maybe_bytes else {
-                        continue;
-                    };
-                    if idx == target_index {
-                        target_slice = Some(slice_bytes(&bytes, offset, len));
-                    }
-                    let key = DecodedEntryKey {
-                        fingerprint: toc.fingerprint,
-                        entry_index: idx,
-                    };
-                    toc.decode_pool.insert(key, Arc::from(bytes));
-                }
-
-                target_slice.ok_or_else(|| {
-                    VfsError::corrupt_archive(format!(
-                        "RAR member index {target_index} produced no payload"
-                    ))
-                })
+                let single_seg = [SolidStreamSegment {
+                    entry_index: target_index,
+                    stream_offset: 0,
+                    size: file_size,
+                    cacheable: true,
+                }];
+                toc.streams.read_entry_window(
+                    target_index as u64,
+                    &single_seg,
+                    0,
+                    offset,
+                    len,
+                    &toc.decode_pool,
+                    toc.fingerprint,
+                    &ctx,
+                    || {
+                        // `rars::Archive::open_member` cancels via `Drop` on `MemberReader`
+                        // and explicitly rejects `.with_cancellation(...)`.
+                        let mut opts =
+                            ArchiveReadOptions::with_optional_password(toc.password.as_deref());
+                        opts.rar50_dictionary_size_limit = Some(toc.max_dictionary_bytes);
+                        toc.archive
+                            .open_member(target_index, opts)
+                            .map(RarStreamReader::Member)
+                            .map_err(|e| {
+                                if ctx.cancel.is_cancelled() {
+                                    VfsError::cancelled()
+                                } else {
+                                    map_rar_err(e)
+                                }
+                            })
+                    },
+                    |_| {},
+                )
             })
             .await
         })
     }
-}
-
-fn plan_solid_batch(toc: &RarToc, target_index: usize, target_size: u64) -> Vec<usize> {
-    let solid_cap = toc.decode_pool.solid_prefetch_cap();
-    if solid_cap <= target_size {
-        return vec![target_index];
-    }
-
-    let mut indices = Vec::new();
-    let mut budget_used = target_size;
-    let mut included_target = false;
-
-    for &(idx, size) in &toc.compressed_members {
-        if idx == target_index {
-            indices.push(idx);
-            included_target = true;
-            continue;
-        }
-        let key = DecodedEntryKey {
-            fingerprint: toc.fingerprint,
-            entry_index: idx,
-        };
-        if toc.decode_pool.get(key).is_some() {
-            continue;
-        }
-        if budget_used.saturating_add(size) <= solid_cap {
-            indices.push(idx);
-            budget_used = budget_used.saturating_add(size);
-        } else if included_target {
-            break;
-        }
-    }
-
-    if !included_target {
-        indices.push(target_index);
-    }
-    indices
 }
 
 fn rar_time_to_timestamps(t: Option<rars::Timestamp>, fallback: Timestamps) -> Timestamps {
@@ -413,8 +438,16 @@ fn parse_rar_toc(
 
     let mut builder = ArchiveTreeBuilder::new(dup_policy);
     let mut records = Vec::new();
+    let mut payload_members: Vec<(usize, u64, bool)> = Vec::new();
 
     for (member, decoded_name) in staged.into_iter().zip(decoded_names) {
+        if member.has_payload && member.unpacked_size > 0 {
+            payload_members.push((
+                member.member_index,
+                member.unpacked_size,
+                member.stored_data_offset.is_none(),
+            ));
+        }
         if member.is_redirection && !member.has_payload {
             continue;
         }
@@ -430,32 +463,46 @@ fn parse_rar_toc(
             records.push(RarEntryRecord {
                 member_index: member.member_index,
                 unpacked_size: member.unpacked_size,
+                solid_segment_index: None,
                 stored_data_offset: member.stored_data_offset,
             });
         }
     }
 
     let tree = builder.finish();
-    let mut compressed_members: Vec<(usize, u64)> = tree
+    let valid_members: HashSet<usize> = tree
         .entries
         .values()
-        .filter_map(|meta| {
-            let rec = &records[meta.entry_id];
-            if rec.unpacked_size > 0 && rec.stored_data_offset.is_none() {
-                Some((rec.member_index, rec.unpacked_size))
-            } else {
-                None
-            }
-        })
+        .map(|meta| records[meta.entry_id].member_index)
         .collect();
-    compressed_members.sort_unstable_by_key(|&(idx, _)| idx);
 
-    let approx_bytes = tree.approx_bytes() + records.len() * 48 + 512;
+    let mut solid_segments = Vec::new();
+    if is_solid {
+        let mut member_to_seg = std::collections::HashMap::with_capacity(payload_members.len());
+        let mut stream_offset = 0u64;
+        for (member_index, unpacked_size, is_compressed) in payload_members {
+            let seg_idx = solid_segments.len();
+            member_to_seg.insert(member_index, seg_idx);
+            solid_segments.push(SolidStreamSegment {
+                entry_index: member_index,
+                stream_offset,
+                size: unpacked_size,
+                cacheable: is_compressed && valid_members.contains(&member_index),
+            });
+            stream_offset = stream_offset.saturating_add(unpacked_size);
+        }
+        for rec in &mut records {
+            rec.solid_segment_index = member_to_seg.get(&rec.member_index).copied();
+        }
+    }
+
+    let approx_bytes = tree.approx_bytes() + records.len() * 56 + 512;
     Ok(RarToc {
         fingerprint: fp,
         archive: Arc::new(archive),
         is_solid,
-        compressed_members,
+        solid_segments,
+        streams: SolidStreamPool::new(MAX_LIVE_RAR_STREAMS),
         tree,
         records,
         password,
