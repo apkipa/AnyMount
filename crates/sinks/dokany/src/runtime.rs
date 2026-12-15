@@ -167,6 +167,18 @@ impl RunningDokany {
         &self.mount_point
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.state.read_only
+    }
+
+    pub fn is_case_sensitive(&self) -> bool {
+        self.state.case_sensitive
+    }
+
+    pub fn volume_label(&self) -> &str {
+        &self.state.volume_label
+    }
+
     /// Number of orphaned `DokanFileContext` entries reclaimed during [`Self::unmount`]
     /// (non-zero when external file handles remained open during unmount).
     pub fn reclaimed_handle_count(&self) -> usize {

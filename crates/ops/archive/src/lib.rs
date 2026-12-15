@@ -33,7 +33,7 @@ pub use cache::{
 pub use flate::{FlateKind, FlateStreamReader, decompress_flate_bytes};
 pub use format::{ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc};
 #[cfg(feature = "graph")]
-pub use graph_binding::register;
+pub use graph_binding::{duplicate_entry_param_descriptor, register};
 pub use stream::{
     BlobPlanReadSeek, ChannelStreamReader, ChannelStreamWriter, SolidStreamPool,
     SolidStreamSegment, slice_bytes, stream_read_window,

@@ -21,6 +21,13 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+pub mod schema;
+
+pub use schema::{
+    ArchiveFormatInfo, MetricUnit, MetricValue, NodeCategory, NodeDescriptor, NodeMetric,
+    NodeMetrics, ParamDefault, ParamDescriptor, ParamKind, ParamOption, PortModel, RegistrySchema,
+    SinkDescriptor, fmt_exec_model, format_bytes, hit_rate_percent,
+};
 pub use toml;
 
 /// Current supported graph TOML schema version.
@@ -229,15 +236,22 @@ impl NodeWiring {
 /// `ArchivePool`, `OverlayState`, or any third-party custom state `T`) through this registry.
 ///
 /// Entries are keyed by `(TypeId::of::<T>(), key)`, so distinct crates/types never collide.
+#[derive(Default)]
+struct StatefulInner {
+    entries: HashMap<(TypeId, String), Arc<dyn Any + Send + Sync>>,
+    metrics: BTreeMap<String, Arc<dyn NodeMetrics>>,
+}
+
 pub struct StatefulRegistry {
-    entries: Mutex<HashMap<(TypeId, String), Arc<dyn Any + Send + Sync>>>,
+    inner: Mutex<StatefulInner>,
 }
 
 impl fmt::Debug for StatefulRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let len = self.entries.lock().len();
+        let g = self.inner.lock();
         f.debug_struct("StatefulRegistry")
-            .field("entry_count", &len)
+            .field("entry_count", &g.entries.len())
+            .field("observable_count", &g.metrics.len())
             .finish()
     }
 }
@@ -251,7 +265,7 @@ impl Default for StatefulRegistry {
 impl StatefulRegistry {
     pub fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            inner: Mutex::new(StatefulInner::default()),
         }
     }
 
@@ -284,16 +298,100 @@ impl StatefulRegistry {
         T: Send + Sync + 'static,
     {
         let map_key = (TypeId::of::<T>(), key.into());
-        let mut guard = self.entries.lock();
-        if let Some(existing) = guard.get(&map_key) {
+        let mut guard = self.inner.lock();
+        if let Some(existing) = guard.entries.get(&map_key) {
             return Ok(Arc::clone(existing)
                 .downcast::<T>()
                 .expect("StatefulRegistry TypeId key guarantees exact type"));
         }
         let created = init()?;
         let erased: Arc<dyn Any + Send + Sync> = Arc::clone(&created) as Arc<dyn Any + Send + Sync>;
-        guard.insert(map_key, erased);
+        guard.entries.insert(map_key, erased);
         Ok(created)
+    }
+
+    /// Like [`Self::get_or_init_arc`], and also registers `T` as the live [`NodeMetrics`]
+    /// provider for `node_id`.
+    pub fn get_or_init_observable<T>(
+        &self,
+        node_id: impl Into<String>,
+        init: impl FnOnce() -> Arc<T>,
+    ) -> Arc<T>
+    where
+        T: NodeMetrics + Send + Sync + 'static,
+    {
+        match self.get_or_try_init_observable::<T, Infallible>(node_id, || Ok(init())) {
+            Ok(v) => v,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Fallible variant of [`Self::get_or_init_observable`].
+    pub fn get_or_try_init_observable<T, E>(
+        &self,
+        node_id: impl Into<String>,
+        init: impl FnOnce() -> Result<Arc<T>, E>,
+    ) -> Result<Arc<T>, E>
+    where
+        T: NodeMetrics + Send + Sync + 'static,
+    {
+        let id = node_id.into();
+        let map_key = (TypeId::of::<T>(), id.clone());
+        let mut guard = self.inner.lock();
+        if let Some(existing) = guard.entries.get(&map_key) {
+            let typed = Arc::clone(existing)
+                .downcast::<T>()
+                .expect("StatefulRegistry TypeId key guarantees exact type");
+            guard
+                .metrics
+                .insert(id, Arc::clone(&typed) as Arc<dyn NodeMetrics>);
+            return Ok(typed);
+        }
+        let created = init()?;
+        let erased: Arc<dyn Any + Send + Sync> = Arc::clone(&created) as Arc<dyn Any + Send + Sync>;
+        let observable: Arc<dyn NodeMetrics> = Arc::clone(&created) as Arc<dyn NodeMetrics>;
+        guard.entries.insert(map_key, erased);
+        guard.metrics.insert(id, observable);
+        Ok(created)
+    }
+
+    /// Clears registered metric bindings without dropping preserved stateful entries (`MemFs`,
+    /// `Overlay`, caches). Call right before re-compiling a graph after edits so removed or
+    /// type-changed nodes never report stale ghost metrics.
+    pub fn clear_metrics(&self) {
+        self.inner.lock().metrics.clear();
+    }
+
+    /// Snapshots live runtime metrics for a single node ID (empty if stateless or not initialized).
+    pub fn snapshot_metrics(&self, node_id: &str) -> Vec<NodeMetric> {
+        let provider = self.inner.lock().metrics.get(node_id).cloned();
+        provider.map_or_else(Vec::new, |p| p.snapshot_metrics())
+    }
+
+    /// Snapshots live metrics for all expanded child nodes whose ID starts with `"{prefix}/"`
+    /// (e.g. stateful operators inside a subgraph instance), prefixing metric keys & labels with
+    /// the inner child ID.
+    pub fn snapshot_prefixed_metrics(&self, prefix: &str) -> Vec<NodeMetric> {
+        let needle = format!("{prefix}/");
+        let providers: Vec<(String, Arc<dyn NodeMetrics>)> = {
+            let g = self.inner.lock();
+            g.metrics
+                .iter()
+                .filter_map(|(k, v)| {
+                    k.strip_prefix(&needle)
+                        .map(|inner| (inner.to_string(), Arc::clone(v)))
+                })
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (inner, provider) in providers {
+            for mut m in provider.snapshot_metrics() {
+                m.key = format!("{inner}.{}", m.key);
+                m.label = format!("{inner}: {}", m.label);
+                out.push(m);
+            }
+        }
+        out
     }
 }
 
@@ -333,6 +431,11 @@ pub trait NodeFactory: Send + Sync + fmt::Debug {
     /// TOML `type = "<kind>"` identifier handled by this factory.
     fn kind(&self) -> &str;
 
+    /// Self-describing metadata (category, port model, parameters) for CLI/WebUI/Agent introspection.
+    fn descriptor(&self) -> NodeDescriptor {
+        NodeDescriptor::fallback(self.kind())
+    }
+
     /// Validate parameters and declare upstream node references & exclusivity rules.
     fn inspect(&self, node_id: &str, params: &toml::Table) -> Result<NodeWiring, GraphError>;
 
@@ -352,6 +455,11 @@ pub trait SinkFactory: Send + Sync + fmt::Debug {
 
     /// Execution model required by this sink (`SyncThreadPool` or `AsyncEventLoop`).
     fn exec_model(&self) -> SinkExecModel;
+
+    /// Self-describing metadata (platform, parameters) for CLI/WebUI/Agent introspection.
+    fn descriptor(&self) -> SinkDescriptor {
+        SinkDescriptor::fallback(self.kind(), self.exec_model())
+    }
 
     /// Validate sink-specific parameters (beyond `type` and `root`).
     fn validate(&self, sink_id: &str, params: &toml::Table) -> Result<(), GraphError>;
@@ -435,11 +543,14 @@ where
 }
 
 /// Open registry mapping TOML `type = "..."` strings to [`NodeFactory`] and [`SinkFactory`]
-/// implementations.
+/// implementations, together with their self-describing parameter schemas.
 #[derive(Debug, Default, Clone)]
 pub struct GraphRegistry {
     nodes: BTreeMap<String, Arc<dyn NodeFactory>>,
     sinks: BTreeMap<String, Arc<dyn SinkFactory>>,
+    node_descriptors: BTreeMap<String, NodeDescriptor>,
+    sink_descriptors: BTreeMap<String, SinkDescriptor>,
+    archive_formats: Vec<ArchiveFormatInfo>,
 }
 
 impl GraphRegistry {
@@ -450,6 +561,13 @@ impl GraphRegistry {
     pub fn register_node<F: NodeFactory + 'static>(&mut self, factory: F) -> &mut Self {
         self.nodes
             .insert(factory.kind().to_string(), Arc::new(factory));
+        self
+    }
+
+    /// Attach or override the [`NodeDescriptor`] for a registered node kind.
+    pub fn describe_node(&mut self, descriptor: NodeDescriptor) -> &mut Self {
+        self.node_descriptors
+            .insert(descriptor.kind.clone(), descriptor);
         self
     }
 
@@ -501,6 +619,13 @@ impl GraphRegistry {
         self
     }
 
+    /// Attach or override the [`SinkDescriptor`] for a registered sink kind.
+    pub fn describe_sink(&mut self, descriptor: SinkDescriptor) -> &mut Self {
+        self.sink_descriptors
+            .insert(descriptor.kind.clone(), descriptor);
+        self
+    }
+
     /// Register a sink kind with automatic TOML parameter deserialization into `P`.
     pub fn register_typed_sink<P, FVal>(
         &mut self,
@@ -525,6 +650,12 @@ impl GraphRegistry {
         self
     }
 
+    /// Record the archive format drivers registered under the `"unpack"` operator.
+    pub fn register_archive_formats(&mut self, formats: Vec<ArchiveFormatInfo>) -> &mut Self {
+        self.archive_formats = formats;
+        self
+    }
+
     pub fn node_factory(&self, kind: &str) -> Option<&Arc<dyn NodeFactory>> {
         self.nodes.get(kind)
     }
@@ -541,6 +672,79 @@ impl GraphRegistry {
     /// Sorted list of all registered sink `type` names.
     pub fn sink_kinds(&self) -> Vec<&str> {
         self.sinks.keys().map(String::as_str).collect()
+    }
+
+    /// Returns the self-describing schema for `kind` if registered as a node.
+    pub fn node_descriptor(&self, kind: &str) -> Option<NodeDescriptor> {
+        let factory = self.nodes.get(kind)?;
+        Some(
+            self.node_descriptors
+                .get(kind)
+                .cloned()
+                .unwrap_or_else(|| factory.descriptor()),
+        )
+    }
+
+    /// Returns the self-describing schema for `kind` if registered as a sink.
+    pub fn sink_descriptor(&self, kind: &str) -> Option<SinkDescriptor> {
+        let factory = self.sinks.get(kind)?;
+        Some(
+            self.sink_descriptors
+                .get(kind)
+                .cloned()
+                .unwrap_or_else(|| factory.descriptor()),
+        )
+    }
+
+    /// Descriptors for all registered node kinds (sorted by category: sources first, then kind).
+    pub fn node_descriptors(&self) -> Vec<NodeDescriptor> {
+        let mut list: Vec<NodeDescriptor> = self
+            .nodes
+            .iter()
+            .map(|(k, f)| {
+                self.node_descriptors
+                    .get(k)
+                    .cloned()
+                    .unwrap_or_else(|| f.descriptor())
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            let cat_rank = |c: NodeCategory| match c {
+                NodeCategory::Source => 0u8,
+                NodeCategory::Operator => 1u8,
+            };
+            cat_rank(a.category)
+                .cmp(&cat_rank(b.category))
+                .then_with(|| a.kind.cmp(&b.kind))
+        });
+        list
+    }
+
+    /// Descriptors for all registered sink kinds (sorted by kind).
+    pub fn sink_descriptors(&self) -> Vec<SinkDescriptor> {
+        self.sinks
+            .iter()
+            .map(|(k, f)| {
+                self.sink_descriptors
+                    .get(k)
+                    .cloned()
+                    .unwrap_or_else(|| f.descriptor())
+            })
+            .collect()
+    }
+
+    /// Registered archive formats exposed by the `"unpack"` node.
+    pub fn archive_formats(&self) -> &[ArchiveFormatInfo] {
+        &self.archive_formats
+    }
+
+    /// Complete schema snapshot of all registered nodes, sinks, and archive formats.
+    pub fn schema(&self) -> RegistrySchema {
+        RegistrySchema {
+            nodes: self.node_descriptors(),
+            sinks: self.sink_descriptors(),
+            archive_formats: self.archive_formats.clone(),
+        }
     }
 }
 

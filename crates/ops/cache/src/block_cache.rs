@@ -69,8 +69,18 @@ impl BlockCachePool {
         }))
     }
 
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
     pub fn block_size(&self) -> usize {
         self.block_size
+    }
+
+    /// Returns `(entry_count, weighted_bytes)` after a single housekeeping flush.
+    pub fn usage(&self) -> (u64, u64) {
+        self.cache.run_pending_tasks();
+        (self.cache.entry_count(), self.cache.weighted_size())
     }
 
     pub fn hits(&self) -> u64 {

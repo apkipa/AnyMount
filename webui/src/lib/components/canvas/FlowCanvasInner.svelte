@@ -46,9 +46,9 @@
   import ContextMenu, { type ContextMenuItem } from "$lib/components/ui/ContextMenu.svelte";
   import type { GraphDoc, NodePos, SinkRuntime } from "$lib/api";
   import {
-    NODE_CATALOG,
     autoLayoutDoc,
     autoLayoutSubgraph,
+    getNodeCatalog,
     getNodeInputs,
     getNodeMeta,
     isKindAvailable,
@@ -488,7 +488,7 @@
           target: `sink:${id}`,
           targetHandle: "root",
           type: "smoothstep",
-          animated: running,
+          animated: active && running,
           markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
           style: running ? "stroke: oklch(0.65 0.17 155);" : undefined,
         });
@@ -686,7 +686,7 @@
   const filteredCatalog = $derived.by(() => {
     const q = quickSearch.trim().toLowerCase();
     const link = quickAddLink;
-    return NODE_CATALOG.filter((m) => {
+    return getNodeCatalog().filter((m) => {
       // Sinks (OS mounts) only live at root graph level, not inside macro subgraphs.
       if (activeSubgraphDef && m.category === "sink") return false;
       // When released from a handle, show only direction-compatible targets.

@@ -15,11 +15,49 @@ mod graph_binding {
     use std::sync::Arc;
 
     use anymount_graph::{
-        GraphError, GraphRegistry, NodeWiring, parse_byte_size, parse_duration,
+        GraphError, GraphRegistry, NodeCategory, NodeDescriptor, NodeMetric, NodeMetrics,
+        NodeWiring, ParamDescriptor, PortModel, hit_rate_percent, parse_byte_size, parse_duration,
     };
     use serde::Deserialize;
 
     use super::*;
+
+    impl NodeMetrics for BlockCachePool {
+        fn snapshot_metrics(&self) -> Vec<NodeMetric> {
+            let (entries, used_bytes) = self.usage();
+            let hits = self.hits();
+            let misses = self.misses();
+            let mut out = vec![
+                NodeMetric::bytes("used_bytes", "Cached", used_bytes),
+                NodeMetric::bytes("budget_bytes", "Budget", self.budget_bytes() as u64),
+                NodeMetric::count("entries", "Blocks", entries),
+                NodeMetric::count("hits", "Hits", hits),
+                NodeMetric::count("misses", "Misses", misses),
+            ];
+            if let Some(rate) = hit_rate_percent(hits, misses) {
+                out.push(NodeMetric::percent("hit_rate", "Hit rate", rate));
+            }
+            out
+        }
+    }
+
+    impl NodeMetrics for MetaCacheState {
+        fn snapshot_metrics(&self) -> Vec<NodeMetric> {
+            let hits = self.hits();
+            let misses = self.misses();
+            let mut out = vec![
+                NodeMetric::count("lookup_entries", "Lookups cached", self.lookup_entry_count()),
+                NodeMetric::count("list_entries", "Dirs cached", self.list_entry_count()),
+                NodeMetric::count("max_entries", "Max entries", self.max_entries() as u64),
+                NodeMetric::count("hits", "Hits", hits),
+                NodeMetric::count("misses", "Misses", misses),
+            ];
+            if let Some(rate) = hit_rate_percent(hits, misses) {
+                out.push(NodeMetric::percent("hit_rate", "Hit rate", rate));
+            }
+            out
+        }
+    }
 
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -74,10 +112,29 @@ mod graph_binding {
                 |ctx, (input, budget, block_size)| {
                     let pool = ctx
                         .registry
-                        .get_or_try_init_arc(ctx.node_id, || BlockCachePool::try_new(budget, block_size))
+                        .get_or_try_init_observable(ctx.node_id, || BlockCachePool::try_new(budget, block_size))
                         .map_err(|e| GraphError::invalid_param(ctx.node_id, e.to_string()))?;
                     Ok(Arc::new(BlockCacheNode::new(ctx.input(&input)?, pool)))
                 },
+            )
+            .describe_node(
+                NodeDescriptor::new(
+                    "block_cache",
+                    "Block Cache",
+                    NodeCategory::Operator,
+                    PortModel::Single,
+                    "Cache file content blocks in memory (W-TinyLFU).",
+                )
+                .params(vec![
+                    ParamDescriptor::byte_size("budget", "Memory budget")
+                        .default_str("64 MiB")
+                        .placeholder("64 MiB")
+                        .description("Maximum memory retained for cached file blocks."),
+                    ParamDescriptor::byte_size("block_size", "Block size")
+                        .default_str("256 KiB")
+                        .placeholder("256 KiB")
+                        .description("Fixed cache tile granularity (>= 4 KiB)."),
+                ]),
             )
             .register_parsed_node(
                 "meta_cache",
@@ -100,9 +157,31 @@ mod graph_binding {
                 |ctx, (input, ttl, negative_ttl, max_entries)| {
                     let state = ctx
                         .registry
-                        .get_or_init_arc(ctx.node_id, || MetaCacheState::new(ttl, negative_ttl, max_entries));
+                        .get_or_init_observable(ctx.node_id, || MetaCacheState::new(ttl, negative_ttl, max_entries));
                     Ok(Arc::new(MetaCacheNode::new(ctx.input(&input)?, state)))
                 },
+            )
+            .describe_node(
+                NodeDescriptor::new(
+                    "meta_cache",
+                    "Metadata Cache",
+                    NodeCategory::Operator,
+                    PortModel::Single,
+                    "Cache directory listings and file attributes with TTL.",
+                )
+                .params(vec![
+                    ParamDescriptor::duration("ttl", "Entry TTL")
+                        .default_str("5s")
+                        .placeholder("5s")
+                        .description("Time-to-live for positive lookup and directory list entries."),
+                    ParamDescriptor::duration("negative_ttl", "Negative TTL")
+                        .placeholder("2s")
+                        .description("Optional TTL for caching NotFound lookup results."),
+                    ParamDescriptor::integer("max_entries", "Max entries")
+                        .default_int(DEFAULT_META_CACHE_MAX_ENTRIES as i64)
+                        .placeholder("16384")
+                        .description("Maximum cached lookup/list entries per table."),
+                ]),
             );
     }
 }

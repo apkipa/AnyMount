@@ -1,4 +1,19 @@
-import type { GraphDoc, NodePos, RawNodeSpec, RawSinkSpec, SinkRuntime, SubgraphDef } from "./api";
+import { SvelteMap } from "svelte/reactivity";
+import { formatBytes } from "./utils";
+import type {
+  GraphDoc,
+  NodeDescriptor,
+  NodeMetric,
+  NodePos,
+  ParamDescriptor,
+  ParamKind,
+  RawNodeSpec,
+  RawSinkSpec,
+  SchemaResponse,
+  SinkDescriptor,
+  SinkRuntime,
+  SubgraphDef,
+} from "./api";
 
 type NodeCategory = "source" | "operator" | "sink" | "subgraph";
 export type PortModel = "none" | "single" | "overlay" | "combine" | "sink" | "subgraph";
@@ -38,7 +53,7 @@ interface FieldSpec {
   options?: { value: string; label: string }[];
 }
 
-interface NodeTypeMeta {
+export interface NodeTypeMeta {
   kind: string;
   label: string;
   category: NodeCategory;
@@ -49,303 +64,125 @@ interface NodeTypeMeta {
   fields: FieldSpec[];
 }
 
-export const NODE_CATALOG: NodeTypeMeta[] = [
-  // --- Sources ---
-  {
-    kind: "local",
-    label: "Local Directory",
-    category: "source",
-    portModel: "none",
-    description: "Read or write a folder on disk.",
-    defaults: { path: ".", writable: false },
-    fields: [
-      { key: "path", label: "Path", type: "text", placeholder: "D:\\Data or /mnt/data" },
-      { key: "writable", label: "Allow writes", type: "boolean", defaultValue: false },
-      { key: "block_symlinks", label: "Block symlinks", type: "boolean", defaultValue: false },
-    ],
-  },
-  {
-    kind: "memfs",
-    label: "Memory FS",
-    category: "source",
-    portModel: "none",
-    description: "In-memory writable virtual filesystem.",
-    defaults: { quota: "64 MiB" },
-    fields: [
-      { key: "quota", label: "Quota", type: "text", placeholder: "64 MiB", hint: "Optional memory limit (e.g. 64 MiB, 1 GiB)" },
-    ],
-  },
+/**
+ * Interactive canvas starter overrides applied on top of Rust's `ParamDescriptor` defaults
+ * ONLY where canvas UX differs from serde defaults (e.g. WebDAV uses `:0` ephemeral port;
+ * required fields get valid starters so newly dropped nodes are immediately usable).
+ */
+const STARTER_OVERRIDES: Record<string, Record<string, unknown>> = {
+  local: { path: "." },
+  memfs: { quota: "64 MiB" },
+  unpack_script: { suffix: ".pak", script: "// emit_file(path, offset, size)" },
+  filter: { ignore_os_junk: true },
+  xor: { key_hex: "ff" },
+  sub_tree: { prefix: "/" },
+  webdav: { listen: "127.0.0.1:0" },
+};
 
-  // --- Operators ---
-  {
-    kind: "unpack",
-    label: "Archive Unpack",
-    category: "operator",
-    portModel: "single",
-    description: "Expose ZIP, 7z, or RAR archives as virtual directories.",
-    defaults: { recursive: true },
-    fields: [
-      { key: "formats", label: "Formats", type: "string_list", placeholder: "zip, 7z, rar", hint: "Leave empty for all enabled formats" },
-      { key: "suffixes", label: "File suffixes", type: "string_list", placeholder: ".pak, .zip" },
-      { key: "password", label: "Password", type: "text", placeholder: "${env:ARCHIVE_PASS}" },
-      { key: "recursive", label: "Unpack nested archives", type: "boolean", defaultValue: true },
-      {
-        key: "detect",
-        label: "Detection mode",
-        type: "select",
-        defaultValue: "suffix",
-        options: [
-          { value: "suffix", label: "By suffix (fast)" },
-          { value: "magic", label: "By file header (magic)" },
-        ],
-      },
-      { key: "encoding", label: "Filename encoding", type: "text", placeholder: "auto" },
-      {
-        key: "duplicate_entry",
-        label: "Duplicate entries",
-        type: "select",
-        defaultValue: "last_wins",
-        options: [
-          { value: "last_wins", label: "Last wins" },
-          { value: "first_wins", label: "First wins" },
-          { value: "error", label: "Fail on duplicate" },
-        ],
-      },
-      { key: "toc_budget", label: "TOC budget", type: "text", placeholder: "64 MiB" },
-      { key: "decode_budget", label: "Decode budget", type: "text", placeholder: "128 MiB" },
-      { key: "memory_limit", label: "Memory limit", type: "text", placeholder: "256 MiB" },
-      { key: "match_case", label: "Case-sensitive suffix", type: "boolean", defaultValue: false },
-    ],
-  },
-  {
-    kind: "unpack_script",
-    label: "Script Unpack",
-    category: "operator",
-    portModel: "single",
-    description: "Unpack custom archive containers via a Rhai script.",
-    defaults: { suffix: ".pak", script: "// emit_file(path, offset, size)" },
-    fields: [
-      { key: "suffix", label: "Target suffix", type: "text", placeholder: ".pak" },
-      { key: "script", label: "Inline script", type: "code", placeholder: "// Rhai TOC extractor script" },
-      { key: "script_file", label: "Script file path", type: "text", placeholder: "scripts/unpack.rhai", hint: "Use either inline script or script file" },
-      { key: "match_case", label: "Case-sensitive suffix", type: "boolean", defaultValue: false },
-      { key: "toc_budget", label: "TOC budget", type: "text", placeholder: "64 MiB" },
-      { key: "max_ops", label: "Max operations", type: "number", placeholder: "1000000" },
-    ],
-  },
-  {
-    kind: "overlay",
-    label: "Overlay",
-    category: "operator",
-    portModel: "overlay",
-    description: "Stack read-only lower layers with an optional writable upper layer.",
-    defaults: { layers: [], whiteout: "memory", case_policy: "shadow" },
-    fields: [
-      {
-        key: "whiteout",
-        label: "Whiteout mode",
-        type: "select",
-        defaultValue: "memory",
-        options: [
-          { value: "memory", label: "In-memory" },
-          { value: "none", label: "Disabled" },
-        ],
-      },
-      {
-        key: "case_policy",
-        label: "Case collision",
-        type: "select",
-        defaultValue: "shadow",
-        options: [
-          { value: "shadow", label: "Shadow lower" },
-          { value: "passthrough", label: "Passthrough" },
-        ],
-      },
-    ],
-  },
-  {
-    kind: "combine",
-    label: "Combine",
-    category: "operator",
-    portModel: "combine",
-    description: "Assemble multiple VFS trees under custom virtual subdirectories.",
-    defaults: { mounts: {} },
-    fields: [],
-  },
-  {
-    kind: "filter",
-    label: "Filter",
-    category: "operator",
-    portModel: "single",
-    description: "Include or hide files by names, globs (*, **), or regex.",
-    defaults: { ignore_os_junk: true },
-    fields: [
-      { key: "include_globs", label: "Include globs", type: "string_list", placeholder: "*.png, assets/**/*.dds", hint: "Whitelist: only matching files are shown" },
-      { key: "include_regex", label: "Include regex", type: "string_list", placeholder: "^level_\\d+\\.dat$" },
-      { key: "exclude_globs", label: "Exclude globs", type: "string_list", placeholder: "build/**, *.tmp" },
-      { key: "exclude_regex", label: "Exclude regex", type: "string_list", placeholder: "^temp_, \\.bak$" },
-      { key: "exclude_names", label: "Exclude exact names", type: "string_list", placeholder: ".git, Thumbs.db" },
-      { key: "exclude_suffixes", label: "Exclude suffixes", type: "string_list", placeholder: ".tmp, .bak" },
-      { key: "ignore_os_junk", label: "Hide OS junk (.DS_Store, Thumbs.db)", type: "boolean", defaultValue: false },
-      { key: "case_sensitive", label: "Case-sensitive match", type: "boolean", defaultValue: false },
-    ],
-  },
-  {
-    kind: "block_cache",
-    label: "Block Cache",
-    category: "operator",
-    portModel: "single",
-    description: "Cache file content blocks in memory (W-TinyLFU).",
-    defaults: { budget: "32 MiB" },
-    fields: [
-      { key: "budget", label: "Memory budget", type: "text", placeholder: "32 MiB" },
-      { key: "block_size", label: "Block size", type: "text", placeholder: "64 KiB" },
-    ],
-  },
-  {
-    kind: "meta_cache",
-    label: "Metadata Cache",
-    category: "operator",
-    portModel: "single",
-    description: "Cache directory listings and file attributes with TTL.",
-    defaults: { ttl: "5s" },
-    fields: [
-      { key: "ttl", label: "Entry TTL", type: "text", placeholder: "5s" },
-      { key: "negative_ttl", label: "Negative TTL", type: "text", placeholder: "2s" },
-      { key: "max_entries", label: "Max entries", type: "number", placeholder: "10000" },
-    ],
-  },
-  {
-    kind: "xor",
-    label: "XOR Transform",
-    category: "operator",
-    portModel: "single",
-    description: "Apply repeating hex XOR key to file contents on the fly.",
-    defaults: { key_hex: "ff" },
-    fields: [
-      { key: "key_hex", label: "Key (hex)", type: "text", placeholder: "deadbeef or ${env:XOR_KEY}" },
-      { key: "suffix", label: "Only match suffix", type: "text", placeholder: ".enc" },
-      { key: "match_case", label: "Case-sensitive suffix", type: "boolean", defaultValue: false },
-    ],
-  },
-  {
-    kind: "sub_tree",
-    label: "Subtree",
-    category: "operator",
-    portModel: "single",
-    description: "Re-root a VFS at a nested subdirectory prefix.",
-    defaults: { prefix: "/" },
-    fields: [
-      { key: "prefix", label: "Directory prefix", type: "text", placeholder: "/assets" },
-    ],
-  },
-  {
-    kind: "sub_range",
-    label: "Byte Slice",
-    category: "operator",
-    portModel: "single",
-    description: "Expose a byte offset/length window of every file.",
-    defaults: { offset: 0 },
-    fields: [
-      { key: "offset", label: "Start offset (bytes)", type: "number", defaultValue: 0 },
-      { key: "len", label: "Length (optional)", type: "number", placeholder: "To EOF" },
-    ],
-  },
-  {
-    kind: "name_sanitizer",
-    label: "Name Sanitizer",
-    category: "operator",
-    portModel: "single",
-    description: "Rewrite invalid cross-OS filename characters deterministically.",
-    defaults: { profile: "windows", mode: "fullwidth" },
-    fields: [
-      {
-        key: "profile",
-        label: "Target OS rules",
-        type: "select",
-        defaultValue: "windows",
-        options: [
-          { value: "windows", label: "Windows / NTFS" },
-          { value: "posix_strict", label: "POSIX strict" },
-        ],
-      },
-      {
-        key: "mode",
-        label: "Replacement mode",
-        type: "select",
-        defaultValue: "fullwidth",
-        options: [
-          { value: "fullwidth", label: "Fullwidth lookalikes" },
-          { value: "percent", label: "Percent encoding (%XX)" },
-        ],
-      },
-      { key: "disambiguate_case", label: "Disambiguate case collisions", type: "boolean", defaultValue: false },
-      { key: "max_segment_len", label: "Max filename length", type: "number", placeholder: "255" },
-    ],
-  },
-  {
-    kind: "read_only",
-    label: "Read-Only Guard",
-    category: "operator",
-    portModel: "single",
-    description: "Block all mutations while passing reads straight through.",
-    defaults: {},
-    fields: [],
-  },
+function mapParamKind(kind: ParamKind): FieldType {
+  switch (kind) {
+    case "integer":
+      return "number";
+    case "boolean":
+      return "boolean";
+    case "enum":
+      return "select";
+    case "string_list":
+      return "string_list";
+    case "code":
+      return "code";
+    case "string":
+    case "byte_size":
+    case "duration":
+    default:
+      return "text";
+  }
+}
 
-  // --- Sinks (Mounts) ---
-  {
-    kind: "webdav",
-    label: "WebDAV Server",
+function toFieldSpec(p: ParamDescriptor): FieldSpec {
+  return {
+    key: p.key,
+    label: p.label,
+    type: mapParamKind(p.kind),
+    placeholder: p.placeholder,
+    hint: p.description,
+    defaultValue: p.default,
+    options: p.options && p.options.length > 0 ? p.options : undefined,
+  };
+}
+
+function deriveDefaults(kind: string, portModel: PortModel, params: ParamDescriptor[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (portModel === "overlay") out.layers = [];
+  if (portModel === "combine") out.mounts = {};
+  for (const p of params) {
+    if (p.default !== undefined) {
+      out[p.key] = p.default;
+    } else if (p.required && p.placeholder) {
+      out[p.key] = p.placeholder;
+    }
+  }
+  const overrides = STARTER_OVERRIDES[kind];
+  return overrides ? { ...out, ...structuredClone(overrides) } : out;
+}
+
+function fromNodeDescriptor(desc: NodeDescriptor): NodeTypeMeta {
+  return {
+    kind: desc.kind,
+    label: desc.label,
+    category: desc.category,
+    portModel: desc.port_model,
+    description: desc.description,
+    defaults: deriveDefaults(desc.kind, desc.port_model, desc.params),
+    fields: desc.params.map(toFieldSpec),
+  };
+}
+
+function fromSinkDescriptor(desc: SinkDescriptor): NodeTypeMeta {
+  return {
+    kind: desc.kind,
+    label: desc.label,
     category: "sink",
     portModel: "sink",
-    description: "Mount a VFS over local HTTP/WebDAV (works on every OS).",
-    defaults: { listen: "127.0.0.1:0" },
-    fields: [
-      { key: "listen", label: "Listen address", type: "text", placeholder: "127.0.0.1:0", hint: "Use :0 for an automatic free port" },
-      { key: "max_propfind_depth", label: "Max PROPFIND depth", type: "number", placeholder: "1" },
-    ],
-  },
-  {
-    kind: "dokany",
-    label: "Windows Drive (Dokany)",
-    category: "sink",
-    portModel: "sink",
-    platformOnly: "windows",
-    description: "Mount a VFS as a native Windows drive letter or folder.",
-    defaults: { mountpoint: "auto", volume_label: "AnyMount", current_session: true },
-    fields: [
-      { key: "mountpoint", label: "Drive / Mount path", type: "text", placeholder: "auto or M:" },
-      { key: "volume_label", label: "Volume label", type: "text", placeholder: "AnyMount" },
-      { key: "current_session", label: "Current user session (no UAC)", type: "boolean", defaultValue: true },
-      { key: "write_protect", label: "Force read-only", type: "boolean", defaultValue: false },
-      { key: "single_thread", label: "Single-threaded", type: "boolean", defaultValue: false },
-      { key: "timeout_ms", label: "I/O timeout (ms)", type: "number", placeholder: "15000" },
-    ],
-  },
-  {
-    kind: "fuse",
-    label: "Linux Mount (FUSE3)",
-    category: "sink",
-    portModel: "sink",
-    platformOnly: "linux",
-    description: "Mount a VFS to a local Linux directory via FUSE3.",
-    defaults: { mountpoint: "/mnt/anymount", fs_name: "anymount", unprivileged: true },
-    fields: [
-      { key: "mountpoint", label: "Mount directory", type: "text", placeholder: "/mnt/anymount" },
-      { key: "fs_name", label: "Filesystem name", type: "text", placeholder: "anymount" },
-      { key: "read_only", label: "Force read-only", type: "boolean", defaultValue: false },
-      { key: "unprivileged", label: "Unprivileged (fusermount3)", type: "boolean", defaultValue: true },
-      { key: "allow_other", label: "Allow other users", type: "boolean", defaultValue: false },
-      { key: "nonempty", label: "Allow non-empty directory", type: "boolean", defaultValue: false },
-      { key: "attr_ttl_ms", label: "Attribute cache TTL (ms)", type: "number", placeholder: "0" },
-    ],
-  },
-];
+    description: desc.description,
+    platformOnly: desc.platform_only,
+    defaults: deriveDefaults(desc.kind, "sink", desc.params),
+    fields: desc.params.map(toFieldSpec),
+  };
+}
 
-const NODE_META_MAP = new Map<string, NodeTypeMeta>(
-  NODE_CATALOG.map((m) => [m.kind, m]),
-);
+/** Reactive registry hydrated directly from Rust's `GET /api/v1/schema` (single source of truth). */
+const NODE_META_MAP = new SvelteMap<string, NodeTypeMeta>();
+
+export function applyBackendSchema(schema: SchemaResponse): void {
+  NODE_META_MAP.clear();
+  for (const n of schema.nodes) {
+    NODE_META_MAP.set(n.kind, fromNodeDescriptor(n));
+  }
+  for (const s of schema.sinks) {
+    NODE_META_MAP.set(s.kind, fromSinkDescriptor(s));
+  }
+}
+
+export function getNodeCatalog(): NodeTypeMeta[] {
+  return Array.from(NODE_META_MAP.values());
+}
+
+export function formatMetricValue(m: NodeMetric): string {
+  if (m.unit === "bytes" && typeof m.value === "number") {
+    return formatBytes(m.value);
+  }
+  if (m.unit === "percent" && typeof m.value === "number") {
+    return `${m.value.toFixed(1)}%`;
+  }
+  if (m.unit === "bool" && typeof m.value === "boolean") {
+    return m.value ? "Yes" : "No";
+  }
+  if (m.unit === "count" && typeof m.value === "number") {
+    return m.value.toLocaleString();
+  }
+  return String(m.value);
+}
 
 export function getNodeMeta(kind: string): NodeTypeMeta {
   if (kind === "subgraph") {

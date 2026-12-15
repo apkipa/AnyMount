@@ -95,6 +95,20 @@ impl MetaCacheState {
         })
     }
 
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    pub fn lookup_entry_count(&self) -> u64 {
+        self.lookups.run_pending_tasks();
+        self.lookups.entry_count()
+    }
+
+    pub fn list_entry_count(&self) -> u64 {
+        self.lists.run_pending_tasks();
+        self.lists.entry_count()
+    }
+
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }

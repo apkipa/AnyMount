@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
-use anymount_core::{CaseSemantics, Mutability, SinkExecModel};
-use anymount_graph::ExplainReport;
+use anymount_core::{CaseSemantics, Mutability};
+use anymount_graph::{
+    ArchiveFormatInfo, ExplainReport, NodeDescriptor, NodeMetric, SinkDescriptor, fmt_exec_model,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::log_bus::LogEntry;
@@ -21,6 +23,16 @@ pub struct HealthResponse {
     pub features: Vec<String>,
     pub node_kinds: Vec<String>,
     pub sink_kinds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaResponse {
+    pub version: u32,
+    pub platform: String,
+    pub features: Vec<String>,
+    pub archive_formats: Vec<ArchiveFormatInfo>,
+    pub nodes: Vec<NodeDescriptor>,
+    pub sinks: Vec<SinkDescriptor>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -125,7 +137,7 @@ impl ExplainDto {
                     id: s.id.clone(),
                     kind: s.kind.clone(),
                     root: s.root.clone(),
-                    exec_model: fmt_exec(s.exec_model).to_string(),
+                    exec_model: fmt_exec_model(s.exec_model).to_string(),
                     mutability: fmt_mutability(s.capabilities.mutability).to_string(),
                 })
                 .collect(),
@@ -133,7 +145,7 @@ impl ExplainDto {
     }
 }
 
-fn fmt_mutability(m: Mutability) -> &'static str {
+pub(crate) fn fmt_mutability(m: Mutability) -> &'static str {
     match m {
         Mutability::ReadOnly => "ReadOnly",
         Mutability::Partial => "Partial",
@@ -141,15 +153,8 @@ fn fmt_mutability(m: Mutability) -> &'static str {
     }
 }
 
-fn fmt_case(c: CaseSemantics) -> String {
+pub(crate) fn fmt_case(c: CaseSemantics) -> String {
     format!("{c:?}")
-}
-
-fn fmt_exec(e: SinkExecModel) -> &'static str {
-    match e {
-        SinkExecModel::SyncThreadPool => "SyncThreadPool",
-        SinkExecModel::AsyncEventLoop => "AsyncEventLoop",
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,9 +165,11 @@ pub struct SinkRuntimeDto {
     pub status: String, // "running" | "stopped" | "unmounted" | "failed"
     pub endpoint: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub metrics: Vec<NodeMetric>,
 }
 
-/// Summary of one VFS `Node` inside a `Graph` (used by Commander's VFS picker and Canvas).
+/// Summary of one VFS `Node` inside a `Graph` (used by Commander's VFS picker, Canvas, and CLI).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphNodeSummaryDto {
     pub id: String,
@@ -171,6 +178,21 @@ pub struct GraphNodeSummaryDto {
     pub is_terminal: bool,
     pub exclusive_owner: Option<String>,
     pub writable: bool,
+    #[serde(default)]
+    pub mutability: String,
+    #[serde(default)]
+    pub case_semantics: String,
+    #[serde(default)]
+    pub metrics: Vec<NodeMetric>,
+}
+
+/// Lightweight live metrics snapshot returned by `GET /api/v1/graphs/{name}/stats`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphStatsDto {
+    pub name: String,
+    pub status: String,
+    pub nodes: Vec<GraphNodeSummaryDto>,
+    pub sinks: Vec<SinkRuntimeDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

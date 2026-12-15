@@ -61,17 +61,44 @@ pub use runtime::{DokanySink, RunningDokany};
 #[cfg(feature = "graph")]
 /// Register the `"dokany"` sink factory into `registry`.
 pub fn register(registry: &mut anymount_graph::GraphRegistry) {
-    registry.register_typed_sink(
-        "dokany",
-        anymount_core::SinkExecModel::SyncThreadPool,
-        |sink_id, p: DokanyConfig| {
-            if p.mountpoint.trim().is_empty() {
-                return Err(anymount_graph::GraphError::invalid_param(
-                    sink_id,
-                    "dokany.mountpoint must not be empty",
-                ));
-            }
-            Ok(())
-        },
-    );
+    use anymount_graph::{ParamDescriptor, SinkDescriptor};
+
+    registry
+        .register_typed_sink(
+            "dokany",
+            anymount_core::SinkExecModel::SyncThreadPool,
+            |sink_id, p: DokanyConfig| {
+                if p.mountpoint.trim().is_empty() {
+                    return Err(anymount_graph::GraphError::invalid_param(
+                        sink_id,
+                        "dokany.mountpoint must not be empty",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .describe_sink(
+            SinkDescriptor::new(
+                "dokany",
+                "Windows Drive (Dokany)",
+                anymount_core::SinkExecModel::SyncThreadPool,
+                "Mount a VFS as a native Windows drive letter or folder.",
+            )
+            .platform_only("windows")
+            .params(vec![
+                ParamDescriptor::string("mountpoint", "Drive / Mount path")
+                    .default_str("auto")
+                    .placeholder("auto or M:")
+                    .description("'auto', drive letter (e.g. M:), or empty NTFS directory."),
+                ParamDescriptor::string("volume_label", "Volume label")
+                    .default_str("AnyMount")
+                    .placeholder("AnyMount"),
+                ParamDescriptor::boolean("current_session", "Current user session (no UAC)", true),
+                ParamDescriptor::boolean("write_protect", "Force read-only", false),
+                ParamDescriptor::boolean("single_thread", "Single-threaded", false),
+                ParamDescriptor::integer("timeout_ms", "I/O timeout (ms)")
+                    .default_int(15_000)
+                    .placeholder("15000"),
+            ]),
+        );
 }

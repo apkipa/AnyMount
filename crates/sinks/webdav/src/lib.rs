@@ -3,6 +3,7 @@ use std::fmt;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anymount_core::{
@@ -67,10 +68,56 @@ impl WebDavConfig {
     }
 }
 
+/// Point-in-time runtime counters for a live WebDAV sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebDavStatsSnapshot {
+    pub requests: u64,
+    pub errors: u64,
+    pub active_requests: usize,
+    pub readonly: bool,
+}
+
+#[derive(Debug)]
+struct WebDavStats {
+    requests: AtomicU64,
+    errors: AtomicU64,
+    active_requests: AtomicUsize,
+    readonly: bool,
+}
+
+impl WebDavStats {
+    fn new(readonly: bool) -> Arc<Self> {
+        Arc::new(Self {
+            requests: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            active_requests: AtomicUsize::new(0),
+            readonly,
+        })
+    }
+
+    fn snapshot(&self) -> WebDavStatsSnapshot {
+        WebDavStatsSnapshot {
+            requests: self.requests.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            active_requests: self.active_requests.load(Ordering::Relaxed),
+            readonly: self.readonly,
+        }
+    }
+}
+
+struct InFlightGuard(Arc<WebDavStats>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Live WebDAV sink handle holding the bound local address and background server task.
 #[derive(Debug)]
 pub struct RunningWebDav {
     local_addr: SocketAddr,
+    stats: Arc<WebDavStats>,
     cancel: CancelToken,
     task: Option<JoinHandle<()>>,
 }
@@ -78,6 +125,10 @@ pub struct RunningWebDav {
 impl RunningWebDav {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn stats(&self) -> WebDavStatsSnapshot {
+        self.stats.snapshot()
     }
 
     pub async fn shutdown(mut self) {
@@ -139,12 +190,14 @@ impl WebDavSink {
         }
         let dav = builder.build_handler();
 
+        let stats = WebDavStats::new(is_readonly);
         let state = Arc::new(WebDavServerState {
             root,
             dav,
             max_propfind_depth: cfg.max_propfind_depth,
             instance_id: cfg.instance_id,
             readonly: is_readonly,
+            stats: Arc::clone(&stats),
             cancel: cancel.clone(),
         });
 
@@ -191,6 +244,7 @@ impl WebDavSink {
 
         Ok(RunningWebDav {
             local_addr,
+            stats,
             cancel,
             task: Some(task),
         })
@@ -203,6 +257,7 @@ struct WebDavServerState {
     max_propfind_depth: u8,
     instance_id: String,
     readonly: bool,
+    stats: Arc<WebDavStats>,
     cancel: CancelToken,
 }
 
@@ -226,6 +281,10 @@ async fn handle_request(
     state: Arc<WebDavServerState>,
     req: Request<Incoming>,
 ) -> Response<DavBody> {
+    state.stats.requests.fetch_add(1, Ordering::Relaxed);
+    state.stats.active_requests.fetch_add(1, Ordering::Relaxed);
+    let _in_flight = InFlightGuard(Arc::clone(&state.stats));
+
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let user_agent = req
@@ -238,6 +297,7 @@ async fn handle_request(
     let resp = dispatch_request(&state, req).await;
     let status = resp.status();
     if status.is_server_error() {
+        state.stats.errors.fetch_add(1, Ordering::Relaxed);
         error!(
             method = %method,
             path = %path,
@@ -250,6 +310,7 @@ async fn handle_request(
         && status != StatusCode::NOT_FOUND
         && status != StatusCode::PRECONDITION_FAILED
     {
+        state.stats.errors.fetch_add(1, Ordering::Relaxed);
         warn!(
             method = %method,
             path = %path,
@@ -843,11 +904,32 @@ impl GuardedFileSystem<IoCtx> for AnyMountDavFs {
 #[cfg(feature = "graph")]
 /// Register the `"webdav"` sink factory into `registry`.
 pub fn register(registry: &mut anymount_graph::GraphRegistry) {
-    registry.register_typed_sink(
-        "webdav",
-        anymount_core::SinkExecModel::AsyncEventLoop,
-        |_, _: WebDavConfig| Ok(()),
-    );
+    use anymount_graph::{ParamDescriptor, SinkDescriptor};
+
+    registry
+        .register_typed_sink(
+            "webdav",
+            anymount_core::SinkExecModel::AsyncEventLoop,
+            |_, _: WebDavConfig| Ok(()),
+        )
+        .describe_sink(
+            SinkDescriptor::new(
+                "webdav",
+                "WebDAV Server",
+                anymount_core::SinkExecModel::AsyncEventLoop,
+                "Mount a VFS over local HTTP/WebDAV (works on every OS).",
+            )
+            .params(vec![
+                ParamDescriptor::string("listen", "Listen address")
+                    .default_str("127.0.0.1:8080")
+                    .placeholder("127.0.0.1:0")
+                    .description("Bind address; use :0 for an automatic free port."),
+                ParamDescriptor::integer("max_propfind_depth", "Max PROPFIND depth")
+                    .default_int(1)
+                    .placeholder("1")
+                    .description("Maximum RFC 4918 PROPFIND traversal depth (0 or 1)."),
+            ]),
+        );
 }
 
 #[cfg(test)]

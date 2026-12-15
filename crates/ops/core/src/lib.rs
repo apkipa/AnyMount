@@ -27,10 +27,25 @@ mod graph_binding {
     use std::sync::Arc;
 
     use anymount_core::{LogicalRange, RangeLen, VfsPath};
-    use anymount_graph::{GraphError, GraphRegistry, NodeWiring, decode_hex, scope_tag_for};
+    use anymount_graph::{
+        GraphError, GraphRegistry, NodeCategory, NodeDescriptor, NodeMetric, NodeMetrics,
+        NodeWiring, ParamDescriptor, ParamOption, PortModel, decode_hex, scope_tag_for,
+    };
     use serde::Deserialize;
 
     use super::*;
+
+    impl NodeMetrics for OverlayState {
+        fn snapshot_metrics(&self) -> Vec<NodeMetric> {
+            let (whiteouts, opaque_dirs, origin_keys, staged_commits) = self.stats_snapshot();
+            vec![
+                NodeMetric::count("whiteouts", "Whiteouts", whiteouts as u64),
+                NodeMetric::count("opaque_dirs", "Opaque dirs", opaque_dirs as u64),
+                NodeMetric::count("origin_keys", "Copy-up origins", origin_keys as u64),
+                NodeMetric::count("staged_commits", "Staged writes", staged_commits),
+            ]
+        }
+    }
 
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -130,11 +145,21 @@ mod graph_binding {
                 |_, p: &ReadOnlyParams| Ok(NodeWiring::single(&p.input)),
                 |ctx, p| Ok(Arc::new(ReadOnlyNode::new(ctx.input(&p.input)?))),
             )
+            .describe_node(NodeDescriptor::new(
+                "read_only",
+                "Read-Only Guard",
+                NodeCategory::Operator,
+                PortModel::Single,
+                "Block all mutations while passing reads straight through.",
+            ))
             .register_parsed_node(
                 "sub_tree",
                 |id, p: SubTreeParams| {
                     let prefix = VfsPath::parse_posix(&p.prefix).map_err(|e| {
-                        GraphError::invalid_param(id, format!("invalid sub_tree prefix '{}': {e}", p.prefix))
+                        GraphError::invalid_param(
+                            id,
+                            format!("invalid sub_tree prefix '{}': {e}", p.prefix),
+                        )
                     })?;
                     Ok((NodeWiring::single(&p.input), (p.input, prefix)))
                 },
@@ -145,6 +170,20 @@ mod graph_binding {
                         scope_tag_for(ctx.node_id),
                     )))
                 },
+            )
+            .describe_node(
+                NodeDescriptor::new(
+                    "sub_tree",
+                    "Subtree",
+                    NodeCategory::Operator,
+                    PortModel::Single,
+                    "Re-root a VFS at a nested subdirectory prefix.",
+                )
+                .params(vec![
+                    ParamDescriptor::string("prefix", "Directory prefix")
+                        .required()
+                        .placeholder("/assets"),
+                ]),
             )
             .register_typed_node(
                 "sub_range",
@@ -161,10 +200,24 @@ mod graph_binding {
                     )))
                 },
             )
+            .describe_node(
+                NodeDescriptor::new(
+                    "sub_range",
+                    "Byte Slice",
+                    NodeCategory::Operator,
+                    PortModel::Single,
+                    "Expose a byte offset/length window of every file.",
+                )
+                .params(vec![
+                    ParamDescriptor::integer("offset", "Start offset (bytes)").default_int(0),
+                    ParamDescriptor::integer("len", "Length (optional)").placeholder("To EOF"),
+                ]),
+            )
             .register_parsed_node(
                 "xor",
                 |id, p: XorParams| {
-                    let key = decode_hex(&p.key_hex).map_err(|d| GraphError::invalid_param(id, d))?;
+                    let key =
+                        decode_hex(&p.key_hex).map_err(|d| GraphError::invalid_param(id, d))?;
                     Ok((NodeWiring::single(&p.input), (p, key)))
                 },
                 |ctx, (p, key)| {
@@ -178,6 +231,22 @@ mod graph_binding {
                     .map_err(|e| GraphError::invalid_param(ctx.node_id, e.to_string()))?;
                     Ok(Arc::new(node))
                 },
+            )
+            .describe_node(
+                NodeDescriptor::new(
+                    "xor",
+                    "XOR Transform",
+                    NodeCategory::Operator,
+                    PortModel::Single,
+                    "Apply repeating hex XOR key to file contents on the fly.",
+                )
+                .params(vec![
+                    ParamDescriptor::string("key_hex", "Key (hex)")
+                        .required()
+                        .placeholder("deadbeef or ${env:XOR_KEY}"),
+                    ParamDescriptor::string("suffix", "Only match suffix").placeholder(".enc"),
+                    ParamDescriptor::boolean("match_case", "Case-sensitive suffix", false),
+                ]),
             )
             .register_parsed_node(
                 "filter",
@@ -202,6 +271,36 @@ mod graph_binding {
                         .map_err(|detail| GraphError::invalid_param(ctx.node_id, detail))?;
                     Ok(Arc::new(node))
                 },
+            )
+            .describe_node(
+                NodeDescriptor::new(
+                    "filter",
+                    "Filter",
+                    NodeCategory::Operator,
+                    PortModel::Single,
+                    "Include or hide files by names, globs (*, **), or regex.",
+                )
+                .params(vec![
+                    ParamDescriptor::string_list("include_globs", "Include globs")
+                        .placeholder("*.png, assets/**/*.dds")
+                        .description("Whitelist: only matching files are shown."),
+                    ParamDescriptor::string_list("include_regex", "Include regex")
+                        .placeholder(r"^level_\d+\.dat$"),
+                    ParamDescriptor::string_list("exclude_globs", "Exclude globs")
+                        .placeholder("build/**, *.tmp"),
+                    ParamDescriptor::string_list("exclude_regex", "Exclude regex")
+                        .placeholder(r"^temp_, \.bak$"),
+                    ParamDescriptor::string_list("exclude_names", "Exclude exact names")
+                        .placeholder(".git, Thumbs.db"),
+                    ParamDescriptor::string_list("exclude_suffixes", "Exclude suffixes")
+                        .placeholder(".tmp, .bak"),
+                    ParamDescriptor::boolean(
+                        "ignore_os_junk",
+                        "Hide OS junk (.DS_Store, Thumbs.db)",
+                        false,
+                    ),
+                    ParamDescriptor::boolean("case_sensitive", "Case-sensitive match", false),
+                ]),
             )
             .register_parsed_node(
                 "combine",
@@ -243,6 +342,13 @@ mod graph_binding {
                     Ok(Arc::new(node))
                 },
             )
+            .describe_node(NodeDescriptor::new(
+                "combine",
+                "Combine",
+                NodeCategory::Operator,
+                PortModel::Combine,
+                "Assemble multiple VFS trees under custom virtual subdirectories.",
+            ))
             .register_typed_node(
                 "overlay",
                 |id, p: &OverlayParams| {
@@ -270,7 +376,9 @@ mod graph_binding {
                         .map(|lid| ctx.input(lid))
                         .collect::<Result<Vec<_>, _>>()?;
                     let upper = p.upper.as_deref().map(|uid| ctx.input(uid)).transpose()?;
-                    let state = ctx.registry.get_or_init_arc(ctx.node_id, OverlayState::new);
+                    let state = ctx
+                        .registry
+                        .get_or_init_observable(ctx.node_id, OverlayState::new);
                     let node = OverlayNode::try_new(
                         layers,
                         upper,
@@ -282,6 +390,35 @@ mod graph_binding {
                     .map_err(|e| GraphError::invalid_param(ctx.node_id, e.to_string()))?;
                     Ok(Arc::new(node))
                 },
+            )
+            .describe_node(
+                NodeDescriptor::new(
+                    "overlay",
+                    "Overlay",
+                    NodeCategory::Operator,
+                    PortModel::Overlay,
+                    "Stack read-only lower layers with an optional writable upper layer.",
+                )
+                .params(vec![
+                    ParamDescriptor::enum_param(
+                        "whiteout",
+                        "Whiteout mode",
+                        "memory",
+                        vec![
+                            ParamOption::new("memory", "In-memory"),
+                            ParamOption::new("none", "Disabled"),
+                        ],
+                    ),
+                    ParamDescriptor::enum_param(
+                        "case_policy",
+                        "Case collision",
+                        "shadow",
+                        vec![
+                            ParamOption::new("shadow", "Shadow lower"),
+                            ParamOption::new("passthrough", "Passthrough"),
+                        ],
+                    ),
+                ]),
             )
             .register_parsed_node(
                 "name_sanitizer",
@@ -313,6 +450,43 @@ mod graph_binding {
                         scope_tag_for(ctx.node_id),
                     )))
                 },
+            )
+            .describe_node(
+                NodeDescriptor::new(
+                    "name_sanitizer",
+                    "Name Sanitizer",
+                    NodeCategory::Operator,
+                    PortModel::Single,
+                    "Rewrite invalid cross-OS filename characters deterministically.",
+                )
+                .params(vec![
+                    ParamDescriptor::enum_param(
+                        "profile",
+                        "Target OS rules",
+                        "windows",
+                        vec![
+                            ParamOption::new("windows", "Windows / NTFS"),
+                            ParamOption::new("posix_strict", "POSIX strict"),
+                        ],
+                    ),
+                    ParamDescriptor::enum_param(
+                        "mode",
+                        "Replacement mode",
+                        "fullwidth",
+                        vec![
+                            ParamOption::new("fullwidth", "Fullwidth lookalikes"),
+                            ParamOption::new("percent", "Percent encoding (%XX)"),
+                        ],
+                    ),
+                    ParamDescriptor::boolean(
+                        "disambiguate_case",
+                        "Disambiguate case collisions",
+                        false,
+                    ),
+                    ParamDescriptor::integer("max_segment_len", "Max filename length")
+                        .default_int(name_sanitizer::DEFAULT_MAX_SEGMENT_LEN as i64)
+                        .placeholder("255"),
+                ]),
             );
     }
 }

@@ -68,6 +68,18 @@ impl OverlayState {
         })
     }
 
+    /// Returns `(whiteout_count, opaque_dir_count, origin_key_count, staged_commits)`.
+    pub fn stats_snapshot(&self) -> (usize, usize, usize, u64) {
+        let t = self.tables.read();
+        let commits = self.stage_seq.load(Ordering::Relaxed).saturating_sub(1);
+        (
+            t.whiteouts.len(),
+            t.opaque_dirs.len(),
+            t.origin_keys.len(),
+            commits,
+        )
+    }
+
     fn next_stage_id(&self) -> u64 {
         self.stage_seq.fetch_add(1, Ordering::Relaxed)
     }

@@ -1,3 +1,70 @@
+export type MetricUnit = "count" | "bytes" | "percent" | "text" | "bool";
+
+export interface NodeMetric {
+  key: string;
+  label: string;
+  unit: MetricUnit;
+  value: number | boolean | string;
+}
+
+export type ParamKind =
+  | "string"
+  | "byte_size"
+  | "duration"
+  | "integer"
+  | "boolean"
+  | "enum"
+  | "string_list"
+  | "code";
+
+export interface ParamOption {
+  value: string;
+  label: string;
+}
+
+export interface ParamDescriptor {
+  key: string;
+  label: string;
+  kind: ParamKind;
+  required?: boolean;
+  default?: boolean | number | string | string[];
+  placeholder?: string;
+  description?: string;
+  options?: ParamOption[];
+}
+
+export interface NodeDescriptor {
+  kind: string;
+  label: string;
+  category: "source" | "operator";
+  port_model: "none" | "single" | "overlay" | "combine";
+  description: string;
+  params: ParamDescriptor[];
+}
+
+export interface SinkDescriptor {
+  kind: string;
+  label: string;
+  exec_model: string;
+  platform_only?: "windows" | "linux";
+  description: string;
+  params: ParamDescriptor[];
+}
+
+export interface ArchiveFormatInfo {
+  id: string;
+  default_suffixes: string[];
+}
+
+export interface SchemaResponse {
+  version: number;
+  platform: "windows" | "linux" | "macos" | "other";
+  features: string[];
+  archive_formats: ArchiveFormatInfo[];
+  nodes: NodeDescriptor[];
+  sinks: SinkDescriptor[];
+}
+
 export interface HealthResponse {
   version: string;
   platform: "windows" | "linux" | "macos" | "other";
@@ -59,6 +126,7 @@ export interface SinkRuntime {
   status: "running" | "stopped" | "unmounted" | "failed";
   endpoint: string | null;
   error: string | null;
+  metrics?: NodeMetric[];
 }
 
 export interface GraphNodeSummary {
@@ -68,6 +136,16 @@ export interface GraphNodeSummary {
   is_terminal: boolean;
   exclusive_owner: string | null;
   writable: boolean;
+  mutability?: string;
+  case_semantics?: string;
+  metrics?: NodeMetric[];
+}
+
+export interface GraphStatsResponse {
+  name: string;
+  status: "running" | "partial" | "stopped" | "failed";
+  nodes: GraphNodeSummary[];
+  sinks: SinkRuntime[];
 }
 
 export interface GraphSummary {
@@ -161,6 +239,10 @@ export const api = {
     return requestJson<HealthResponse>("/api/v1/health");
   },
 
+  schema(): Promise<SchemaResponse> {
+    return requestJson<SchemaResponse>("/api/v1/schema");
+  },
+
   shutdown(): Promise<{ ok: boolean }> {
     return requestJson<{ ok: boolean }>("/api/v1/shutdown", { method: "POST" });
   },
@@ -171,6 +253,12 @@ export const api = {
 
   getGraph(name: string): Promise<GraphDetail> {
     return requestJson<GraphDetail>(`/api/v1/graphs/${encodeURIComponent(name)}`);
+  },
+
+  graphStats(name: string): Promise<GraphStatsResponse> {
+    return requestJson<GraphStatsResponse>(
+      `/api/v1/graphs/${encodeURIComponent(name)}/stats`,
+    );
   },
 
   validateToml(toml: string): Promise<ValidateResponse> {

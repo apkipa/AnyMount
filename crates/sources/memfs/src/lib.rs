@@ -35,6 +35,8 @@ fn apply_attr_patch(ts: &mut Timestamps, readonly_attr: &mut bool, patch: BasicA
 struct MemQuota {
     quota_bytes: Option<u64>,
     used_bytes: AtomicU64,
+    files: AtomicU64,
+    dirs: AtomicU64,
 }
 
 impl MemQuota {
@@ -42,12 +44,34 @@ impl MemQuota {
         Arc::new(Self {
             quota_bytes,
             used_bytes: AtomicU64::new(0),
+            files: AtomicU64::new(0),
+            dirs: AtomicU64::new(0),
         })
     }
 
     #[inline]
     fn used(&self) -> u64 {
         self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn inc_file(&self) {
+        self.files.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn dec_file(&self) {
+        self.files.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn inc_dir(&self) {
+        self.dirs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn dec_dir(&self) {
+        self.dirs.fetch_sub(1, Ordering::Relaxed);
     }
 
     fn try_reserve(&self, delta: u64) -> VfsResult<()> {
@@ -115,10 +139,24 @@ impl Drop for MemFile {
     fn drop(&mut self) {
         let len = self.data.get_mut().bytes.len() as u64;
         self.quota.release(len);
+        self.quota.dec_file();
     }
 }
 
 impl MemFile {
+    fn new(key: NodeKey, bytes: Vec<u8>, timestamps: Timestamps, quota: Arc<MemQuota>) -> Arc<Self> {
+        quota.inc_file();
+        Arc::new(Self {
+            key,
+            data: RwLock::new(MemFileData {
+                bytes,
+                timestamps,
+                readonly_attr: false,
+            }),
+            quota,
+        })
+    }
+
     fn snapshot_meta(&self, name: Arc<str>) -> NodeMeta {
         let g = self.data.read();
         NodeMeta {
@@ -156,6 +194,39 @@ struct MemDir {
     timestamps: Timestamps,
     readonly_attr: bool,
     children: BTreeMap<Arc<str>, MemEntry>,
+    /// `Some` for non-root subdirectories so dropping a dir decrements `MemQuota::dirs`.
+    counted_quota: Option<Arc<MemQuota>>,
+}
+
+impl Drop for MemDir {
+    fn drop(&mut self) {
+        if let Some(ref q) = self.counted_quota {
+            q.dec_dir();
+        }
+    }
+}
+
+impl MemDir {
+    fn new_root(timestamps: Timestamps) -> Arc<RwLock<Self>> {
+        Arc::new(RwLock::new(Self {
+            key: NodeKey::ROOT,
+            timestamps,
+            readonly_attr: false,
+            children: BTreeMap::new(),
+            counted_quota: None,
+        }))
+    }
+
+    fn new_child(key: NodeKey, timestamps: Timestamps, quota: Arc<MemQuota>) -> Arc<RwLock<Self>> {
+        quota.inc_dir();
+        Arc::new(RwLock::new(Self {
+            key,
+            timestamps,
+            readonly_attr: false,
+            children: BTreeMap::new(),
+            counted_quota: Some(quota),
+        }))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -195,23 +266,34 @@ impl MemFsState {
     pub fn new(scope_tag: u64, quota_bytes: Option<u64>) -> Arc<Self> {
         let now = Timestamp::now();
         let seed = NodeKey::ROOT_SEED.derive(scope_tag);
-        let root = Arc::new(RwLock::new(MemDir {
-            key: NodeKey::ROOT,
-            timestamps: Timestamps {
-                created: Some(now),
-                modified: Some(now),
-                accessed: Some(now),
-                changed: Some(now),
-            },
-            readonly_attr: false,
-            children: BTreeMap::new(),
-        }));
+        let root = MemDir::new_root(Timestamps {
+            created: Some(now),
+            modified: Some(now),
+            accessed: Some(now),
+            changed: Some(now),
+        });
         Arc::new(Self {
             seed,
             next_id: AtomicU64::new(1),
             root,
             quota: MemQuota::new(quota_bytes),
         })
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.quota.used()
+    }
+
+    pub fn quota_bytes(&self) -> Option<u64> {
+        self.quota.quota_bytes
+    }
+
+    pub fn file_count(&self) -> u64 {
+        self.quota.files.load(Ordering::Relaxed)
+    }
+
+    pub fn dir_count(&self) -> u64 {
+        self.quota.dirs.load(Ordering::Relaxed)
     }
 
     fn alloc_key(&self) -> NodeKey {
@@ -247,17 +329,16 @@ impl MemFsState {
                     }
                 } else {
                     let key = self.alloc_key();
-                    let d = Arc::new(RwLock::new(MemDir {
+                    let d = MemDir::new_child(
                         key,
-                        timestamps: Timestamps {
+                        Timestamps {
                             created: Some(now),
                             modified: Some(now),
                             accessed: Some(now),
                             changed: Some(now),
                         },
-                        readonly_attr: false,
-                        children: BTreeMap::new(),
-                    }));
+                        Arc::clone(&self.quota),
+                    );
                     g.children.insert(Arc::from(seg), MemEntry::Dir(Arc::clone(&d)));
                     d
                 }
@@ -268,20 +349,17 @@ impl MemFsState {
         let bytes: Vec<u8> = content.into();
         self.quota.try_reserve(bytes.len() as u64)?;
         let key = self.alloc_key();
-        let file = Arc::new(MemFile {
+        let file = MemFile::new(
             key,
-            data: RwLock::new(MemFileData {
-                bytes,
-                timestamps: Timestamps {
-                    created: Some(now),
-                    modified: Some(now),
-                    accessed: Some(now),
-                    changed: Some(now),
-                },
-                readonly_attr: false,
-            }),
-            quota: Arc::clone(&self.quota),
-        });
+            bytes,
+            Timestamps {
+                created: Some(now),
+                modified: Some(now),
+                accessed: Some(now),
+                changed: Some(now),
+            },
+            Arc::clone(&self.quota),
+        );
         let mut g = cur.write();
         g.children.insert(Arc::from(name), MemEntry::File(file));
         g.timestamps.modified = Some(now);
@@ -637,15 +715,12 @@ impl FsNode for MemFs {
                     CreateDisposition::CreateNew
                     | CreateDisposition::OpenOrCreate
                     | CreateDisposition::CreateOrTruncate => {
-                        let f = Arc::new(MemFile {
-                            key: self.state.alloc_key(),
-                            data: RwLock::new(MemFileData {
-                                bytes: Vec::new(),
-                                timestamps: timestamps_now(now),
-                                readonly_attr: false,
-                            }),
-                            quota: Arc::clone(&self.state.quota),
-                        });
+                        let f = MemFile::new(
+                            self.state.alloc_key(),
+                            Vec::new(),
+                            timestamps_now(now),
+                            Arc::clone(&self.state.quota),
+                        );
                         pg.children.insert(Arc::from(name), MemEntry::File(Arc::clone(&f)));
                         pg.timestamps.modified = Some(now);
                         pg.timestamps.changed = Some(now);
@@ -680,12 +755,7 @@ impl FsNode for MemFs {
             let now = Timestamp::now();
             let key = self.state.alloc_key();
             let ts = timestamps_now(now);
-            let dir = Arc::new(RwLock::new(MemDir {
-                key,
-                timestamps: ts,
-                readonly_attr: false,
-                children: BTreeMap::new(),
-            }));
+            let dir = MemDir::new_child(key, ts, Arc::clone(&self.state.quota));
             let arc_name: Arc<str> = Arc::from(name);
             pg.children.insert(Arc::clone(&arc_name), MemEntry::Dir(dir));
             pg.timestamps.modified = Some(now);
@@ -888,26 +958,64 @@ mod graph_binding {
         quota: Option<String>,
     }
 
+    impl anymount_graph::NodeMetrics for MemFsState {
+        fn snapshot_metrics(&self) -> Vec<anymount_graph::NodeMetric> {
+            use anymount_graph::NodeMetric;
+            let used = self.used_bytes();
+            let mut out = vec![NodeMetric::bytes("used_bytes", "Used", used)];
+            if let Some(quota) = self.quota_bytes() {
+                out.push(NodeMetric::bytes("quota_bytes", "Quota", quota));
+                if quota > 0 {
+                    out.push(NodeMetric::percent(
+                        "quota_usage",
+                        "Usage",
+                        (used as f64) * 100.0 / (quota as f64),
+                    ));
+                }
+            }
+            out.push(NodeMetric::count("files", "Files", self.file_count()));
+            out.push(NodeMetric::count("dirs", "Dirs", self.dir_count()));
+            out
+        }
+    }
+
     /// Register the `"memfs"` source node factory into `registry`.
     pub fn register(registry: &mut GraphRegistry) {
-        registry.register_parsed_node(
-            "memfs",
-            |id, p: MemFsParams| {
-                let quota_bytes = p
-                    .quota
-                    .as_deref()
-                    .map(|q| parse_byte_size(q).map_err(|d| GraphError::invalid_param(id, d)))
-                    .transpose()?;
-                Ok((NodeWiring::none(), quota_bytes))
-            },
-            |ctx, quota_bytes| {
-                let scope_tag = scope_tag_for(ctx.node_id);
-                let state = ctx
-                    .registry
-                    .get_or_init_arc(ctx.node_id, || MemFsState::new(scope_tag, quota_bytes));
-                Ok(Arc::new(MemFs::from_state(state)))
-            },
-        );
+        use anymount_graph::{NodeCategory, NodeDescriptor, ParamDescriptor, PortModel};
+
+        registry
+            .register_parsed_node(
+                "memfs",
+                |id, p: MemFsParams| {
+                    let quota_bytes = p
+                        .quota
+                        .as_deref()
+                        .map(|q| parse_byte_size(q).map_err(|d| GraphError::invalid_param(id, d)))
+                        .transpose()?;
+                    Ok((NodeWiring::none(), quota_bytes))
+                },
+                |ctx, quota_bytes| {
+                    let scope_tag = scope_tag_for(ctx.node_id);
+                    let state = ctx
+                        .registry
+                        .get_or_init_observable(ctx.node_id, || MemFsState::new(scope_tag, quota_bytes));
+                    Ok(Arc::new(MemFs::from_state(state)))
+                },
+            )
+            .describe_node(
+                NodeDescriptor::new(
+                    "memfs",
+                    "Memory FS",
+                    NodeCategory::Source,
+                    PortModel::None,
+                    "In-memory writable virtual filesystem.",
+                )
+                .params(vec![
+                    ParamDescriptor::byte_size("quota", "Quota")
+                        .placeholder("64 MiB")
+                        .description("Optional memory limit (e.g. 64 MiB, 1 GiB; omit for unlimited)."),
+                ]),
+            );
     }
 }
 

@@ -83,17 +83,44 @@ pub use runtime::{FuseSink, RunningFuse};
 #[cfg(feature = "graph")]
 /// Register the `"fuse"` sink factory into `registry`.
 pub fn register(registry: &mut anymount_graph::GraphRegistry) {
-    registry.register_typed_sink(
-        "fuse",
-        anymount_core::SinkExecModel::AsyncEventLoop,
-        |sink_id, p: FuseConfig| {
-            if p.mountpoint.as_os_str().is_empty() {
-                return Err(anymount_graph::GraphError::invalid_param(
-                    sink_id,
-                    "fuse.mountpoint must not be empty",
-                ));
-            }
-            Ok(())
-        },
-    );
+    use anymount_graph::{ParamDescriptor, SinkDescriptor};
+
+    registry
+        .register_typed_sink(
+            "fuse",
+            anymount_core::SinkExecModel::AsyncEventLoop,
+            |sink_id, p: FuseConfig| {
+                if p.mountpoint.as_os_str().is_empty() {
+                    return Err(anymount_graph::GraphError::invalid_param(
+                        sink_id,
+                        "fuse.mountpoint must not be empty",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .describe_sink(
+            SinkDescriptor::new(
+                "fuse",
+                "Linux Mount (FUSE3)",
+                anymount_core::SinkExecModel::AsyncEventLoop,
+                "Mount a VFS to a local Linux directory via FUSE3.",
+            )
+            .platform_only("linux")
+            .params(vec![
+                ParamDescriptor::string("mountpoint", "Mount directory")
+                    .required()
+                    .placeholder("/mnt/anymount"),
+                ParamDescriptor::string("fs_name", "Filesystem name")
+                    .default_str("anymount")
+                    .placeholder("anymount"),
+                ParamDescriptor::boolean("read_only", "Force read-only", false),
+                ParamDescriptor::boolean("unprivileged", "Unprivileged (fusermount3)", true),
+                ParamDescriptor::boolean("allow_other", "Allow other users", false),
+                ParamDescriptor::boolean("nonempty", "Allow non-empty directory", false),
+                ParamDescriptor::integer("attr_ttl_ms", "Attribute cache TTL (ms)")
+                    .default_int(0)
+                    .placeholder("0"),
+            ]),
+        );
 }

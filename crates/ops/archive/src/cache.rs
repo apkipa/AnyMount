@@ -24,6 +24,8 @@ pub struct DecodedEntryCache {
     budget_bytes: usize,
     cache: Cache<DecodedEntryKey, Bytes>,
     stream_opens: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl fmt::Debug for DecodedEntryCache {
@@ -46,6 +48,8 @@ impl DecodedEntryCache {
             budget_bytes,
             cache,
             stream_opens: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         })
     }
 
@@ -62,7 +66,16 @@ impl DecodedEntryCache {
         if self.budget_bytes == 0 {
             return None;
         }
-        self.cache.get(&key)
+        match self.cache.get(&key) {
+            Some(hit) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                Some(hit)
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     pub fn insert(&self, key: DecodedEntryKey, data: Bytes) {
@@ -75,6 +88,20 @@ impl DecodedEntryCache {
     pub fn entry_count(&self) -> u64 {
         self.cache.run_pending_tasks();
         self.cache.entry_count()
+    }
+
+    /// Returns `(entry_count, weighted_bytes)` after a single housekeeping flush.
+    pub fn usage(&self) -> (u64, u64) {
+        self.cache.run_pending_tasks();
+        (self.cache.entry_count(), self.cache.weighted_size())
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
     }
 
     pub fn record_stream_open(&self) {
@@ -99,6 +126,8 @@ pub struct ArchivePool {
     toc_budget_bytes: usize,
     tocs: Cache<TocCacheKey, Arc<dyn ArchiveToc>>,
     decoded: Arc<DecodedEntryCache>,
+    toc_hits: AtomicU64,
+    toc_misses: AtomicU64,
 }
 
 impl fmt::Debug for ArchivePool {
@@ -122,11 +151,31 @@ impl ArchivePool {
             toc_budget_bytes,
             tocs,
             decoded: DecodedEntryCache::new(decode_budget_bytes),
+            toc_hits: AtomicU64::new(0),
+            toc_misses: AtomicU64::new(0),
         })
     }
 
     pub fn with_default_budgets() -> Arc<Self> {
         Self::new(DEFAULT_TOC_BUDGET, DEFAULT_DECODE_BUDGET)
+    }
+
+    pub fn toc_budget_bytes(&self) -> usize {
+        self.toc_budget_bytes
+    }
+
+    /// Returns `(toc_entries, toc_weighted_bytes)` after a single housekeeping flush.
+    pub fn toc_usage(&self) -> (u64, u64) {
+        self.tocs.run_pending_tasks();
+        (self.tocs.entry_count(), self.tocs.weighted_size())
+    }
+
+    pub fn toc_hits(&self) -> u64 {
+        self.toc_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn toc_misses(&self) -> u64 {
+        self.toc_misses.load(Ordering::Relaxed)
     }
 
     pub fn decoded(&self) -> &Arc<DecodedEntryCache> {
@@ -145,7 +194,16 @@ impl ArchivePool {
         if self.toc_budget_bytes == 0 {
             return None;
         }
-        self.tocs.get(&key)
+        match self.tocs.get(&key) {
+            Some(hit) => {
+                self.toc_hits.fetch_add(1, Ordering::Relaxed);
+                Some(hit)
+            }
+            None => {
+                self.toc_misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     pub(crate) fn insert_toc(&self, key: TocCacheKey, toc: Arc<dyn ArchiveToc>) {

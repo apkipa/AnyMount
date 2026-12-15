@@ -13,16 +13,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anymount_core::{CancelToken, FsNode, Mutability};
-use anymount_graph::{GraphRegistry, LogicalGraph, StatefulRegistry};
+use anymount_core::{CancelToken, Capabilities, FsNode, Mutability};
+use anymount_graph::{GRAPH_SCHEMA_VERSION, GraphRegistry, LogicalGraph, StatefulRegistry};
 use parking_lot::Mutex as SyncMutex;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::daemon::api::{
-    GraphDetailDto, GraphNodeSummaryDto, GraphSummaryDto, HealthResponse, NodePosDto,
-    RunGraphRequest, SaveGraphRequest, SinkRuntimeDto, ValidateResponse,
+    GraphDetailDto, GraphNodeSummaryDto, GraphStatsDto, GraphSummaryDto, HealthResponse,
+    NodePosDto, RunGraphRequest, SaveGraphRequest, SchemaResponse, SinkRuntimeDto,
+    ValidateResponse, fmt_case, fmt_mutability,
 };
 use crate::daemon::codec::{
     extract_error_node, parse_raw_graph_doc, patch_toml_layout, render_graph_doc_to_toml,
@@ -79,6 +80,10 @@ impl ActiveSinkEntry {
             status: status.to_string(),
             endpoint: self.endpoint.clone(),
             error,
+            metrics: self
+                .running
+                .as_ref()
+                .map_or_else(Vec::new, RunningSink::metrics),
         }
     }
 }
@@ -175,6 +180,7 @@ impl GraphSlot {
                     .iter()
                     .map(|(id, s)| (id.clone(), s.kind.clone(), s.root.clone()))
                     .collect();
+                self.registry.clear_metrics();
                 let (summaries, exclusives) =
                     compute_node_summaries(&parsed, factories, &self.registry);
                 self.node_summaries = summaries;
@@ -218,6 +224,7 @@ impl GraphSlot {
                     status: "stopped".to_string(),
                     endpoint: None,
                     error: None,
+                    metrics: Vec::new(),
                 });
             }
         }
@@ -241,6 +248,20 @@ impl GraphSlot {
             "stopped"
         };
 
+        let nodes = self
+            .node_summaries
+            .iter()
+            .cloned()
+            .map(|mut n| {
+                n.metrics = if n.kind == "subgraph" {
+                    self.registry.snapshot_prefixed_metrics(&n.id)
+                } else {
+                    self.registry.snapshot_metrics(&n.id)
+                };
+                n
+            })
+            .collect();
+
         GraphSummaryDto {
             name: self.name.clone(),
             in_home: self.origin.is_home(),
@@ -249,8 +270,18 @@ impl GraphSlot {
             status: status.to_string(),
             error: self.last_error.clone(),
             node_count: self.node_count,
-            nodes: self.node_summaries.clone(),
+            nodes,
             sinks: sinks_out,
+        }
+    }
+
+    fn stats(&self) -> GraphStatsDto {
+        let s = self.summary();
+        GraphStatsDto {
+            name: s.name,
+            status: s.status,
+            nodes: s.nodes,
+            sinks: s.sinks,
         }
     }
 }
@@ -284,10 +315,10 @@ fn compute_node_summaries(
         .map(|s| s.root.as_str())
         .collect();
 
-    let mut mut_map: HashMap<String, Mutability> = HashMap::new();
+    let mut cap_map: HashMap<String, Capabilities> = HashMap::new();
     if let Ok(report) = parsed.explain(factories, registry) {
         for n in report.nodes {
-            mut_map.insert(n.id, n.capabilities.mutability);
+            cap_map.insert(n.id, n.capabilities);
         }
     }
 
@@ -303,9 +334,8 @@ fn compute_node_summaries(
                 .unwrap_or_default();
             let is_terminal = sink_roots.contains(id.as_str()) || !consumed_by_node.contains(id.as_str());
             let exclusive_owner = exclusives.get(id).cloned();
-            let raw_writable = mut_map
-                .get(id)
-                .is_some_and(|m| *m != Mutability::ReadOnly);
+            let caps = cap_map.get(id).copied();
+            let raw_writable = caps.is_some_and(|c| c.mutability != Mutability::ReadOnly);
             let writable = raw_writable && exclusive_owner.is_none();
             GraphNodeSummaryDto {
                 id: id.clone(),
@@ -314,6 +344,9 @@ fn compute_node_summaries(
                 is_terminal,
                 exclusive_owner,
                 writable,
+                mutability: caps.map_or_else(String::new, |c| fmt_mutability(c.mutability).to_string()),
+                case_semantics: caps.map_or_else(String::new, |c| fmt_case(c.case_semantics)),
+                metrics: Vec::new(),
             }
         })
         .collect();
@@ -575,18 +608,9 @@ impl DaemonState {
             .flat_map(|g| g.active_sinks.values())
             .filter(|s| s.status == SinkStatus::Running)
             .count();
-        let platform = if cfg!(windows) {
-            "windows"
-        } else if cfg!(target_os = "linux") {
-            "linux"
-        } else if cfg!(target_os = "macos") {
-            "macos"
-        } else {
-            "other"
-        };
         HealthResponse {
             version: env!("CARGO_PKG_VERSION").to_string(),
-            platform: platform.to_string(),
+            platform: current_platform().to_string(),
             pid: std::process::id(),
             uptime_secs: self.started_at.elapsed().as_secs(),
             addr: self.addr.to_string(),
@@ -609,6 +633,26 @@ impl DaemonState {
                 .map(str::to_string)
                 .collect(),
         }
+    }
+
+    pub fn schema(&self) -> SchemaResponse {
+        let reg = self.factories.schema();
+        SchemaResponse {
+            version: GRAPH_SCHEMA_VERSION,
+            platform: current_platform().to_string(),
+            features: compiled_features().into_iter().map(str::to_string).collect(),
+            archive_formats: reg.archive_formats,
+            nodes: reg.nodes,
+            sinks: reg.sinks,
+        }
+    }
+
+    pub async fn graph_stats(&self, name: &str) -> Result<GraphStatsDto, String> {
+        let map = self.graphs.lock().await;
+        let slot = map
+            .get(name)
+            .ok_or_else(|| format!("graph '{name}' not found"))?;
+        Ok(slot.stats())
     }
 
     pub fn validate_toml(&self, raw: &str) -> ValidateResponse {
@@ -1218,6 +1262,18 @@ impl DaemonState {
             }
             state.notify_state_changed();
         }))
+    }
+}
+
+fn current_platform() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "other"
     }
 }
 

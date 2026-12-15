@@ -1003,7 +1003,10 @@ impl FsNode for LocalSource {
 #[cfg(feature = "graph")]
 mod graph_binding {
     use super::*;
-    use anymount_graph::{GraphError, GraphRegistry, NodeWiring, scope_tag_for};
+    use anymount_graph::{
+        GraphError, GraphRegistry, NodeCategory, NodeDescriptor, NodeWiring, ParamDescriptor,
+        PortModel, scope_tag_for,
+    };
     use serde::Deserialize;
 
     #[derive(Debug, Deserialize)]
@@ -1018,44 +1021,64 @@ mod graph_binding {
 
     /// Register the `"local"` source node factory into `registry`.
     pub fn register(registry: &mut GraphRegistry) {
-        registry.register_typed_node(
-            "local",
-            |_, _: &LocalParams| Ok(NodeWiring::none()),
-            |ctx, p| {
-                let cfg = LocalConfig {
-                    root: p.path,
-                    scope_tag: scope_tag_for(ctx.node_id),
-                    writable: p.writable,
-                    block_symlinks: p.block_symlinks,
-                };
+        registry
+            .register_typed_node(
+                "local",
+                |_, _: &LocalParams| Ok(NodeWiring::none()),
+                |ctx, p| {
+                    let cfg = LocalConfig {
+                        root: p.path,
+                        scope_tag: scope_tag_for(ctx.node_id),
+                        writable: p.writable,
+                        block_symlinks: p.block_symlinks,
+                    };
 
-                #[cfg(windows)]
-                let iocp = if ctx.exec_model == SinkExecModel::AsyncEventLoop {
-                    let reactor = ctx
-                        .registry
-                        .get_or_try_init_arc("anymount:local:iocp", IocpReactor::new)
-                        .map_err(|e| GraphError::RuntimeInit {
-                            node: ctx.node_id.to_string(),
-                            detail: e.to_string(),
-                        })?;
-                    Some(reactor)
-                } else {
-                    None
-                };
-
-                let src = LocalSource::bind(
-                    cfg,
-                    ctx.exec_model,
                     #[cfg(windows)]
-                    iocp,
+                    let iocp = if ctx.exec_model == SinkExecModel::AsyncEventLoop {
+                        let reactor = ctx
+                            .registry
+                            .get_or_try_init_arc("anymount:local:iocp", IocpReactor::new)
+                            .map_err(|e| GraphError::RuntimeInit {
+                                node: ctx.node_id.to_string(),
+                                detail: e.to_string(),
+                            })?;
+                        Some(reactor)
+                    } else {
+                        None
+                    };
+
+                    let src = LocalSource::bind(
+                        cfg,
+                        ctx.exec_model,
+                        #[cfg(windows)]
+                        iocp,
+                    )
+                    .map_err(|e| GraphError::RuntimeInit {
+                        node: ctx.node_id.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                    Ok(Arc::new(src))
+                },
+            )
+            .describe_node(
+                NodeDescriptor::new(
+                    "local",
+                    "Local Directory",
+                    NodeCategory::Source,
+                    PortModel::None,
+                    "Read or write a folder on disk.",
                 )
-                .map_err(|e| GraphError::RuntimeInit {
-                    node: ctx.node_id.to_string(),
-                    detail: e.to_string(),
-                })?;
-                Ok(Arc::new(src))
-            },
-        );
+                .params(vec![
+                    ParamDescriptor::string("path", "Path")
+                        .required()
+                        .placeholder(r"D:\Data or /mnt/data")
+                        .description("Host directory path to expose as the VFS root."),
+                    ParamDescriptor::boolean("writable", "Allow writes", false)
+                        .description("Enable file/directory mutations on the host directory."),
+                    ParamDescriptor::boolean("block_symlinks", "Block symlinks", false)
+                        .description("Reject symlinks and NTFS junctions during traversal."),
+                ]),
+            );
     }
 }
 

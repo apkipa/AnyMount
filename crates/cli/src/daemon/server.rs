@@ -177,6 +177,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<DaemonState>) -> Resp
     // Core API routes
     match (method.clone(), path.as_str()) {
         (Method::GET, "/api/v1/health") => json_ok(&state.health().await),
+        (Method::GET, "/api/v1/schema") => json_ok(&state.schema()),
         (Method::POST, "/api/v1/shutdown") => {
             info!("Shutdown requested via control API");
             state.trigger_shutdown();
@@ -240,6 +241,10 @@ async fn handle_graph_route(
     match (method, sub) {
         (Method::GET, None) => match state.get_graph(&name).await {
             Ok(detail) => json_ok(&detail),
+            Err(e) => json_error(StatusCode::NOT_FOUND, &e),
+        },
+        (Method::GET, Some("stats")) => match state.graph_stats(&name).await {
+            Ok(stats) => json_ok(&stats),
             Err(e) => json_error(StatusCode::NOT_FOUND, &e),
         },
         (Method::PUT, None) => match read_json::<SaveGraphRequest>(req).await {

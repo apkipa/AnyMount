@@ -21,7 +21,10 @@ use std::process::ExitCode;
 ))]
 use anymount_core::CancelToken;
 use anymount_core::{IoCtx, SinkExecModel, VfsPath};
-use anymount_graph::{GraphRegistry, LogicalGraph, StatefulRegistry};
+use anymount_graph::{
+    GraphRegistry, LogicalGraph, NodeCategory, NodeDescriptor, ParamDescriptor, PortModel,
+    SinkDescriptor, StatefulRegistry,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::error;
 #[cfg(any(
@@ -54,6 +57,8 @@ Examples:
   anymount run graph.toml --save          Save into <home>/graphs/ and run in daemon
   anymount run graph.toml -f              Run in foreground until Ctrl+C (systemd / debug)
   anymount ps -a                          Show daemon status, graphs, and live mount points
+  anymount ps my-graph                    Inspect one graph's nodes, sinks, and live metrics
+  anymount schema [kind]                  List all registered nodes/sinks or inspect parameters
   anymount reload my-graph                Hot-reload graph (unchanged sinks stay mounted)
   anymount stop my-graph --sink webdav    Unmount a single sink inside a running graph
   anymount ui                             Open the embedded WebUI in your browser
@@ -161,12 +166,19 @@ enum Commands {
         config: Option<PathBuf>,
     },
 
-    /// Show daemon status, active graphs, and mounted sinks.
+    /// Show daemon status, active graphs, nodes, live metrics, and mounted sinks.
     #[command(visible_alias = "status")]
     Ps {
+        /// Inspect a single graph in full detail (nodes, sinks, and live runtime metrics).
+        name: Option<String>,
+
         /// Include stopped and failed graphs stored in <home>/graphs/.
         #[arg(short = 'a', long)]
         all: bool,
+
+        /// Expand per-node and per-sink live runtime metrics for every listed graph.
+        #[arg(short = 'd', long)]
+        detail: bool,
     },
 
     /// View or stream live daemon logs.
@@ -266,6 +278,12 @@ enum Commands {
 
     /// Offline: display build version, home directory mode, and enabled plugins/features.
     Info,
+
+    /// Offline: list registered node/sink types or inspect parameter schema for one kind.
+    Schema {
+        /// Specific node or sink kind to inspect (e.g. 'unpack', 'block_cache', 'webdav').
+        kind: Option<String>,
+    },
 }
 
 const DEFAULT_ADDR: &str = "127.0.0.1:17890";
@@ -354,8 +372,29 @@ async fn run_cli(cli: Cli, log_level: &str) -> Result<(), String> {
             println!("features : {}", compiled_features().join(", "));
             println!("nodes    : {}", factories.node_kinds().join(", "));
             println!("sinks    : {}", factories.sink_kinds().join(", "));
+            let archives = factories
+                .archive_formats()
+                .iter()
+                .map(|f| format!("{} ({})", f.id, f.default_suffixes.join(", ")))
+                .collect::<Vec<_>>();
+            println!(
+                "archives : {}",
+                if archives.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    archives.join(", ")
+                }
+            );
+            println!("hint     : run `anymount schema [kind]` to inspect node/sink parameters.");
             Ok(())
         }
+        Commands::Schema { kind } => match kind {
+            None => {
+                print_schema_overview(&factories);
+                Ok(())
+            }
+            Some(ref k) => print_kind_schema(&factories, k),
+        },
         Commands::Init {
             output,
             template,
@@ -631,7 +670,7 @@ async fn run_daemon_command(
             print_graph_summary(&summary);
             Ok(())
         }
-        Commands::Ps { all } => {
+        Commands::Ps { name, all, detail } => {
             let addr = parse_addr(addr_str)?;
             let client = daemon::client::DaemonClient::new(addr);
             let Some(h) = client.health().await else {
@@ -652,6 +691,13 @@ async fn run_daemon_command(
                 }
             );
             let graphs = client.list_graphs().await?;
+            if let Some(target) = name {
+                let Some(g) = graphs.into_iter().find(|g| g.name == target) else {
+                    return Err(format!("graph '{target}' not found in daemon"));
+                };
+                print_graph_detail(&g);
+                return Ok(());
+            }
             let shown: Vec<_> = graphs
                 .into_iter()
                 .filter(|g| all || g.status == "running" || g.status == "partial")
@@ -660,7 +706,17 @@ async fn run_daemon_command(
                 println!("No active graphs. (Use `anymount ps -a` to list stopped graphs.)");
                 return Ok(());
             }
-            println!("{:<18} {:<10} {:<10} SINKS", "GRAPH", "STATUS", "AUTOSTART");
+            if detail {
+                for g in &shown {
+                    println!();
+                    print_graph_detail(g);
+                }
+                return Ok(());
+            }
+            println!(
+                "{:<18} {:<10} {:<10} {:<6} SINKS",
+                "GRAPH", "STATUS", "AUTOSTART", "NODES"
+            );
             for g in shown {
                 let sinks_desc = if g.sinks.is_empty() {
                     "-".to_string()
@@ -675,10 +731,11 @@ async fn run_daemon_command(
                         .join(", ")
                 };
                 println!(
-                    "{:<18} {:<10} {:<10} {}",
+                    "{:<18} {:<10} {:<10} {:<6} {}",
                     g.name,
                     g.status,
                     if g.autostart { "yes" } else { "no" },
+                    g.node_count,
                     sinks_desc
                 );
                 if let Some(err) = g.error {
@@ -1052,5 +1109,323 @@ root = "merged"
 listen = "127.0.0.1:18080"
 "#
         }
+    }
+}
+
+fn print_schema_overview(factories: &GraphRegistry) {
+    let schema = factories.schema();
+    let sources: Vec<&NodeDescriptor> = schema
+        .nodes
+        .iter()
+        .filter(|n| n.category == NodeCategory::Source)
+        .collect();
+    let operators: Vec<&NodeDescriptor> = schema
+        .nodes
+        .iter()
+        .filter(|n| n.category == NodeCategory::Operator)
+        .collect();
+
+    println!("=== Sources ({}) ===", sources.len());
+    for n in sources {
+        println!(
+            "  {:<16} {:<18} {}",
+            n.kind, n.label, n.description
+        );
+    }
+
+    println!("\n=== Operators ({}) ===", operators.len());
+    for n in operators {
+        println!(
+            "  {:<16} {:<10} {:<18} {}",
+            n.kind,
+            n.port_model.as_str(),
+            n.label,
+            n.description
+        );
+    }
+
+    println!("\n=== Sinks ({}) ===", schema.sinks.len());
+    for s in &schema.sinks {
+        let plat = s.platform_only.as_deref().unwrap_or("all");
+        println!(
+            "  {:<16} {:<10} {:<24} {}",
+            s.kind, plat, s.label, s.description
+        );
+    }
+
+    if !schema.archive_formats.is_empty() {
+        println!("\n=== Archive Formats ({}) ===", schema.archive_formats.len());
+        for f in &schema.archive_formats {
+            println!("  {:<16} suffixes: {}", f.id, f.default_suffixes.join(", "));
+        }
+    }
+
+    println!("\nRun `anymount schema <kind>` for detailed parameter docs.");
+}
+
+fn print_kind_schema(factories: &GraphRegistry, kind: &str) -> Result<(), String> {
+    if let Some(node) = factories.node_descriptor(kind) {
+        print_node_descriptor(&node);
+        return Ok(());
+    }
+    if let Some(sink) = factories.sink_descriptor(kind) {
+        print_sink_descriptor(&sink);
+        return Ok(());
+    }
+    let mut known: Vec<&str> = factories.node_kinds();
+    known.extend(factories.sink_kinds());
+    Err(format!(
+        "unknown node or sink kind '{kind}' (registered: {})",
+        known.join(", ")
+    ))
+}
+
+fn print_node_descriptor(desc: &NodeDescriptor) {
+    println!("{} ({}) — {}", desc.kind, desc.category.as_str(), desc.label);
+    println!("  {}", desc.description);
+    println!("  wiring : {}", desc.port_model.wiring_syntax());
+    print_param_table(&desc.params);
+}
+
+fn print_sink_descriptor(desc: &SinkDescriptor) {
+    let plat = desc.platform_only.as_deref().unwrap_or("all");
+    println!(
+        "{} (sink, {}, platform: {}) — {}",
+        desc.kind, desc.exec_model, plat, desc.label
+    );
+    println!("  {}", desc.description);
+    println!("  wiring : {}", PortModel::Sink.wiring_syntax());
+    print_param_table(&desc.params);
+}
+
+fn print_param_table(params: &[ParamDescriptor]) {
+    if params.is_empty() {
+        println!("  params : (none)");
+        return;
+    }
+    println!("\n  {:<20} {:<12} {:<16} DETAILS", "PARAM", "TYPE", "DEFAULT / REQ");
+    for p in params {
+        let req_or_def = if p.required {
+            "required".to_string()
+        } else if let Some(ref d) = p.default {
+            d.to_string()
+        } else {
+            "optional".to_string()
+        };
+        let mut details = Vec::new();
+        if let Some(ref d) = p.description {
+            details.push(d.trim_end_matches('.').to_string());
+        } else {
+            details.push(p.label.clone());
+        }
+        if !p.options.is_empty() {
+            let vals: Vec<&str> = p.options.iter().map(|o| o.value.as_str()).collect();
+            details.push(format!("options: [{}]", vals.join(" | ")));
+        }
+        if let Some(ref ph) = p.placeholder
+            && p.default.is_none()
+        {
+            details.push(format!("e.g. {ph}"));
+        }
+        println!(
+            "  {:<20} {:<12} {:<16} {}",
+            p.key,
+            p.kind.as_str(),
+            req_or_def,
+            details.join("; ")
+        );
+    }
+}
+
+#[cfg(feature = "daemon")]
+fn print_graph_detail(g: &daemon::api::GraphSummaryDto) {
+    println!(
+        "=== Graph '{}'  status={}  autostart={} ===",
+        g.name,
+        g.status,
+        if g.autostart { "yes" } else { "no" }
+    );
+    if let Some(ref src) = g.source_path {
+        println!("  source: {src}");
+    }
+    if let Some(ref err) = g.error {
+        println!("  error : {err}");
+    }
+    println!("  Nodes ({}):", g.nodes.len());
+    for n in &g.nodes {
+        let mut tags = Vec::new();
+        if !n.mutability.is_empty() {
+            tags.push(n.mutability.as_str());
+        }
+        if !n.case_semantics.is_empty() {
+            tags.push(n.case_semantics.as_str());
+        }
+        let inputs_str = if n.inputs.is_empty() {
+            String::new()
+        } else {
+            format!("  inputs=[{}]", n.inputs.join(", "))
+        };
+        let excl_str = match &n.exclusive_owner {
+            Some(owner) => format!("  exclusive_owner={owner}"),
+            None => String::new(),
+        };
+        println!(
+            "    {:<16} type={:<14} [{}]{}{}",
+            n.id,
+            n.kind,
+            tags.join(", "),
+            inputs_str,
+            excl_str
+        );
+        if !n.metrics.is_empty() {
+            println!("      metrics: {}", format_metrics_inline(&n.metrics));
+        }
+    }
+    println!("  Sinks ({}):", g.sinks.len());
+    for s in &g.sinks {
+        let ep = s.endpoint.as_deref().unwrap_or("-");
+        println!(
+            "    {:<16} type={:<8} root={:<14} status={:<9} endpoint={}",
+            s.id, s.kind, s.root, s.status, ep
+        );
+        if !s.metrics.is_empty() {
+            println!("      metrics: {}", format_metrics_inline(&s.metrics));
+        }
+        if let Some(ref err) = s.error {
+            println!("      error  : {err}");
+        }
+    }
+}
+
+#[cfg(feature = "daemon")]
+fn format_metrics_inline(metrics: &[anymount_graph::NodeMetric]) -> String {
+    metrics
+        .iter()
+        .map(|m| format!("{}={}", m.label, m.format_value()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anymount_core::{IoCtx, VfsPath};
+
+    #[test]
+    fn every_registered_node_and_sink_has_complete_descriptor() {
+        let reg = default_registry();
+        let schema = reg.schema();
+
+        assert_eq!(schema.nodes.len(), reg.node_kinds().len());
+        assert_eq!(schema.sinks.len(), reg.sink_kinds().len());
+
+        for node in &schema.nodes {
+            assert_ne!(
+                node.description, "Custom registered VFS node.",
+                "node '{}' is missing an explicit NodeDescriptor",
+                node.kind
+            );
+            assert!(!node.label.is_empty());
+        }
+        for sink in &schema.sinks {
+            assert_ne!(
+                sink.description, "Custom registered mount sink.",
+                "sink '{}' is missing an explicit SinkDescriptor",
+                sink.kind
+            );
+            assert!(!sink.label.is_empty());
+        }
+        #[cfg(feature = "zip")]
+        assert!(schema.archive_formats.iter().any(|f| f.id == "zip"));
+    }
+
+    #[tokio::test]
+    async fn stateful_registry_exposes_live_node_metrics() {
+        let reg = default_registry();
+        let toml = r#"
+version = 1
+
+[nodes.mem]
+type = "memfs"
+quota = "1 MiB"
+
+[nodes.ov]
+type = "overlay"
+upper = "mem"
+
+[nodes.mc]
+type = "meta_cache"
+input = "ov"
+ttl = "10s"
+
+[nodes.bc]
+type = "block_cache"
+input = "mc"
+budget = "4 MiB"
+block_size = "4 KiB"
+"#;
+        let graph = LogicalGraph::from_toml_str(toml, &reg).unwrap();
+        let state_reg = StatefulRegistry::new();
+        let root = graph
+            .compile_node("bc", SinkExecModel::AsyncEventLoop, &reg, &state_reg)
+            .unwrap();
+
+        let ctx = IoCtx::default();
+        let p = VfsPath::parse_posix("/hello.txt").unwrap();
+        let (_, handle) = root
+            .open_mutable(
+                &ctx,
+                p.as_ref(),
+                anymount_core::CreateDisposition::CreateNew,
+                true,
+            )
+            .await
+            .unwrap();
+        handle
+            .write_slice(&ctx, anymount_core::WriteOffset::At(0), b"hello metrics!")
+            .await
+            .unwrap();
+        drop(handle);
+
+        // Trigger meta_cache + block_cache reads (miss then hit).
+        let _ = root.lookup(&ctx, p.as_ref()).await.unwrap();
+        let _ = root.lookup(&ctx, p.as_ref()).await.unwrap();
+        let (_, plan) = root.open_read(&ctx, p.as_ref()).await.unwrap();
+        let first = anymount_core::BlobExecutor::read_owned(&plan, &ctx, 0, 14)
+            .await
+            .unwrap();
+        let second = anymount_core::BlobExecutor::read_owned(&plan, &ctx, 0, 14)
+            .await
+            .unwrap();
+        assert_eq!(&first[..], b"hello metrics!");
+        assert_eq!(&second[..], b"hello metrics!");
+
+        let mem_metrics = state_reg.snapshot_metrics("mem");
+        assert!(mem_metrics.iter().any(|m| m.key == "used_bytes"
+            && m.value == anymount_graph::MetricValue::Int(14)));
+        assert!(mem_metrics.iter().any(|m| m.key == "files"
+            && m.value == anymount_graph::MetricValue::Int(1)));
+
+        let mc_metrics = state_reg.snapshot_metrics("mc");
+        assert!(mc_metrics.iter().any(|m| m.key == "hits"
+            && matches!(m.value, anymount_graph::MetricValue::Int(n) if n >= 1)));
+
+        let bc_metrics = state_reg.snapshot_metrics("bc");
+        assert!(bc_metrics.iter().any(|m| m.key == "hits"
+            && matches!(m.value, anymount_graph::MetricValue::Int(n) if n >= 1)));
+        assert!(bc_metrics.iter().any(|m| m.key == "hit_rate"));
+
+        let ov_metrics = state_reg.snapshot_metrics("ov");
+        assert!(ov_metrics.iter().any(|m| m.key == "whiteouts"));
+
+        // Clearing metrics index before recompile drops removed/type-changed nodes while keeping state intact.
+        state_reg.clear_metrics();
+        assert!(state_reg.snapshot_metrics("bc").is_empty());
+        let _ = graph
+            .compile_node("mem", SinkExecModel::AsyncEventLoop, &reg, &state_reg)
+            .unwrap();
+        assert!(state_reg.snapshot_metrics("bc").is_empty());
+        assert!(state_reg.snapshot_metrics("mem").iter().any(|m| m.key == "used_bytes"
+            && m.value == anymount_graph::MetricValue::Int(14)));
     }
 }

@@ -17,6 +17,7 @@
   import LogsDrawer from "$lib/components/LogsDrawer.svelte";
   import SettingsDialog, { type ThemePref } from "$lib/components/SettingsDialog.svelte";
   import { api, type GraphSummary, type HealthResponse, type LogEntry } from "$lib/api";
+  import { applyBackendSchema } from "$lib/schema";
   import { cn } from "$lib/utils";
 
   type Workspace = "canvas" | "commander";
@@ -42,8 +43,11 @@
     focusTarget: (graphName: string, nodeId: string, upstreamId: string | null) => void;
   } | null>(null);
 
+  let pageHidden = $state(typeof document !== "undefined" ? document.hidden : false);
   let eventSource: EventSource | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let bgSleepTimer: ReturnType<typeof setTimeout> | null = null;
+  const BG_SLEEP_GRACE_MS = 15_000;
 
   function applyTheme(pref: ThemePref) {
     theme = pref;
@@ -60,7 +64,12 @@
 
   async function refreshAll() {
     try {
-      const [h, list] = await Promise.all([api.health(), api.listGraphs()]);
+      const [h, list, schema] = await Promise.all([
+        api.health(),
+        api.listGraphs(),
+        api.schema(),
+      ]);
+      applyBackendSchema(schema);
       health = h;
       graphs = list;
       disconnected = false;
@@ -78,14 +87,32 @@
     }
   }
 
-  function connectSse() {
+  function clearTimers() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (bgSleepTimer) {
+      clearTimeout(bgSleepTimer);
+      bgSleepTimer = null;
+    }
+  }
+
+  function closeSse() {
     eventSource?.close();
+    eventSource = null;
+  }
+
+  function connectSse() {
+    if (document.hidden) return;
+    closeSse();
     const es = new EventSource("/api/v1/events");
     eventSource = es;
 
-    es.addEventListener("connected", () => {
+    es.addEventListener("connected", async () => {
       disconnected = false;
-      refreshAll();
+      await refreshAll();
+      await canvasRef?.syncExternalState();
     });
 
     es.addEventListener("state", async () => {
@@ -110,10 +137,49 @@
 
     es.onerror = () => {
       disconnected = true;
-      es.close();
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(connectSse, 2000);
+      closeSse();
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      // Pause reconnect loop while tab is hidden; visibilitychange resumes immediately.
+      if (!document.hidden) {
+        reconnectTimer = setTimeout(connectSse, 2000);
+      }
     };
+  }
+
+  function handleVisibilityChange() {
+    pageHidden = document.hidden;
+    if (pageHidden) {
+      // Stop disconnect retries immediately in background, and sleep SSE after a short grace window.
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (!bgSleepTimer && eventSource) {
+        bgSleepTimer = setTimeout(() => {
+          bgSleepTimer = null;
+          if (document.hidden) {
+            closeSse();
+          }
+        }, BG_SLEEP_GRACE_MS);
+      }
+    } else {
+      if (bgSleepTimer) {
+        clearTimeout(bgSleepTimer);
+        bgSleepTimer = null;
+      }
+      if (!eventSource) {
+        connectSse();
+        if (!logsPaused) {
+          api
+            .recentLogs(200)
+            .then((res) => (logs = res.entries))
+            .catch(() => {});
+        }
+      }
+    }
   }
 
   function handleOpenInCommander(
@@ -140,6 +206,7 @@
     systemDark = mq.matches;
     const onMq = (e: MediaQueryListEvent) => (systemDark = e.matches);
     mq.addEventListener("change", onMq);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     refreshAll();
     api
@@ -150,12 +217,13 @@
 
     return () => {
       mq.removeEventListener("change", onMq);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   });
 
   onDestroy(() => {
-    eventSource?.close();
-    if (reconnectTimer) clearTimeout(reconnectTimer);
+    clearTimers();
+    closeSse();
   });
   function handleGlobalKeyDown(e: KeyboardEvent) {
     if (settingsOpen) return;
@@ -293,7 +361,7 @@
           <CanvasWorkspace
             bind:this={canvasRef}
             bind:activeGraphName
-            active={workspace === "canvas"}
+            active={workspace === "canvas" && !pageHidden}
             {graphs}
             {health}
             dark={isDark}

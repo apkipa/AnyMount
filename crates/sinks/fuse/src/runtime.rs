@@ -22,6 +22,7 @@ fn current_uid_gid() -> (u32, u32) {
 
 pub struct RunningFuse {
     mountpoint: PathBuf,
+    read_only: bool,
     cancel: CancelToken,
     closed_signal: CancelToken,
     handle: Option<MountHandle>,
@@ -39,6 +40,10 @@ impl fmt::Debug for RunningFuse {
 impl RunningFuse {
     pub fn mount_point(&self) -> &Path {
         &self.mountpoint
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Returns `true` once the FUSE3 volume has been unmounted (internally or via external
@@ -140,6 +145,7 @@ impl FuseSink {
 
         Ok(RunningFuse {
             mountpoint: cfg.mountpoint,
+            read_only,
             cancel,
             closed_signal,
             handle: Some(handle),

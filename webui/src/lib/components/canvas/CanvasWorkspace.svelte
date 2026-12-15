@@ -53,7 +53,6 @@
     type NodePos,
   } from "$lib/api";
   import {
-    NODE_CATALOG,
     autoLayoutSubgraph,
     cloneDoc,
     collectGraphIssues,
@@ -62,6 +61,7 @@
     disconnectEdgeInScope,
     duplicateFlowItemsInScope,
     generateUniqueId,
+    getNodeCatalog,
     getNodeMeta,
     isKindAvailable,
     packNodesIntoSubgraph,
@@ -1191,7 +1191,7 @@
 
   const filteredPalette = $derived.by(() => {
     const q = nodeSearch.trim().toLowerCase();
-    return NODE_CATALOG.filter(
+    return getNodeCatalog().filter(
       (m) =>
         m.category !== "subgraph" &&
         (!activeSubgraphId || m.category !== "sink") &&
@@ -1200,6 +1200,14 @@
           m.kind.toLowerCase().includes(q) ||
           m.description.toLowerCase().includes(q)),
     );
+  });
+
+  const selectedNodeSummary = $derived.by(() => {
+    if (activeSubgraphId || !activeSummary || !activeDraft?.selectedFlowId) return null;
+    if (activeDraft.selectedFlowId.startsWith("sink:") || activeDraft.selectedFlowId.startsWith("sg:")) {
+      return null;
+    }
+    return activeSummary.nodes.find((n) => n.id === activeDraft.selectedFlowId) ?? null;
   });
 
   const nodeWritableMap = $derived.by(() => {
@@ -2116,9 +2124,12 @@
         {#if rightTab === "properties"}
           {#if hasInspectableSelection && activeDraft.doc && activeDraft.selectedFlowId}
             <InspectorPanel
+              active={active}
+              graphName={activeGraphName}
               doc={activeDraft.doc}
               subgraphId={activeSubgraphId}
               selectedFlowId={activeDraft.selectedFlowId}
+              nodeSummary={selectedNodeSummary}
               sinksRuntime={activeSummary?.sinks ?? []}
               exclusiveNodes={activeDraft.exclusiveNodes}
               {busy}

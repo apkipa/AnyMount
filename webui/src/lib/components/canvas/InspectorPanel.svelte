@@ -13,6 +13,7 @@
     Pin,
     Play,
     Plus,
+    RefreshCw,
     Square,
     Trash2,
     X,
@@ -23,9 +24,17 @@
   import Select from "$lib/components/ui/Select.svelte";
   import Badge from "$lib/components/ui/Badge.svelte";
   import NodeKindIcon from "$lib/components/NodeKindIcon.svelte";
-  import type { GraphDoc, SinkRuntime } from "$lib/api";
+  import {
+    api,
+    type GraphDoc,
+    type GraphNodeSummary,
+    type GraphStatsResponse,
+    type NodeMetric,
+    type SinkRuntime,
+  } from "$lib/api";
   import {
     cloneDoc,
+    formatMetricValue,
     generateUniqueId,
     getNodeInputs,
     getNodeMeta,
@@ -35,9 +44,12 @@
   import { cn, copyToClipboard } from "$lib/utils";
 
   interface Props {
+    active: boolean;
+    graphName: string;
     doc: GraphDoc;
     subgraphId: string | null;
     selectedFlowId: string;
+    nodeSummary: GraphNodeSummary | null;
     sinksRuntime: SinkRuntime[];
     exclusiveNodes: Record<string, string>;
     busy: boolean;
@@ -52,9 +64,12 @@
   }
 
   let {
+    active,
+    graphName,
     doc,
     subgraphId,
     selectedFlowId,
+    nodeSummary,
     sinksRuntime,
     exclusiveNodes,
     busy,
@@ -88,12 +103,68 @@
   const meta = $derived(
     nodeSpec ? getNodeMeta(nodeSpec.kind) : sinkSpec ? getNodeMeta(sinkSpec.kind) : null,
   );
+  let liveStats = $state<GraphStatsResponse | null>(null);
+  let refreshingStats = $state(false);
+  let statsReqSeq = 0;
+
   const sinkRt = $derived(
     isSink ? (sinksRuntime.find((s) => s.id === itemId) ?? null) : null,
   );
+  const liveNodeSummary = $derived(!isSink && !subgraphId ? nodeSummary : null);
+  const liveNodeMetrics = $derived.by(() => {
+    if (isSink || subgraphId) return [];
+    const fromStats = liveStats?.nodes.find((n) => n.id === itemId)?.metrics;
+    return fromStats ?? nodeSummary?.metrics ?? [];
+  });
+  const liveSinkMetrics = $derived.by(() => {
+    if (!isSink || sinkRt?.status !== "running") return [];
+    const fromStats = liveStats?.sinks.find((s) => s.id === itemId)?.metrics;
+    return fromStats ?? sinkRt?.metrics ?? [];
+  });
   const sinkConnected = $derived(
     Boolean(isSink && sinkSpec?.root && scopeNodes[sinkSpec.root]),
   );
+
+  async function refreshStats(targetGraph = graphName) {
+    if (!targetGraph || subgraphId) return;
+    const seq = ++statsReqSeq;
+    refreshingStats = true;
+    try {
+      const next = await api.graphStats(targetGraph);
+      if (seq === statsReqSeq) {
+        liveStats = next;
+      }
+    } catch {
+      // Ignore transient errors while graph is unsaved or daemon disconnected.
+    } finally {
+      if (seq === statsReqSeq) {
+        refreshingStats = false;
+      }
+    }
+  }
+
+  // Only poll/fetch lightweight `/stats` when inspecting a running sink or stateful node.
+  const hasLiveTelemetry = $derived(
+    !subgraphId &&
+      Boolean(graphName) &&
+      (isSink ? sinkRt?.status === "running" : (nodeSummary?.metrics?.length ?? 0) > 0),
+  );
+
+  $effect(() => {
+    const g = graphName;
+    const _sel = selectedFlowId;
+    const enabled = active && hasLiveTelemetry;
+    statsReqSeq += 1;
+    refreshingStats = false;
+    liveStats = null;
+    if (!enabled) return;
+    refreshStats(g);
+    const id = setInterval(() => refreshStats(g), 3000);
+    return () => {
+      statsReqSeq += 1;
+      clearInterval(id);
+    };
+  });
 
   let renameDraft = $state("");
   let copiedEp = $state(false);
@@ -358,6 +429,30 @@
   });
 </script>
 
+{#snippet refreshStatsBtn()}
+  <button
+    type="button"
+    onclick={() => refreshStats()}
+    title="Refresh live metrics"
+    class="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+  >
+    <RefreshCw class={cn("h-3 w-3", refreshingStats && "animate-spin")} />
+  </button>
+{/snippet}
+
+{#snippet metricsGrid(items: NodeMetric[])}
+  <div class="grid grid-cols-2 gap-1.5">
+    {#each items as m (m.key)}
+      <div class="rounded border border-border/70 bg-muted/35 px-2 py-1" title={m.label}>
+        <div class="truncate text-[10px] text-muted-foreground">{m.label}</div>
+        <div class="truncate font-mono text-[11px] font-medium text-foreground">
+          {formatMetricValue(m)}
+        </div>
+      </div>
+    {/each}
+  </div>
+{/snippet}
+
 {#if meta && (nodeSpec || sinkSpec)}
   <div class="flex min-h-0 flex-1 flex-col">
     <!-- Header -->
@@ -442,19 +537,24 @@
       <!-- Live Mount Control Card (Sinks only) -->
       {#if isSink}
         <div class="space-y-2 rounded-lg border border-border bg-background/70 p-2.5">
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-2">
             <span class="text-[11px] font-medium text-muted-foreground">Mount Status</span>
-            <Badge
-              variant={sinkRt?.status === "running"
-                ? "success"
-                : sinkRt?.status === "failed"
-                  ? "destructive"
-                  : sinkRt?.status === "unmounted"
-                    ? "warning"
-                    : "secondary"}
-            >
-              {sinkRt?.status ?? "stopped"}
-            </Badge>
+            <div class="flex items-center gap-1">
+              {#if sinkRt?.status === "running"}
+                {@render refreshStatsBtn()}
+              {/if}
+              <Badge
+                variant={sinkRt?.status === "running"
+                  ? "success"
+                  : sinkRt?.status === "failed"
+                    ? "destructive"
+                    : sinkRt?.status === "unmounted"
+                      ? "warning"
+                      : "secondary"}
+              >
+                {sinkRt?.status ?? "stopped"}
+              </Badge>
+            </div>
           </div>
           {#if sinkRt?.endpoint}
             <div class="flex items-center gap-1.5">
@@ -480,6 +580,9 @@
                 </a>
               {/if}
             </div>
+          {/if}
+          {#if liveSinkMetrics.length > 0}
+            <div class="pt-0.5">{@render metricsGrid(liveSinkMetrics)}</div>
           {/if}
           {#if sinkRt?.error}
             <p class="text-[11px] text-destructive">{sinkRt.error}</p>
@@ -513,6 +616,39 @@
             <p class="text-[10.5px] text-muted-foreground">
               Connect a VFS node below or drag a wire into this mount before starting.
             </p>
+          {/if}
+        </div>
+      {/if}
+
+      <!-- Live Runtime Capabilities & Metrics Card (Root VFS Nodes) -->
+      {#if !isSink && !subgraphId && (liveNodeSummary?.mutability || liveNodeMetrics.length > 0)}
+        <div class="space-y-2 rounded-lg border border-border bg-background/70 p-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-medium text-muted-foreground">Runtime</span>
+            <div class="flex items-center gap-1">
+              {#if liveNodeSummary?.mutability}
+                <Badge
+                  variant={liveNodeSummary.mutability === "ReadWrite"
+                    ? "success"
+                    : liveNodeSummary.mutability === "Partial"
+                      ? "warning"
+                      : "secondary"}
+                >
+                  {liveNodeSummary.mutability}
+                </Badge>
+              {/if}
+              {#if liveNodeSummary?.case_semantics}
+                <Badge variant="outline" class="font-mono text-[10px]">
+                  {liveNodeSummary.case_semantics === "CaseInsensitive" ? "CI" : "CS"}
+                </Badge>
+              {/if}
+              {#if liveNodeMetrics.length > 0}
+                {@render refreshStatsBtn()}
+              {/if}
+            </div>
+          </div>
+          {#if liveNodeMetrics.length > 0}
+            {@render metricsGrid(liveNodeMetrics)}
           {/if}
         </div>
       {/if}

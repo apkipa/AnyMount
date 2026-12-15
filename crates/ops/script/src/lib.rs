@@ -183,8 +183,13 @@ impl ArchiveFormat for ScriptFormat {
 mod graph_binding {
     use std::path::PathBuf;
 
-    use anymount_archive::{ArchivePool, DEFAULT_TOC_BUDGET, UnpackNode};
-    use anymount_graph::{GraphError, GraphRegistry, NodeWiring, parse_byte_size, scope_tag_for};
+    use anymount_archive::{
+        ArchivePool, DEFAULT_TOC_BUDGET, UnpackNode, duplicate_entry_param_descriptor,
+    };
+    use anymount_graph::{
+        GraphError, GraphRegistry, NodeCategory, NodeDescriptor, NodeWiring, ParamDescriptor,
+        PortModel, parse_byte_size, scope_tag_for,
+    };
     use serde::Deserialize;
 
     use super::*;
@@ -210,64 +215,94 @@ mod graph_binding {
 
     /// Register the `"unpack_script"` (QuickBMS-model Rhai) operator factory into `registry`.
     pub fn register(registry: &mut GraphRegistry) {
-        registry.register_parsed_node(
-            "unpack_script",
-            |id, p: UnpackScriptParams| {
-                if p.suffix.is_empty() {
-                    return Err(GraphError::invalid_param(
-                        id,
-                        "unpack_script.suffix must not be empty",
-                    ));
-                }
-                let budget = match p.toc_budget.as_deref() {
-                    Some(s) => {
-                        parse_byte_size(s).map_err(|d| GraphError::invalid_param(id, d))? as usize
-                    }
-                    None => DEFAULT_TOC_BUDGET,
-                };
-                let src = match (&p.script, &p.script_file) {
-                    (Some(s), None) => s.clone(),
-                    (None, Some(path)) => std::fs::read_to_string(path).map_err(|e| {
-                        GraphError::invalid_param(
-                            id,
-                            format!("failed to read script_file '{}': {e}", path.display()),
-                        )
-                    })?,
-                    (Some(_), Some(_)) => {
+        registry
+            .register_parsed_node(
+                "unpack_script",
+                |id, p: UnpackScriptParams| {
+                    if p.suffix.is_empty() {
                         return Err(GraphError::invalid_param(
                             id,
-                            "unpack_script accepts either 'script' or 'script_file', not both",
+                            "unpack_script.suffix must not be empty",
                         ));
                     }
-                    (None, None) => {
-                        return Err(GraphError::invalid_param(
-                            id,
-                            "unpack_script requires either 'script' (inline) or 'script_file'",
-                        ));
-                    }
-                };
-                let format = ScriptFormat::try_new("script", &p.suffix, &src)
-                    .map_err(|e| GraphError::invalid_param(id, e.to_string()))?
-                    .with_max_ops(p.max_ops.unwrap_or(DEFAULT_MAX_SCRIPT_OPS));
-                let wiring = NodeWiring::single(&p.input);
-                Ok((wiring, (p, format, budget)))
-            },
-            |ctx, (p, format, budget)| {
-                let toc_pool = ctx
-                    .registry
-                    .get_or_init_arc(ctx.node_id, || ArchivePool::new(budget, 0));
-                let node = UnpackNode::new(
-                    ctx.input(&p.input)?,
-                    vec![Arc::new(format) as Arc<dyn ArchiveFormat>],
-                    toc_pool,
-                    scope_tag_for(ctx.node_id),
+                    let budget = match p.toc_budget.as_deref() {
+                        Some(s) => {
+                            parse_byte_size(s).map_err(|d| GraphError::invalid_param(id, d))?
+                                as usize
+                        }
+                        None => DEFAULT_TOC_BUDGET,
+                    };
+                    let src = match (&p.script, &p.script_file) {
+                        (Some(s), None) => s.clone(),
+                        (None, Some(path)) => std::fs::read_to_string(path).map_err(|e| {
+                            GraphError::invalid_param(
+                                id,
+                                format!("failed to read script_file '{}': {e}", path.display()),
+                            )
+                        })?,
+                        (Some(_), Some(_)) => {
+                            return Err(GraphError::invalid_param(
+                                id,
+                                "unpack_script accepts either 'script' or 'script_file', not both",
+                            ));
+                        }
+                        (None, None) => {
+                            return Err(GraphError::invalid_param(
+                                id,
+                                "unpack_script requires either 'script' (inline) or 'script_file'",
+                            ));
+                        }
+                    };
+                    let format = ScriptFormat::try_new("script", &p.suffix, &src)
+                        .map_err(|e| GraphError::invalid_param(id, e.to_string()))?
+                        .with_max_ops(p.max_ops.unwrap_or(DEFAULT_MAX_SCRIPT_OPS));
+                    let wiring = NodeWiring::single(&p.input);
+                    Ok((wiring, (p, format, budget)))
+                },
+                |ctx, (p, format, budget)| {
+                    let toc_pool = ctx
+                        .registry
+                        .get_or_init_observable(ctx.node_id, || ArchivePool::new(budget, 0));
+                    let node = UnpackNode::new(
+                        ctx.input(&p.input)?,
+                        vec![Arc::new(format) as Arc<dyn ArchiveFormat>],
+                        toc_pool,
+                        scope_tag_for(ctx.node_id),
+                    )
+                    .with_suffixes([p.suffix])
+                    .with_match_case(p.match_case)
+                    .with_duplicate_policy(p.duplicate_entry);
+                    Ok(Arc::new(node))
+                },
+            )
+            .describe_node(
+                NodeDescriptor::new(
+                    "unpack_script",
+                    "Script Unpack",
+                    NodeCategory::Operator,
+                    PortModel::Single,
+                    "Unpack custom archive containers via a sandboxed Rhai TOC script.",
                 )
-                .with_suffixes([p.suffix])
-                .with_match_case(p.match_case)
-                .with_duplicate_policy(p.duplicate_entry);
-                Ok(Arc::new(node))
-            },
-        );
+                .params(vec![
+                    ParamDescriptor::string("suffix", "Target suffix")
+                        .required()
+                        .placeholder(".pak"),
+                    ParamDescriptor::code("script", "Inline script")
+                        .placeholder("// Rhai TOC extractor script")
+                        .description("Provide either inline 'script' or 'script_file'."),
+                    ParamDescriptor::string("script_file", "Script file path")
+                        .placeholder("scripts/unpack.rhai")
+                        .description("Path to a .rhai file (mutually exclusive with inline script)."),
+                    ParamDescriptor::boolean("match_case", "Case-sensitive suffix", false),
+                    ParamDescriptor::byte_size("toc_budget", "TOC budget")
+                        .default_str("64 MiB")
+                        .placeholder("64 MiB"),
+                    ParamDescriptor::integer("max_ops", "Max operations")
+                        .default_int(DEFAULT_MAX_SCRIPT_OPS as i64)
+                        .placeholder("5000000"),
+                    duplicate_entry_param_descriptor(),
+                ]),
+            );
     }
 }
 

@@ -177,6 +177,45 @@ impl RunningSink {
         }
     }
 
+    /// Snapshots live runtime metrics for this mounted sink.
+    #[cfg(feature = "daemon")]
+    pub fn metrics(&self) -> Vec<anymount_graph::NodeMetric> {
+        use anymount_graph::NodeMetric;
+        match *self {
+            #[cfg(feature = "webdav")]
+            Self::WebDav(ref srv) => {
+                let s = srv.stats();
+                vec![
+                    NodeMetric::count("requests", "Requests", s.requests),
+                    NodeMetric::count("errors", "Errors", s.errors),
+                    NodeMetric::count("active_requests", "In flight", s.active_requests as u64),
+                    NodeMetric::bool("read_only", "Read-only", s.readonly),
+                ]
+            }
+            #[cfg(all(windows, feature = "dokany"))]
+            Self::Dokany(ref drv) => {
+                let mut out = vec![
+                    NodeMetric::bool("read_only", "Read-only", drv.is_read_only()),
+                    NodeMetric::bool("case_sensitive", "Case-sensitive", drv.is_case_sensitive()),
+                    NodeMetric::text("volume_label", "Volume label", drv.volume_label()),
+                ];
+                let reclaimed = drv.reclaimed_handle_count();
+                if reclaimed > 0 {
+                    out.push(NodeMetric::count(
+                        "reclaimed_handles",
+                        "Reclaimed handles",
+                        reclaimed as u64,
+                    ));
+                }
+                out
+            }
+            #[cfg(all(target_os = "linux", feature = "fuse"))]
+            Self::Fuse(ref mnt) => vec![NodeMetric::bool("read_only", "Read-only", mnt.is_read_only())],
+            #[allow(unreachable_patterns)]
+            _ => Vec::new(),
+        }
+    }
+
     pub async fn shutdown(self) {
         match self {
             #[cfg(feature = "webdav")]
