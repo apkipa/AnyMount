@@ -54,7 +54,7 @@ async fn read_all(node: &dyn FsNode, ctx: &IoCtx, path: &str) -> Vec<u8> {
         .await
         .expect("read_owned");
     assert_eq!(data.len(), size);
-    data
+    data.to_vec()
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn solid_lzma2_7z_unpack_caches_siblings_and_supports_random_slices() {
         // Partial mid-file slice & backward read hit DecodedEntryCache with 0 extra stream opens.
         let (_, plan) = unpack.open_read(&ctx, p("pack.7z/c.txt")).await.unwrap();
         let mid = BlobExecutor::read_owned(&plan, &ctx, 6, 5).await.unwrap();
-        assert_eq!(mid, b"final");
+        assert_eq!(&mid[..], b"final");
         assert_eq!(read_all(&unpack, &ctx, "pack.7z/docs/a.txt").await, payload_a);
         assert_eq!(pool.stream_open_count(), 1);
 

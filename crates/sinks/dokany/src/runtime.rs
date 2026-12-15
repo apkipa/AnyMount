@@ -617,13 +617,13 @@ pub(crate) fn map_vfs_err(err: &VfsError) -> NTSTATUS {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anymount_core::{IoCtx, LogicalRange, RangeLen, SyncBlobLeaf};
+    use anymount_core::{IoCtx, LogicalRange, RangeLen, SyncBlobReader};
 
     struct DropCountingLeaf {
         drops: Arc<AtomicUsize>,
     }
 
-    impl SyncBlobLeaf for DropCountingLeaf {
+    impl SyncBlobReader for DropCountingLeaf {
         fn read_at(&self, _ctx: &IoCtx, _offset: u64, _dst: &mut [u8]) -> VfsResult<usize> {
             Ok(0)
         }
@@ -644,7 +644,7 @@ mod tests {
             let leaf = Arc::new(DropCountingLeaf {
                 drops: Arc::clone(&drops),
             });
-            let plan = BlobPlan::from_sync_leaf(
+            let plan = BlobPlan::from_sync_reader(
                 leaf,
                 LogicalRange {
                     base_offset: 0,

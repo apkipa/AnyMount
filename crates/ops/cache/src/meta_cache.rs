@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anymount_core::{
-    BasicAttrPatch, BlobPlan, Capabilities, CreateDisposition, DeleteKind, FsNode, IoCtx,
+    BasicAttrPatch, BlobPlan, Bytes, Capabilities, CreateDisposition, DeleteKind, FsNode, IoCtx,
     MaybeAsync, MutableBlobHandle, NodeMeta, ReadIntoOut, VfsError, VfsErrorKind, VfsPath,
     VfsPathRef, VfsResult, VolumeSpace, WriteOffset,
 };
@@ -191,7 +191,12 @@ impl MutableBlobHandle for MetaInvalidatingHandle {
         self.inner.read_into(ctx, offset, dst)
     }
 
-    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+    fn read_owned(
+        &self,
+        ctx: &IoCtx,
+        offset: u64,
+        len: usize,
+    ) -> MaybeAsync<VfsResult<anymount_core::Bytes>> {
         self.inner.read_owned(ctx, offset, len)
     }
 
@@ -215,7 +220,7 @@ impl MutableBlobHandle for MetaInvalidatingHandle {
         &self,
         ctx: &IoCtx,
         offset: WriteOffset,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> MaybeAsync<VfsResult<usize>> {
         let state = Arc::clone(&self.state);
         let path = self.path.clone();

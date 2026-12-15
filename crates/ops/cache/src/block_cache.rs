@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anymount_core::{
-    AsyncBlobLeaf, BasicAttrPatch, BlobExecutor, BlobFingerprint, BlobPlan, Capabilities,
+    BasicAttrPatch, BlobExecutor, BlobFingerprint, BlobPlan, BlobReader, Bytes, Capabilities,
     CreateDisposition, DeleteKind, FsNode, IoCtx, LogicalRange, MaybeAsync, MutableBlobHandle,
     NodeKey, NodeMeta, ReadIntoOut, VfsError, VfsErrorKind, VfsPathRef, VfsResult, VolumeSpace,
     WriteOffset,
@@ -31,7 +31,7 @@ type BlockKey = (BlobFingerprint, u64);
 pub struct BlockCachePool {
     budget_bytes: usize,
     block_size: usize,
-    cache: Cache<BlockKey, Arc<Vec<u8>>>,
+    cache: Cache<BlockKey, Bytes>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -57,7 +57,7 @@ impl BlockCachePool {
         }
         let cache = Cache::builder()
             .max_capacity(budget_bytes as u64)
-            .weigher(|_key: &BlockKey, value: &Arc<Vec<u8>>| value.len().min(u32::MAX as usize) as u32)
+            .weigher(|_key: &BlockKey, value: &Bytes| value.len().min(u32::MAX as usize) as u32)
             .support_invalidation_closures()
             .build();
         Ok(Arc::new(Self {
@@ -81,7 +81,7 @@ impl BlockCachePool {
         self.misses.load(Ordering::Relaxed)
     }
 
-    fn get(&self, key: BlockKey) -> Option<Arc<Vec<u8>>> {
+    fn get(&self, key: BlockKey) -> Option<Bytes> {
         let hit = self.cache.get(&key)?;
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(hit)
@@ -91,17 +91,44 @@ impl BlockCachePool {
         self.misses.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Moves `data` into `Arc<Vec<u8>>` without copying the payload buffer (shrinking only
+    /// Moves `data` into [`Bytes`] without copying the payload buffer (shrinking only
     /// significantly oversized short tail blocks) and inserts it when within budget.
-    fn insert_owned(&self, key: BlockKey, mut data: Vec<u8>) -> Arc<Vec<u8>> {
+    fn insert_owned(&self, key: BlockKey, mut data: Vec<u8>) -> Bytes {
         if data.capacity() > data.len().saturating_add(4096) {
             data.shrink_to_fit();
         }
-        let arc_block = Arc::new(data);
-        if self.budget_bytes > 0 && arc_block.len() <= self.budget_bytes {
-            self.cache.insert(key, Arc::clone(&arc_block));
+        self.insert_detached(key, Bytes::from(data))
+    }
+
+    /// Inserts `block` into the pool after ensuring its retained heap allocation matches
+    /// `block.len()` so Moka's weigher accurately tracks RSS:
+    /// - Uniquely-owned `Bytes` with tight capacity (`<= len + 4096`) is stored zero-copy.
+    /// - Oversized short tail blocks (e.g. a small EOF tail truncated from a 256 KiB read
+    ///   buffer) and shared parent slices (e.g. a 64 KiB slice of a large `Memory` or
+    ///   `DecodedEntryCache` buffer) are detached once on miss so they never pin oversized
+    ///   backing memory beyond the cache budget.
+    fn insert_bytes(&self, key: BlockKey, block: Bytes) -> Bytes {
+        if self.budget_bytes == 0 || block.len() > self.budget_bytes {
+            return block;
         }
-        arc_block
+        let detached = match block.try_into_mut() {
+            Ok(bm) => {
+                if bm.capacity() > bm.len().saturating_add(4096) {
+                    Bytes::copy_from_slice(&bm)
+                } else {
+                    bm.freeze()
+                }
+            }
+            Err(shared) => Bytes::copy_from_slice(&shared),
+        };
+        self.insert_detached(key, detached)
+    }
+
+    fn insert_detached(&self, key: BlockKey, block: Bytes) -> Bytes {
+        if self.budget_bytes > 0 && block.len() <= self.budget_bytes {
+            self.cache.insert(key, block.clone());
+        }
+        block
     }
 
     /// Evicts all cached blocks belonging to `node_key` (write-through coherence).
@@ -118,12 +145,11 @@ impl BlockCachePool {
     }
 }
 
-/// `AsyncBlobLeaf` adapter backed by `BlockCachePool`:
-/// - Cache HITs return `MaybeAsync::Ready` with zero async boxing (fast in both Dokany and WebDAV).
-/// - Cache MISSes against sync upstreams (e.g. `NtSyncLeaf` or `DeflateZipTransform` over `NtSyncLeaf`)
-///   also populate the pool and complete synchronously (`MaybeAsync::Ready`).
-/// - Cache MISSes against async upstreams (`NtIocpLeaf` / WebDAV) await asynchronously without blocking.
-struct CachedBlobLeaf {
+/// `BlobReader` barrier backed by `BlockCachePool`:
+/// - Cache HITs return `MaybeAsync::Ready` / `ReadIntoOut::Filled` with zero async boxing.
+/// - Cache MISSes against sync upstreams populate the pool and complete inline.
+/// - Cache MISSes against async upstreams (`NtIocp` / WebDAV) await asynchronously without blocking.
+struct CachedBlobReader {
     pool: Arc<BlockCachePool>,
     fp: BlobFingerprint,
     upstream: BlobPlan,
@@ -197,20 +223,20 @@ impl BlockReadCursor {
         Ok(None)
     }
 
-    fn apply_fetched(&mut self, pool: &BlockCachePool, miss: BlockMiss, fetched: Vec<u8>) -> bool {
-        let arc_block = pool.insert_owned(miss.key, fetched);
-        self.consume_block(&arc_block, miss.in_blk, miss.want)
+    fn apply_fetched(&mut self, pool: &BlockCachePool, miss: BlockMiss, fetched: Bytes) -> bool {
+        let block = pool.insert_bytes(miss.key, fetched);
+        self.consume_block(&block, miss.in_blk, miss.want)
     }
 }
 
-impl CachedBlobLeaf {
+impl CachedBlobReader {
     fn resume_async(
         &self,
         ctx: &IoCtx,
         mut cursor: BlockReadCursor,
         miss: BlockMiss,
-        first_fut: anymount_core::BoxFuture<'static, VfsResult<Vec<u8>>>,
-    ) -> anymount_core::BoxFuture<'static, VfsResult<Vec<u8>>> {
+        first_fut: anymount_core::BoxFuture<'static, VfsResult<Bytes>>,
+    ) -> anymount_core::BoxFuture<'static, VfsResult<Bytes>> {
         let pool = Arc::clone(&self.pool);
         let fp = self.fp;
         let upstream = self.upstream.clone();
@@ -219,7 +245,7 @@ impl CachedBlobLeaf {
         Box::pin(async move {
             let first = first_fut.await?;
             if !cursor.apply_fetched(&pool, miss, first) {
-                return Ok(cursor.out);
+                return Ok(Bytes::from(cursor.out));
             }
             while let Some(next) = cursor.advance_cached(&ctx, &pool, fp)? {
                 let fetched =
@@ -228,25 +254,59 @@ impl CachedBlobLeaf {
                     break;
                 }
             }
-            Ok(cursor.out)
+            Ok(Bytes::from(cursor.out))
         })
     }
 }
 
-impl AsyncBlobLeaf for CachedBlobLeaf {
-    fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+impl BlobReader for CachedBlobReader {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
         if len == 0 {
-            return MaybeAsync::ready(Ok(Vec::new()));
+            return MaybeAsync::ready(Ok(Bytes::new()));
+        }
+
+        // Zero-copy fast path: single-block read (covers virtually all 4 KiB..block_size hits
+        // and aligned misses) slices straight out of cached `Bytes` with 0 heap allocs & 0 copies!
+        let bs = self.block_size as u64;
+        let blk_idx = offset / bs;
+        let in_blk = (offset % bs) as usize;
+        if in_blk.saturating_add(len) <= self.block_size {
+            let key = (self.fp, blk_idx);
+            if let Some(block) = self.pool.get(key) {
+                if in_blk >= block.len() {
+                    return MaybeAsync::ready(Ok(Bytes::new()));
+                }
+                let end = (in_blk + len).min(block.len());
+                return MaybeAsync::ready(Ok(block.slice(in_blk..end)));
+            }
+            self.pool.record_miss();
+            let blk_off = blk_idx * bs;
+            let pool = Arc::clone(&self.pool);
+            let slice_block = move |fetched: Bytes| -> Bytes {
+                let block = pool.insert_bytes(key, fetched);
+                if in_blk >= block.len() {
+                    Bytes::new()
+                } else {
+                    block.slice(in_blk..(in_blk + len).min(block.len()))
+                }
+            };
+            return match BlobExecutor::read_owned(&self.upstream, ctx, blk_off, self.block_size)
+                .try_into_ready()
+            {
+                Ok(Ok(fetched)) => MaybeAsync::ready(Ok(slice_block(fetched))),
+                Ok(Err(e)) => MaybeAsync::ready(Err(e)),
+                Err(fut) => MaybeAsync::pending(async move { Ok(slice_block(fut.await?)) }),
+            };
         }
 
         let mut cursor = BlockReadCursor::new(offset, len, self.block_size);
         loop {
             let miss = match cursor.advance_cached(ctx, &self.pool, self.fp) {
                 Ok(Some(miss)) => miss,
-                Ok(None) => return MaybeAsync::ready(Ok(cursor.out)),
+                Ok(None) => return MaybeAsync::ready(Ok(Bytes::from(cursor.out))),
                 Err(e) => return MaybeAsync::ready(Err(e)),
             };
             match BlobExecutor::read_owned(&self.upstream, ctx, miss.blk_off, self.block_size)
@@ -254,7 +314,7 @@ impl AsyncBlobLeaf for CachedBlobLeaf {
             {
                 Ok(Ok(fetched)) => {
                     if !cursor.apply_fetched(&self.pool, miss, fetched) {
-                        return MaybeAsync::ready(Ok(cursor.out));
+                        return MaybeAsync::ready(Ok(Bytes::from(cursor.out)));
                     }
                 }
                 Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
@@ -344,7 +404,7 @@ impl MutableBlobHandle for InvalidatingMutableHandle {
         self.inner.read_into(ctx, offset, dst)
     }
 
-    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         self.inner.read_owned(ctx, offset, len)
     }
 
@@ -368,7 +428,7 @@ impl MutableBlobHandle for InvalidatingMutableHandle {
         &self,
         ctx: &IoCtx,
         offset: WriteOffset,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> MaybeAsync<VfsResult<usize>> {
         let pool = Arc::clone(&self.pool);
         let key = self.node_key;
@@ -462,13 +522,13 @@ impl FsNode for BlockCacheNode {
             res.map(|(meta, plan)| {
                 let wrapped = if let Some(fp) = meta.blob_fingerprint() {
                     let block_size = pool.block_size();
-                    let leaf = CachedBlobLeaf {
+                    let reader = CachedBlobReader {
                         pool,
                         fp,
                         upstream: plan,
                         block_size,
                     };
-                    BlobPlan::from_async_leaf(Arc::new(leaf), LogicalRange::FULL_LIVE)
+                    BlobPlan::from_reader(Arc::new(reader), LogicalRange::FULL_LIVE)
                 } else {
                     plan
                 };

@@ -12,7 +12,6 @@ use anymount_core::{
     IoCtx, MutableBlobHandle, NodeKey, NodeKind, NodeMeta, Timestamp, VfsError, VfsErrorKind,
     VfsPath, WriteOffset,
 };
-use bytes::Bytes;
 use fuse3::raw::prelude::*;
 use fuse3::{Errno, Inode};
 use futures_lite::stream::{self, Stream};
@@ -839,9 +838,7 @@ impl Filesystem for FuseRawFs {
                     .map_err(map_vfs_err)?
             }
         };
-        Ok(ReplyData {
-            data: Bytes::from(data),
-        })
+        Ok(ReplyData { data })
     }
 
     async fn write(
@@ -869,7 +866,7 @@ impl Filesystem for FuseRawFs {
             WriteOffset::At(offset)
         };
         let n = handle
-            .write_owned(&ctx, woff, data.to_vec())
+            .write_slice(&ctx, woff, data)
             .await
             .map_err(map_vfs_err)?;
         Ok(ReplyWrite {

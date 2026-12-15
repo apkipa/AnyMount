@@ -63,6 +63,11 @@ name = "gather_transform_eval"
 harness = false
 required-features = ["cache"]
 
+[[bench]]
+name = "read_owned_eval"
+harness = false
+required-features = ["cache"]
+
 [lints.rust]
 missing_debug_implementations = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }

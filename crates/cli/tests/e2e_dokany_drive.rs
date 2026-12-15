@@ -456,7 +456,7 @@ async fn live_dokany_concurrent_auto_mounts_and_unmount_with_open_handle_reclaim
     use std::sync::atomic::AtomicUsize;
     use anymount_core::{
         BlobExecutor, BlobPlan, Capabilities, CreateDisposition, FsNode, IoCtx, LogicalRange,
-        MaybeAsync, NodeMeta, ReadIntoOut, SyncBlobLeaf, VfsPathRef, VfsResult, WriteOffset,
+        MaybeAsync, NodeMeta, ReadIntoOut, SyncBlobReader, VfsPathRef, VfsResult, WriteOffset,
     };
     use anymount_sink_dokany::DokanyConfig;
     use anymount_source_memfs::MemFs;
@@ -473,7 +473,7 @@ async fn live_dokany_concurrent_auto_mounts_and_unmount_with_open_handle_reclaim
         }
     }
 
-    impl SyncBlobLeaf for LiveTrackingLeaf {
+    impl SyncBlobReader for LiveTrackingLeaf {
         fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
             match BlobExecutor::read_into(&self.inner, ctx, offset, dst)? {
                 ReadIntoOut::Filled(n) => Ok(n),
@@ -528,7 +528,7 @@ async fn live_dokany_concurrent_auto_mounts_and_unmount_with_open_handle_reclaim
                         base_offset: 0,
                         len: plan.range().len,
                     };
-                    let tracked = BlobPlan::from_sync_leaf(
+                    let tracked = BlobPlan::from_sync_reader(
                         Arc::new(LiveTrackingLeaf::new(plan, live)),
                         range,
                     );

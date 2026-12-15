@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 
 use anymount_core::{
-    AsyncBlobLeaf, BasicAttrPatch, IoCtx, MaybeAsync, SyncBlobLeaf, Timestamp, Timestamps,
+    BasicAttrPatch, BlobReader, Bytes, IoCtx, MaybeAsync, SyncBlobReader, Timestamp, Timestamps,
     VfsError, VfsErrorKind, VfsPathRef, VfsResult, WriteOffset,
 };
 use parking_lot::Mutex;
@@ -846,7 +846,7 @@ impl NtSyncLeaf {
     }
 }
 
-impl SyncBlobLeaf for NtSyncLeaf {
+impl SyncBlobReader for NtSyncLeaf {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
         ctx.cancel.check()?;
         if dst.is_empty() {
@@ -978,12 +978,41 @@ impl Drop for IocpReactor {
     }
 }
 
+/// Buffer pinned inside [`InFlightNtOp`] until the NT kernel finishes IOCP I/O.
+enum NtIoBuf {
+    Read(Vec<u8>),
+    Write(Bytes),
+}
+
+impl NtIoBuf {
+    fn take_read_vec(&mut self) -> Vec<u8> {
+        match std::mem::replace(self, Self::Write(Bytes::new())) {
+            Self::Read(v) => v,
+            Self::Write(_) => Vec::new(),
+        }
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Read(v) => v.as_ptr(),
+            Self::Write(b) => b.as_ptr(),
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            Self::Read(v) => v.as_mut_ptr(),
+            Self::Write(_) => unreachable!("as_mut_ptr called on write buffer"),
+        }
+    }
+}
+
 /// Kernel-owned in-flight native NT IOCP operation.
 /// Passed via `ApcContext` (`Arc::into_raw`); freed strictly AFTER the IOCP completion packet returns!
 struct InFlightNtOp {
     iosb: UnsafeCell<IO_STATUS_BLOCK>,
     handle: Arc<OwnedNtHandle>,
-    buf: UnsafeCell<Vec<u8>>,
+    buf: UnsafeCell<NtIoBuf>,
     state: Mutex<OpState>,
 }
 
@@ -1106,7 +1135,7 @@ struct NtIocpReadFuture(IocpPendingOp);
 impl Unpin for NtIocpReadFuture {}
 
 impl Future for NtIocpReadFuture {
-    type Output = VfsResult<Vec<u8>>;
+    type Output = VfsResult<Bytes>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Poll::Ready(outcome) = self.0.poll_outcome(cx) else {
@@ -1115,9 +1144,9 @@ impl Future for NtIocpReadFuture {
         match outcome {
             Ok(n) => {
                 // SAFETY: Kernel released `buf` before marking `completed = true`.
-                let mut vec = unsafe { std::mem::take(&mut *self.0.op.buf.get()) };
+                let mut vec = unsafe { (*self.0.op.buf.get()).take_read_vec() };
                 vec.truncate(n);
-                Poll::Ready(Ok(vec))
+                Poll::Ready(Ok(Bytes::from(vec)))
             }
             Err(status) => Poll::Ready(Err(map_ntstatus(status, "NtReadFile IOCP failed"))),
         }
@@ -1165,7 +1194,7 @@ impl NtIocpLeaf {
         &self,
         ctx: &IoCtx,
         offset: WriteOffset,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> MaybeAsync<VfsResult<usize>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
@@ -1190,7 +1219,7 @@ impl NtIocpLeaf {
         let op = Arc::new(InFlightNtOp {
             iosb: UnsafeCell::new(unsafe { std::mem::zeroed() }),
             handle: Arc::clone(&self.handle),
-            buf: UnsafeCell::new(data),
+            buf: UnsafeCell::new(NtIoBuf::Write(data)),
             state: Mutex::new(OpState {
                 completed: false,
                 cancelled: false,
@@ -1236,13 +1265,13 @@ impl NtIocpLeaf {
     }
 }
 
-impl AsyncBlobLeaf for NtIocpLeaf {
-    fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+impl BlobReader for NtIocpLeaf {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
         if len == 0 {
-            return MaybeAsync::ready(Ok(Vec::new()));
+            return MaybeAsync::ready(Ok(Bytes::new()));
         }
         let read_len = len.min(MAX_NT_CHUNK);
         let byte_offset = i64::try_from(offset).unwrap_or(i64::MAX);
@@ -1250,7 +1279,7 @@ impl AsyncBlobLeaf for NtIocpLeaf {
         let op = Arc::new(InFlightNtOp {
             iosb: UnsafeCell::new(unsafe { std::mem::zeroed() }),
             handle: Arc::clone(&self.handle),
-            buf: UnsafeCell::new(vec![0u8; read_len]),
+            buf: UnsafeCell::new(NtIoBuf::Read(vec![0u8; read_len])),
             state: Mutex::new(OpState {
                 completed: false,
                 cancelled: false,
@@ -1282,7 +1311,7 @@ impl AsyncBlobLeaf for NtIocpLeaf {
             unsafe {
                 drop(Arc::from_raw(kernel_ref));
             }
-            return MaybeAsync::ready(Ok(Vec::new()));
+            return MaybeAsync::ready(Ok(Bytes::new()));
         }
         if nt_success(status) {
             if self.skip_on_success {
@@ -1290,9 +1319,9 @@ impl AsyncBlobLeaf for NtIocpLeaf {
                 unsafe {
                     drop(Arc::from_raw(kernel_ref));
                 }
-                let mut vec = unsafe { std::mem::take(&mut *op.buf.get()) };
+                let mut vec = unsafe { (*op.buf.get()).take_read_vec() };
                 vec.truncate(got);
-                return MaybeAsync::ready(Ok(vec));
+                return MaybeAsync::ready(Ok(Bytes::from(vec)));
             }
             return MaybeAsync::pending(NtIocpReadFuture(IocpPendingOp::new(op)));
         }

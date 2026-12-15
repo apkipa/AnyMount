@@ -428,12 +428,11 @@ impl DavFile for AnyMountDavFile {
                 return Err(FsError::Forbidden);
             };
             while buf.has_remaining() {
-                let chunk = buf.chunk();
-                if chunk.is_empty() {
+                let len = buf.chunk().len();
+                if len == 0 {
                     break;
                 }
-                let data = chunk.to_vec();
-                let len = data.len();
+                let data = buf.copy_to_bytes(len);
                 let off = if *append {
                     WriteOffset::Append
                 } else {
@@ -443,7 +442,6 @@ impl DavFile for AnyMountDavFile {
                     .write_owned(&self.ctx, off, data)
                     .await
                     .map_err(map_vfs_err)?;
-                buf.advance(len);
                 self.cursor = self.cursor.saturating_add(written as u64);
             }
             Ok(())
@@ -464,7 +462,7 @@ impl DavFile for AnyMountDavFile {
                 WriteOffset::At(self.cursor)
             };
             let written = handle
-                .write_owned(&self.ctx, off, buf.to_vec())
+                .write_owned(&self.ctx, off, buf)
                 .await
                 .map_err(map_vfs_err)?;
             self.cursor = self.cursor.saturating_add(written as u64);
@@ -489,7 +487,7 @@ impl DavFile for AnyMountDavFile {
                     .map_err(map_vfs_err)?,
             };
             self.cursor = self.cursor.saturating_add(chunk.len() as u64);
-            Ok(Bytes::from(chunk))
+            Ok(chunk)
         })
     }
 

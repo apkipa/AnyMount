@@ -263,7 +263,12 @@ fn win32_async_iocp_read_write_and_future_drop_safety_stress() {
         true,
     ))
     .unwrap();
-    let written = block_on_real(handle.write_owned(&ctx, WriteOffset::At(0), data.clone())).unwrap();
+    let written = block_on_real(handle.write_owned(
+        &ctx,
+        WriteOffset::At(0),
+        anymount_core::Bytes::from(data.clone()),
+    ))
+    .unwrap();
     assert_eq!(written, data.len());
     block_on_real(handle.flush(&ctx)).unwrap();
     drop(handle);

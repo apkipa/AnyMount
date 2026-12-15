@@ -22,7 +22,7 @@
    * 通用数据缓存（`meta_cache`、`block_cache`、`seek_bridge`）全部作为**显式可插拔图节点**；仅对重建代价高昂的**节点内部衍生索引**（如 `unpack` TOC、`decompress` 增量 Checkpoint、跨 `CaseSensitive → CaseInsensitive` 折叠索引）提供受**节点内 `budget` + `idle_ttl` + 上游指纹校验**约束的宽限池（零脏读、不持有宿主文件锁）。
 5. **执行模型多态（Sans-I/O 核函数 + 编译期按出口绑定）**
    * 纯计算核函数与 I/O 调度彻底解耦，**逻辑图（Logical DAG）在编译期按出口静态声明的 `SinkModel`（`SyncThreadPool` / `AsyncEventLoop`）绑定为物理执行图**（有状态节点经 `StatefulRegistry` 共享 `Arc<State>`），彻底消除运行期 I/O 模式分派与跨层耦合。
-   * 数据面读操作由 `open_read` 展平为不可变 **`BlobPlan`**，底层叶子只按本质二分为「借用直写同步（`SyncBlobLeaf`）」与「拥有返回异步（`AsyncBlobLeaf`）」，不同 Sink 自动走最优路径（WinFsp 同步直通 / 异步 `STATUS_PENDING`、WebDAV 全异步 / IOCP / `io_uring`、Linux 只读 FUSE Passthrough）。
+   * 数据面读操作由 `open_read` 展平为 80 字节不可变 **`BlobPlan`**（`BlobSource` 含 `Memory(Bytes)` 零拷贝切片），底层不透明随机读边界按本质二分为「纯同步直写（`SyncBlobReader`）」与「通用双模/异步屏障（`BlobReader`，支持 `read_owned -> Bytes` 与可选直写 `read_into`）」，不同 Sink 自动走最优路径（Dokany/WinFsp 同步直通 / 异步 `STATUS_PENDING`、WebDAV 全异步 / IOCP / `io_uring`、Linux 只读 FUSE Passthrough）。
 6. **纯 Rust 轻量工具链 + 沙箱扩展（放弃重型 LLVM 依赖）**
    * 不引入 40~100 MB 的 C++ LLVM 依赖；内置算子链通过 **零拷贝 `BlobPlan` 展平 + L1 32 KiB 分块 `KernelChain` + Rust 原生 AOT SIMD** 即可跑出 12–70+ GiB/s 吞吐（详测见 `bench/KERNEL_FUSION_BENCH.md`）；
    * 运行期用户自定义热路径扩展保留为 **TODO（L2 `Wasmtime` / Cranelift 沙箱插件**，C / Rust / Zig 以 `-O3 -msimd128` 编成跨平台 `.wasm`，原生 128-bit SIMD + 完全内存安全沙箱，必要时可复用同一 Cranelift 后端做多节点 Wasm SIMD128 字节码融合）+ 可选 `subprocess_node`。
@@ -268,48 +268,46 @@ pub trait GatherTransform: Send + Sync {
     fn execute(&self, offset: u64, fetched: &[&[u8]], dst: &mut [u8]) -> VfsResult<usize>;
 }
 
-/// 连续无冗余片段表项（按顺序紧凑拼接，配合编译期前缀和实现 O(log N) 二分定位，支持分片/补丁/稀疏零洞）
+/// 连续无冗余片段表项（按顺序紧凑拼接，单块 `Arc<[ExtentEntry]>` 堆分配 + O(log N) 二分定位，支持分片/拼头/稀疏零洞）
 #[derive(Clone)]
-pub struct ExtentSegment { pub len: u64, pub source: Option<Arc<BlobPlan>> }
+pub struct ExtentSegment { pub len: u64, pub source: Option<BlobPlan> }
 
-/// 同步直写物理叶子：永远写入调用方借用的 `&mut [u8]`（0 堆分配、0 拷贝、天然杜绝向异步内核泄露借用指针）
-/// 统一承载：SyncLocal（已校验原生 NT 句柄 + NtReadFile/pread64）、同步 Wasm 插件、程序化生成、增量 Checkpoint 解压
-pub trait SyncBlobLeaf: Send + Sync {
+/// 纯同步直写不透明读源：永远写入调用方借用的 `&mut [u8]`（0 堆分配、0 拷贝、天然杜绝向异步内核泄露借用指针）
+/// 统一承载：SyncLocal（已校验原生 NT 句柄 + NtReadFile/pread64）、MemFs 等纯同步存储源
+pub trait SyncBlobReader: Send + Sync {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize>;
 }
 
-/// 异步拥有物理叶子：永远返回 owned `Vec<u8>`（天然匹配 IOCP/io_uring/S3/HTTP，杜绝 Future Drop 悬垂写 UB）
-/// 统一承载：AsyncLocal（已校验 OS 句柄 + 共享 IOCP/io_uring，命中 Page Cache 可直接返 Ready 零 Future 装箱）、OpenDAL、异步插件
-pub trait AsyncBlobLeaf: Send + Sync {
-    fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>>;
-}
-
-#[derive(Clone)]
-enum BlobLeaf {
-    Memory(Arc<[u8]>),
-    Sync(Arc<dyn SyncBlobLeaf>),
-    Async(Arc<dyn AsyncBlobLeaf>),
+/// 通用双模不透明随机读屏障：既承载异步存储源（AsyncLocal/IOCP/S3/HTTP），也承载不可穿透代数折叠的有状态/缓存算子屏障
+/// （BlockCache、FlateStream、7z、RAR）；可选覆写 `read_into` 解锁同步命中/同步上游直写快路径
+pub trait BlobReader: Send + Sync {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>>;
+    fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
+        ReadIntoOut::from_maybe_async(self.read_owned(ctx, offset, dst.len()), dst)
+    }
 }
 
 #[derive(Clone)]
 enum BlobSource {
-    Leaf(BlobLeaf),
-    Extents(ExtentTable),
-    Transform { upstreams: Arc<[Arc<BlobPlan>]>, op: Arc<dyn GatherTransform> },
+    Memory(Bytes),
+    Sync(Arc<dyn SyncBlobReader>),
+    Async(Arc<dyn BlobReader>),
+    Extents(ExtentTable),          // 单块 Arc<[ExtentEntry]> (16 B)
+    Transform(Arc<TransformPlan>), // 单指针 Arc (8 B，0 拖累)
 }
 
-/// 私有字段封装：所有构造、subrange(自动叠加 offset_bias)、with_kernel 均守住不变式
+/// 私有字段封装：80 字节，O(1) 零分配克隆；构造/subrange/with_kernel 守住不变式
 #[derive(Clone)]
 pub struct BlobPlan {
-    source: BlobSource,
-    range: LogicalRange,
-    kernels: KernelChain, // Vec<(Arc<dyn InPlaceKernel>, offset_bias)> + 32 KiB L1 分块
+    source: BlobSource,   // 40 B（含 Memory(Bytes) 零拷贝切片）
+    range: LogicalRange,  // 24 B
+    kernels: KernelChain, // 16 B: Option<Arc<[BoundKernel]>> + 32 KiB L1 分块
 }
 
 /// 同步出口专用的无废分支返回：要么已原地填满调用方 `&mut [u8]`，要么自动升格为异步 Future
 pub enum ReadIntoOut {
     Filled(usize),
-    Pending(BoxFuture<'static, VfsResult<Vec<u8>>>),
+    Pending(BoxFuture<'static, VfsResult<Bytes>>),
 }
 ```
 
@@ -317,7 +315,7 @@ pub enum ReadIntoOut {
 1. **统一相位补偿与 L1 分块原地执行**：`BlobPlan::subrange(sub)` 在合并 `range` 的同时，对 `kernels` 全体施加 `offset_bias += sub.base_offset`（对 XOR / AES-CTR / ChaCha20 / 未来 Wasm 核一律通用，无需在核心硬编码具体算子 IR）；多核串联且单次读取大于 `32 KiB` 时按 L1d 分块依次流过各核（实测 `bench/KERNEL_FUSION_BENCH.md` 证明移除 256B LUT 降级后吞吐提升 2.8–3.0×，实机 Dokany 64 KiB 距理想手写 SIMD 单循环仅差 3.2%）；
 2. **双入口零包装执行（彻底消除 `ReadTarget`/`ReadOut`/`WriteBuf`）**：
    * 同步出口（WinFsp / Dokany / 同步 FUSE）调用 `BlobExecutor::read_into(&plan, &ctx, offset, &mut dst) -> VfsResult<ReadIntoOut>`：全本地同步链路 0 堆分配、0 拷贝原地解密并填满 `dst` 返回 `Filled(n)`；一旦碰到异步叶子（如 S3 或混拼 `Extents`），无缝升格为 `Pending(fut)`；
-   * 异步出口（WebDAV / NFSv3 / 异步 FUSE）调用 `BlobExecutor::read_owned(&plan, &ctx, offset, len) -> MaybeAsync<VfsResult<Vec<u8>>>`：一行 `.await?` 直拿 `Vec<u8>`；
+   * 异步出口（WebDAV / NFSv3 / 异步 FUSE）调用 `BlobExecutor::read_owned(&plan, &ctx, offset, len) -> MaybeAsync<VfsResult<Bytes>>`：空核链命中 `Memory`/`BlockCache`/`DecodedEntryCache` 时零拷贝切片直交传输层；带 `KernelChain` 时对独占 `Bytes` 走 `try_into_mut()` 原地执行，对共享缓冲自动 CoW；
    * 流式拷贝统一走 `BlobExecutor::copy_to_mutable(&plan, dst_handle, &ctx)`（供 `overlay` Copy-Up 与 WebDAV `COPY` 共享，自动按 64 KiB 分块并响应 `CancelToken`）；
    * **禁止对 `RangeLen::LiveToEof` 用打开快照长度截断读取**，始终读到实时 EOF（Linux 6.9+ FUSE Passthrough 留待 v0.2 真实接通 `FUSE_DEV_IOC_BACKING_OPEN` 时再由叶子按需暴露 FD，不在核心提前保留零消费者标记）。
 
@@ -385,14 +383,14 @@ pub trait FsNode: Send + Sync {
 
 /// 句柄级操作绑定已打开 OS 句柄，彻底避免 POSIX unlink/rename 后按路径操作误改错文件！
 /// Sync/Async 双向零拷贝：SyncMutableHandle 覆写 read_into/write_slice 直连借用缓冲；
-/// AsyncMutableHandle 实现 read_owned/write_owned 直连拥有 Vec<u8>（默认桥接无递归循环）。
+/// AsyncMutableHandle 实现 read_owned/write_owned 直连拥有 `Bytes`（默认桥接无递归循环）。
 pub trait MutableBlobHandle: Send + Sync {
     fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> { /* 默认桥接 read_owned */ }
-    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>>;
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>>;
     fn write_slice(&self, ctx: &IoCtx, offset: WriteOffset, data: &[u8]) -> MaybeAsync<VfsResult<usize>> {
-        self.write_owned(ctx, offset, data.to_vec())
+        self.write_owned(ctx, offset, Bytes::copy_from_slice(data))
     }
-    fn write_owned(&self, ctx: &IoCtx, offset: WriteOffset, data: Vec<u8>) -> MaybeAsync<VfsResult<usize>>;
+    fn write_owned(&self, ctx: &IoCtx, offset: WriteOffset, data: Bytes) -> MaybeAsync<VfsResult<usize>>;
     fn set_len(&self, ctx: &IoCtx, new_len: u64) -> MaybeAsync<VfsResult<()>>;
     fn flush(&self, ctx: &IoCtx) -> MaybeAsync<VfsResult<()>>;
     fn current_meta(&self, ctx: &IoCtx) -> MaybeAsync<VfsResult<NodeMeta>>;
@@ -441,7 +439,7 @@ pub trait MutableBlobHandle: Send + Sync {
 | `sub_range` | Level 0 `LogicalRange` | `RandomAccess` | 定长去头/截尾切片，零拷贝代数合并 | v0.1 |
 | `xor` | Level 1 `InPlaceKernel` | `RandomAccess` | 重复密钥 XOR，1/2/4/8B 密钥按 64-bit 广播走 Rust AOT SIMD 快路径，跨 `sub_range` 由 `KernelChain` 自动维护 `offset_bias` | v0.1 |
 | `cipher` | Level 1 / Level 2 | `RandomAccess` | `AES-CTR`/`ChaCha20`（原地核）与 `AES-CBC`/`AES-XTS`/`AES-GCM`（块编解码） | v0.2 |
-| `decompress` | Level 2 / `SyncBlobLeaf` / `SequentialStream` | 分块 / 增量 Checkpoint / 流式 | Seekable Zstd、LZ4、BGZF 分块随机读；单流 Gzip/Bzip2 支持边解压边建增量 Checkpoint 索引（`SyncBlobLeaf` / `AsyncBlobLeaf`），禁用索引时退回 `SequentialStream` | v0.2 |
+| `decompress` | Level 2 / `BlobReader` / `SequentialStream` | 分块 / 增量 Checkpoint / 流式 | Seekable Zstd、LZ4、BGZF 分块随机读；单流 Gzip/Bzip2 支持边解压边建增量 Checkpoint 索引（`BlobReader`），禁用索引时退回 `SequentialStream` | v0.2 |
 | `chunker` / `concat` | `BlobSource::Extents` | `RandomAccess` | 将多路单 `Blob` 或分片按连续片段表无缝拼成单个逻辑大文件 | v0.2 |
 | `binary_patch` | `Extents` / `GatherTransform` | `RandomAccess` | 基于原文件 + 差分补丁实时合成打补丁后的文件视图 | v0.3 |
 | `swizzle` / `interleave` | Level 2 `GatherTransform` | `RandomAccess` | GPU 纹理 Morton/Tegra 解交织、Planar↔Interleaved、多文件通道合并、大小端/`BGRA↔RGBA` 置换（极端全局转置可配合显式 `block_cache`） | v0.2 |
@@ -540,18 +538,21 @@ pub trait MutableBlobHandle: Send + Sync {
 * **Stage 1：图编译器与 L1 分块零拷贝数据面（v0.1 – v0.2）**
   1. **静态路径路由编译**：将 `combine` + `sub_tree` + 固定前缀 `filter` / 可逆前缀 `path_rewrite` 折叠为扁平 **Radix Trie**（通用 glob/size 过滤仍按需下推但保留动态判定）；
   2. **零拷贝视图切片 + L1 分块原地核链**：多层 `LogicalRange` 合并为单次物理偏移读；`KernelChain` 以算法中立的 `(Arc<dyn InPlaceKernel>, offset_bias)` 列表原地执行，大块按 `32 KiB` L1d 分块避免 DRAM 多趟搬运（双平台实测见 `bench/KERNEL_FUSION_BENCH.md`：比原 256B LUT 折叠快 2.8–3.0×，实机 Dokany 64 KiB 距理想手写 SIMD 单循环仅差 3.2%）。
-  3. **异步数据面缓冲演进（TODO / v0.2）**：评估将 `AsyncBlobLeaf` / `BlobExecutor::read_owned` 返回类型从 `Vec<u8>` 演进为 `Bytes`（或带 Drop 自动回收的对象池 `Bytes::from_owner`），使空核链命中 `Memory` / `block_cache` / 归档缓存时向 WebDAV / FUSE3 零拷贝切片移交，并消除高并发异步读的频繁 `Vec` 分配抖动。
+  3. **异步数据面 `Bytes` 零拷贝与池化演进（v0.1 已落地 `Bytes`，对象池留待 v0.2）**：`BlobReader::read_owned` / `BlobExecutor::read_owned` / `MutableBlobHandle::{read_owned, write_owned}` 与 `BlockCachePool`/`DecodedEntryCache` 已全面升级为 `bytes::Bytes`（空核链命中 `Memory` / `BlockCache` 实测吞吐提升 1.8×–34.4×、载荷分配归零，`BlockCache` miss 侧自动解绑超额尾块与共享父切片防 RSS 虚高，WebDAV `read_bytes`/`write_bytes` 与 `copy_to_mutable` 双向零拷贝）；v0.2 按需评估对冷读/解密缓冲引入 `Bytes::from_owner` 池化回收进一步压低高并发分配抖动。
   4. **`memfs` 分块稀疏存储与内存策略（TODO / v0.2）**：将 `MemFileData` 从单块连续 `Vec<u8>` 演进为「小文件内联（`Inline`）+ 固定页分块稀疏表（`Paged`，类 Linux `tmpfs`）」，消除大文件倍增扩容拷贝、`truncate` 不释放 `capacity` 及稀疏空洞占满内存问题，并精确计量 `MemQuota`；基于按页独立分配提供两个**正交可选开关**（均默认关闭）：`no_paging`（强依赖 `quota`，Windows `VirtualLock` / Linux `mlock` 防换出）与 `zeroize`（截断/释放前显式擦除，供敏感临时文件/凭据场景按需开启）。
   5. **OS 页缓存与内存压力协同（TODO / v0.2）**：只读挂载点（`Mutability::ReadOnly`）为 Linux FUSE3 提供可选内核 Page Cache 开关（`FOPEN_KEEP_CACHE` + 非零 `attr_ttl`）消除双缓存；用户态 `block_cache` / `ArchivePool` 接入 OS 低内存事件（Windows `CreateMemoryResourceNotification` / Linux PSI `/proc/pressure/memory`），低内存时主动淘汰冷块并配合 `mimalloc` purge 归还物理页。
   6. **纯 Sans-I/O 流式算子归位与 7z 后端演进（TODO / v0.2）**：
-     * 引入 `decompress`（Zstd / Gzip / BZip2 / LZ4）时，在 `anymount-core` 的 `BlobExecutor` 中抽象统一 `StreamTransform` / `StreamDecoder`（纯 `feed(&[u8])` + `step(dst) -> Done | NeedInput`），收口 `FlateStreamLeaf` 里的 `MaybeAsync` 驱动循环，使同步 `read_into` 直接原地解压入 `dst: &mut [u8]`（0 输出 `Vec` 拷贝）；未来待 Rust 稳定双向 `Coroutine` 后可进一步降低复杂 Sans-I/O 状态机手写成本；
+     * 引入 `decompress`（Zstd / Gzip / BZip2 / LZ4）时，在 `anymount-core` 的 `BlobExecutor` 中抽象统一 `StreamTransform` / `StreamDecoder`（纯 `feed(&[u8])` + `step(dst) -> Done | NeedInput`），收口 `FlateStreamReader`（已支持 `BlobReader::read_into` 原地解压入 `dst` 与复用 64 KiB 输入缓冲）里的 `MaybeAsync` 驱动循环；未来待 Rust 稳定双向 `Coroutine` 后可进一步降低复杂 Sans-I/O 状态机手写成本；
      * 7z 保持默认 `sevenz-rust2`（纯 Rust / Apache-2.0 / 加密与限额完备；已源码排除 `zesven 3.2.0` 因流式/异步整块进内存且未实装 AES 加密；v0.1 已落地基于 `SolidStreamPool` 的 7z 固实块级 / RAR 固实整包级单一活流游标），v0.2 评估将 `sevenz-turbo`（需 `default-features = false` + `native-crypto` + `bzip2-permissive` 避开 LGPL / `aws-lc-rs`）作为可选高速解码后端。
-* **Stage 2（TODO / v0.3）：运行期用户自定义热路径与安全 JIT 融合**
+* **Stage 2（TODO / v0.3）：运行期脚本生态扩展、用户自定义热路径与安全 JIT 融合**
   1. **L1 `subgraph` 宏节点**：子图打包复用，构图期完全内联，0 开销；
-  2. **L2 `wasm_node`（Wasmtime + Cranelift JIT，TODO）**：支持 **C / Rust / Zig（`-O3 -msimd128`）** 编出的跨平台 `.wasm`（若本机装有 `clang`/`zig cc`，支持源码自动增量编译热重载）：
+  2. **冷路径脚本与 `.bms` 生态可选后端（TODO，与现有 Rhai `anymount-op-script` 解耦并存/可选替换）**：
+     * **Lua 5.4（`mlua` `vendored`）**：内置 `string.unpack`、8-bit 原始字节串、原生 64 位整数、`set_hook` 指令取消与 `set_memory_limit` 分配器级内存硬上限，兼顾游戏 Mod 社区普及度与大 TOC 循环性能；
+     * **QuickBMS `.bms` 兼容（分层可选）**：(a) 纯 Rust 内置 `.bms` 声明式子集解释器直出零拷贝 `BlobPlan`（零 GPL 污染）；(b) 借助 `subprocess_node` + `materialize` 缓存调用外部 `quickbms` 可执行文件，隔离崩溃与 GPLv2 传染同时完整兼容 600+ 冷门算法。
+  3. **L2 `wasm_node`（Wasmtime + Cranelift JIT，TODO）**：支持 **C / Rust / Zig / AssemblyScript（`-O3 -msimd128`）** 编出的跨平台 `.wasm`（若本机装有 `clang`/`zig cc`，支持源码自动增量编译热重载）：
      * 解决用户自定义热路径算法掉入脚本解释器 **~36,000× 性能悬崖**（实测 Rhai 逐字节 731 KiB/s vs 原生 25.19 GiB/s）的真正痛点；
-     * 若纯内存流式场景未来确有多节点小表达式单循环融合需求，可直接复用同一 `Wasmtime`（Cranelift）后端即时生成 Wasm SIMD128 字节码，全仓零额外裸 `unsafe` 可执行页管理。
-  3. **可选 `subprocess_node`**：专供闭源原生 C/C++ DLL 防崩、降权沙箱（Windows Restricted Token + Job Object `KILL_ON_JOB_CLOSE` / Linux `PR_SET_PDEATHSIG` + seccomp）或外部语言进程。
+     * **可选轻量随 `.exe` 发布的内置前端（待定 TODO）**：① `wat` crate（纯 Rust ~200 KB，原生完整 `i64` + `simd128`）；② 受限字节公式 DSL + `wasm-encoder`（纯 Rust ~100–200 KB，可将逐字节核自动向量化为 `v128` SIMD128 主循环，同时复用为多节点小表达式单循环融合引擎，零额外裸 `unsafe` 可执行页）；③ 可选动态库加载 `Blosc/minicc`（TinyCC `wasm32` 分支，~几百 KB / LGPL-2.1，免工具链编译标量 C，当前不含 SIMD128）。
+  4. **可选 `subprocess_node`**：专供闭源原生 C/C++ DLL 或外部工具（如 `quickbms`）防崩、降权沙箱（Windows Restricted Token + Job Object `KILL_ON_JOB_CLOSE` / Linux `PR_SET_PDEATHSIG` + seccomp）或外部语言进程。
 
 ---
 
@@ -744,6 +745,6 @@ max_propfind_depth = 1
 
 | 阶段 | 目标里程碑 | 核心交付 |
 | :--- | :--- | :--- |
-| **v0.1（骨架 + 跨平台端到端 MVP）** | 跑通“配置 → 校验编译 → Windows/Linux 多出口实机挂载” | 16-crate 嵌套 Rust Workspace（14/16 `forbid(unsafe_code)` + `[workspace.dependencies]` + `anymount-cli` 独立 feature 裁剪与默认可选 `mimalloc` 全局分配器）；实现精简无冗余 `anymount-core`（统一单 Trait `FsNode`、`open_read -> (NodeMeta, BlobPlan)`、`tokio-util` `CancelToken`、`BlobExecutor`、`Timestamp` 跨平台时间换算、`VfsError`）、`anymount-encoding`（`encoding_rs`/`oem_cp`/`crc32fast`/`CrossEntropyDetector`）与开放控制反转 **`anymount-graph`**（`NodeFactory`/`SinkFactory` + 类型擦除 `StatefulRegistry`，零具体节点依赖）；入口：`local`（Windows 纯原生 NT 单次相对路径 + IOCP；Linux 纯安全 `rustix` `openat2(NO_SYMLINKS\|BENEATH)` + `pread`/`pwrite` + `fstatvfs`）、`memfs`；算子：`combine`、`read_only`、`filter`（`globset`）、`sub_tree`、`sub_range`、`xor`（含 Rust SIMD）、`name_sanitizer`（全角可读/双射 `percent` + 保留扩展名 `~<4hex>` 消歧与 `disambiguate_case`）、**融合归档算子 `anymount-archive`（`type = "unpack"`：两阶段 `suffix`/`magic` 检测 + 魔数优先分发 + 任意顺序递归嵌套 + 共享 `ArchivePool` + 流级活游标池 `SolidStreamPool`）**配可插拔格式驱动 `zip`（`rawzip` + 纯 Sans-I/O `flate2::Decompress` `FlateStreamLeaf`）、`7z`（`sevenz-rust2` 整块单一流游标）、`rar`（`rars` 固实单一流 / 单成员流游标）与 `unpack_script`（QuickBMS 模型冷路径 Rhai 沙箱格式驱动）、`block_cache`（`moka` W-TinyLFU）、`meta_cache`（`moka` TTL）、`overlay`（`async-lock` + `none`/`memory`）；出口：**WebDAV（`dav-server 0.12` + `hyper 1`）** + **Windows Dokany 2.x**（`libloading` 动态加载 `dokan2.dll`，实机盘符挂载）+ **Linux FUSE3**（`fuse3 0.10` + Tokio + 无特权 `fusermount3`，WSL2/Linux 实机挂载）；`run` / `validate` / `ls` / `explain` CLI 与 `tracing` 基建。 |
-| **v0.2（优化器 + 进阶存储/协议）** | 路由优化与远程生态完备 | 静态 Radix Trie 编译、`StatefulRegistry` + 4 阶段热重载事务（`ArcSwap` + `Draining`）；`AsyncBlobLeaf`/`read_owned` 演进为 `Bytes`/池化缓冲（空核链零拷贝切片 + 降分配抖动）；`memfs` 升级为 `Inline` + 固定页分块稀疏存储及正交可选 `no_paging`（强绑 `quota`）/ `zeroize`；FUSE3 只读内核 Page Cache 开关与 `block_cache`/`ArchivePool` OS 内存压力监听联动 `mimalloc` purge；`BlobExecutor` 统一纯 Sans-I/O `StreamTransform` 驱动、`seek_bridge`（小字典流如 Deflate 32 KiB 窗口 `inflateCopy` / Zstd 帧增量 Checkpoint 索引）、可选 `sevenz-turbo` 后端、`cipher`/`decompress`、`chunker`/`path_rewrite`、`subgraph`；可选 **WinFsp**（独立开源 feature + 门控 `STATUS_PENDING`）、Linux `io_uring` / FUSE 6.9+ 只读内核 Passthrough 绑定 / **OpenDAL** / **NFSv3 (`nfsserve`)** 与 `daemon` 本地 IPC。 |
-| **v0.3（沙箱扩展 + JIT TODO + 可视化 UI）** | 运行期 C/Rust/Zig 扩展、安全 JIT 与节点图前端 | `anymount-wasm`（**Wasmtime / Cranelift JIT** 插件运行期热加载，支持 C/Rust/Zig `-O3 -msimd128` 编译 `.wasm`、冷路径下沉 `BlobPlan` 及可选多节点 Wasm SIMD128 融合）、`pack`、`binary_patch`、可选 `subprocess_node`；控制面 HTTP/WS API（`NodeDescriptor` 反射 + Draft 诊断 + QuickFix），对接 ComfyUI 风格节点图前端。 |
+| **v0.1（骨架 + 跨平台端到端 MVP）** | 跑通“配置 → 校验编译 → Windows/Linux 多出口实机挂载” | 16-crate 嵌套 Rust Workspace（14/16 `forbid(unsafe_code)` + `[workspace.dependencies]` + `anymount-cli` 独立 feature 裁剪与默认可选 `mimalloc` 全局分配器）；实现精简无冗余 `anymount-core`（统一单 Trait `FsNode`、80B 零拷贝 `BlobPlan` 与 `SyncBlobReader`/`BlobReader` 不透明读屏障、全链路 `bytes::Bytes` 异步零拷贝切片与 `try_into_mut()` 原地核链、`tokio-util` `CancelToken`、`BlobExecutor`、`Timestamp` 跨平台时间换算、`VfsError`）、`anymount-encoding`（`encoding_rs`/`oem_cp`/`crc32fast`/`CrossEntropyDetector`）与开放控制反转 **`anymount-graph`**（`NodeFactory`/`SinkFactory` + 类型擦除 `StatefulRegistry`，零具体节点依赖）；入口：`local`（Windows 纯原生 NT 单次相对路径 + IOCP；Linux 纯安全 `rustix` `openat2(NO_SYMLINKS\|BENEATH)` + `pread`/`pwrite` + `fstatvfs`）、`memfs`；算子：`combine`、`read_only`、`filter`（`globset`）、`sub_tree`、`sub_range`、`xor`（含 Rust SIMD）、`name_sanitizer`（全角可读/双射 `percent` + 保留扩展名 `~<4hex>` 消歧与 `disambiguate_case`）、**融合归档算子 `anymount-archive`（`type = "unpack"`：两阶段 `suffix`/`magic` 检测 + 魔数优先分发 + 任意顺序递归嵌套 + 共享 `ArchivePool` + 流级活游标池 `SolidStreamPool`）**配可插拔格式驱动 `zip`（`rawzip` + 纯 Sans-I/O `flate2::Decompress` `FlateStreamReader` 支持直写 `read_into` 与 `Bytes` 零拷贝异步输入）、`7z`（`sevenz-rust2` 整块单一流游标）、`rar`（`rars` 固实单一流 / 单成员流游标）与 `unpack_script`（QuickBMS 模型冷路径 Rhai 沙箱格式驱动）、`block_cache`（`moka` W-TinyLFU，`Bytes` 零拷贝热命中 + miss 侧尾块缩容/父切片解绑防 RSS 虚高 + 直写 `read_into`）、`meta_cache`（`moka` TTL）、`overlay`（`async-lock` + `none`/`memory`）；出口：**WebDAV（`dav-server 0.12` + `hyper 1`）** + **Windows Dokany 2.x**（`libloading` 动态加载 `dokan2.dll`，实机盘符挂载）+ **Linux FUSE3**（`fuse3 0.10` + Tokio + 无特权 `fusermount3`，WSL2/Linux 实机挂载）；`run` / `validate` / `ls` / `explain` CLI 与 `tracing` 基建。 |
+| **v0.2（优化器 + 进阶存储/协议）** | 路由优化与远程生态完备 | 静态 Radix Trie 编译、`StatefulRegistry` + 4 阶段热重载事务（`ArcSwap` + `Draining`）；按需为高并发冷读/解密缓冲评估 `Bytes::from_owner` 对象池；`memfs` 升级为 `Inline` + 固定页分块稀疏存储及正交可选 `no_paging`（强绑 `quota`）/ `zeroize`；FUSE3 只读内核 Page Cache 开关与 `block_cache`/`ArchivePool` OS 内存压力监听联动 `mimalloc` purge；`BlobExecutor` 统一纯 Sans-I/O `StreamTransform` 驱动、`seek_bridge`（小字典流如 Deflate 32 KiB 窗口 `inflateCopy` / Zstd 帧增量 Checkpoint 索引）、可选 `sevenz-turbo` 后端、`cipher`/`decompress`、`chunker`/`path_rewrite`、`subgraph`；非标媒体映射分层（无损换壳 `.dds`/`.ogg`、`anymount export` 离线导出 Sink、`Capabilities` 未知大小传播 + 通用 `materialize` 确定性物化缓存算子支持按需 `.png`）；可选 **WinFsp**（独立开源 feature + 门控 `STATUS_PENDING`）、Linux `io_uring` / FUSE 6.9+ 只读内核 Passthrough 绑定 / **OpenDAL** / **NFSv3 (`nfsserve`)** 与 `daemon` 本地 IPC。 |
+| **v0.3（沙箱扩展 + JIT TODO + 可视化 UI）** | 运行期脚本/C/Rust/Zig 扩展、安全 JIT 与节点图前端 | 可选冷路径脚本后端（`mlua` Lua 5.4 `vendored`、QuickBMS `.bms` 声明式子集直译 + 外部 `quickbms` 子进程适配）；`anymount-wasm`（**Wasmtime / Cranelift JIT** 运行期加载 C/Rust/Zig/AssemblyScript `-msimd128` `.wasm`，待定轻量内置前端：`wat` / 字节公式 DSL+`wasm-encoder` 自动 `v128` 向量化 / 可选动态库 `Blosc/minicc`）、`pack`、`binary_patch`、可选 `subprocess_node`；控制面 HTTP/WS API（`NodeDescriptor` 反射 + Draft 诊断 + QuickFix），对接 ComfyUI 风格节点图前端。 |

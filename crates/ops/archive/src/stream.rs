@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
 use anymount_core::{
-    BlobExecutor, BlobFingerprint, BlobPlan, CancelToken, IoCtx, ReadIntoOut, VfsError,
+    BlobExecutor, BlobFingerprint, BlobPlan, Bytes, CancelToken, IoCtx, ReadIntoOut, VfsError,
     VfsErrorKind, VfsResult,
 };
 use parking_lot::Mutex;
@@ -32,7 +32,7 @@ pub struct BlobPlanReadSeek {
     size: u64,
     pos: u64,
     window_start: u64,
-    window: Vec<u8>,
+    window: Bytes,
 }
 
 impl fmt::Debug for BlobPlanReadSeek {
@@ -52,7 +52,7 @@ impl BlobPlanReadSeek {
             size,
             pos: 0,
             window_start: 0,
-            window: Vec::new(),
+            window: Bytes::new(),
         }
     }
 
@@ -136,16 +136,16 @@ impl Seek for BlobPlanReadSeek {
     }
 }
 
-/// Copies `data[offset..offset + len]` clamped to bounds.
-pub fn slice_bytes(data: &[u8], offset: u64, len: usize) -> Vec<u8> {
+/// Zero-copy slices `data[offset..offset + len]` clamped to bounds.
+pub fn slice_bytes(data: &Bytes, offset: u64, len: usize) -> Bytes {
     let Ok(start) = usize::try_from(offset) else {
-        return Vec::new();
+        return Bytes::new();
     };
     if start >= data.len() {
-        return Vec::new();
+        return Bytes::new();
     }
     let end = start.saturating_add(len).min(data.len());
-    data[start..end].to_vec()
+    data.slice(start..end)
 }
 
 /// Skips `offset` bytes from a sequential `Read` stream and reads up to `want` bytes,
@@ -272,14 +272,14 @@ impl<R: Read> SolidStreamPool<R> {
         ctx: &IoCtx,
         open_from_zero: F,
         prepare: P,
-    ) -> VfsResult<Vec<u8>>
+    ) -> VfsResult<Bytes>
     where
         F: FnOnce() -> VfsResult<R>,
         P: FnOnce(&mut R),
     {
         let target = segments[target_seg_idx];
         if len == 0 || offset >= target.size {
-            return Ok(Vec::new());
+            return Ok(Bytes::new());
         }
         let want = target.size.saturating_sub(offset).min(len as u64) as usize;
         let req_start = target.stream_offset.saturating_add(offset);
@@ -372,9 +372,9 @@ impl<R: Read> SolidStreamPool<R> {
                             stream.pos = stream.pos.saturating_add(got);
                             if got == seg.size {
                                 skipped_cached = skipped_cached.saturating_add(got);
-                                decode_pool.insert(seg_key, Arc::from(buf));
+                                decode_pool.insert(seg_key, Bytes::from(buf));
                             } else {
-                                return Ok(Vec::new());
+                                return Ok(Bytes::new());
                             }
                             seg_i += 1;
                             continue;
@@ -388,7 +388,7 @@ impl<R: Read> SolidStreamPool<R> {
                             skip_exact(&mut stream.reader, skip, ctx).map_err(map_io_err)?;
                         stream.pos = stream.pos.saturating_add(skipped);
                         if skipped < skip {
-                            return Ok(Vec::new());
+                            return Ok(Bytes::new());
                         }
                     }
                     if stream.pos >= seg_end {
@@ -399,14 +399,16 @@ impl<R: Read> SolidStreamPool<R> {
                     let skipped = skip_exact(&mut stream.reader, skip, ctx).map_err(map_io_err)?;
                     stream.pos = stream.pos.saturating_add(skipped);
                     if skipped < skip {
-                        return Ok(Vec::new());
+                        return Ok(Bytes::new());
                     }
                 }
             }
         }
 
         // Now `stream.pos == req_start`: read ONLY the requested target bytes.
-        let data = stream_read_window(&mut stream.reader, 0, want, ctx).map_err(map_io_err)?;
+        let data = Bytes::from(
+            stream_read_window(&mut stream.reader, 0, want, ctx).map_err(map_io_err)?,
+        );
         let got = data.len() as u64;
         stream.pos = stream.pos.saturating_add(got);
 
@@ -420,7 +422,7 @@ impl<R: Read> SolidStreamPool<R> {
                 fingerprint,
                 entry_index: target.entry_index,
             };
-            decode_pool.insert(target_key, Arc::from(data.as_slice()));
+            decode_pool.insert(target_key, data.clone());
         }
 
         // Park the live stream if more data remains in the block/solid stream; drop at EOF.

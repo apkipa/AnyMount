@@ -30,7 +30,7 @@ pub use cache::{
     hash_password_tag,
 };
 #[cfg(feature = "flate")]
-pub use flate::{FlateKind, FlateStreamLeaf, decompress_flate_bytes};
+pub use flate::{FlateKind, FlateStreamReader, decompress_flate_bytes};
 pub use format::{ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc};
 #[cfg(feature = "graph")]
 pub use graph_binding::register;

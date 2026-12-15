@@ -171,6 +171,7 @@ dependencies = [
 name = "anymount-core"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "criterion",
  "tokio-util",
 ]

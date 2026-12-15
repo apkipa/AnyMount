@@ -15,8 +15,8 @@ use anymount_archive::{
     slice_bytes,
 };
 use anymount_core::{
-    AsyncBlobLeaf, BlobFingerprint, BlobPlan, IoCtx, LogicalRange, MaybeAsync, NodeKey, Timestamp,
-    Timestamps, VfsError, VfsErrorKind, VfsResult,
+    BlobFingerprint, BlobPlan, BlobReader, Bytes, IoCtx, LogicalRange, MaybeAsync, NodeKey,
+    Timestamp, Timestamps, VfsError, VfsErrorKind, VfsResult,
 };
 use sevenz_rust2::{Archive, BlockDecoder, EncoderMethod, NtTime, Password, SIGNATURE_HEADER_SIZE};
 
@@ -86,7 +86,7 @@ impl ArchiveToc for SevenzToc {
         };
 
         if !rec.has_stream || rec.size == 0 {
-            return MaybeAsync::ready(Ok(BlobPlan::from_memory(Arc::from([]))));
+            return MaybeAsync::ready(Ok(BlobPlan::from_memory(Bytes::new())));
         }
 
         if let Some(copy_offset) = rec.copy_data_offset {
@@ -102,7 +102,7 @@ impl ArchiveToc for SevenzToc {
             ))));
         };
 
-        let leaf = Arc::new(SevenzEntryLeaf {
+        let reader = Arc::new(SevenzEntryReader {
             archive_plan,
             archive_size,
             toc: self,
@@ -111,19 +111,19 @@ impl ArchiveToc for SevenzToc {
             segment_index,
             file_size: rec.size,
         });
-        MaybeAsync::ready(Ok(BlobPlan::from_async_leaf(
-            leaf,
+        MaybeAsync::ready(Ok(BlobPlan::from_reader(
+            reader,
             LogicalRange::exact(0, rec.size),
         )))
     }
 }
 
-/// Async random-access leaf for compressed / solid / encrypted 7z entries backed by
+/// Dual-mode random-access reader for compressed / solid / encrypted 7z entries backed by
 /// `SevenzToc::block_streams` (one continuous live stream per `block_index`).
 ///
 /// TODO(v0.2/7z): Evaluate `sevenz-turbo` (`default-features = false` + `native-crypto` +
 /// `bzip2-permissive` to avoid LGPL/`aws-lc-rs`) as an optional high-speed `lzma-turbo` backend.
-struct SevenzEntryLeaf {
+struct SevenzEntryReader {
     archive_plan: BlobPlan,
     archive_size: u64,
     toc: Arc<SevenzToc>,
@@ -180,13 +180,13 @@ fn open_sevenz_block_stream(
     .map_err(|e| VfsError::new(VfsErrorKind::Io, format!("spawn 7z stream thread failed: {e}")))
 }
 
-impl AsyncBlobLeaf for SevenzEntryLeaf {
-    fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+impl BlobReader for SevenzEntryReader {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
         if len == 0 || offset >= self.file_size {
-            return MaybeAsync::ready(Ok(Vec::new()));
+            return MaybeAsync::ready(Ok(Bytes::new()));
         }
 
         let target_key = DecodedEntryKey {

@@ -224,7 +224,7 @@ fn unpacks_proprietary_pak1_with_memory_file_cp932_composable_plans_and_extents(
     .unwrap();
     assert_eq!(raw_plan.kernel_count(), 0);
     assert_eq!(
-        futures_lite::future::block_on(BlobExecutor::read_owned(&raw_plan, &ctx, 0, 128)).unwrap(),
+        &futures_lite::future::block_on(BlobExecutor::read_owned(&raw_plan, &ctx, 0, 128)).unwrap()[..],
         b"HELLO_FROM_ZERO_COPY_SCRIPT_SLICE"
     );
 
@@ -235,7 +235,7 @@ fn unpacks_proprietary_pak1_with_memory_file_cp932_composable_plans_and_extents(
     .unwrap();
     assert_eq!(xor_plan.kernel_count(), 2);
     assert_eq!(
-        futures_lite::future::block_on(BlobExecutor::read_owned(&xor_plan, &ctx, 0, 128)).unwrap(),
+        &futures_lite::future::block_on(BlobExecutor::read_owned(&xor_plan, &ctx, 0, 128)).unwrap()[..],
         b"SCRIPT_XOR_FOLDED_WITH_DOWNSTREAM_NODE!"
     );
 
@@ -268,7 +268,7 @@ fn unpacks_proprietary_pak1_with_memory_file_cp932_composable_plans_and_extents(
     ))
     .unwrap();
     assert_eq!(
-        futures_lite::future::block_on(BlobExecutor::read_owned(&jp_plan, &ctx, 0, 64)).unwrap(),
+        &futures_lite::future::block_on(BlobExecutor::read_owned(&jp_plan, &ctx, 0, 64)).unwrap()[..],
         b"CP932_SCRIPT_COVER_OK"
     );
 
@@ -301,7 +301,7 @@ fn unpacks_proprietary_pak1_with_memory_file_cp932_composable_plans_and_extents(
     .unwrap();
     let info_bytes =
         futures_lite::future::block_on(BlobExecutor::read_owned(&mem_plan, &ctx, 0, 128)).unwrap();
-    assert_eq!(String::from_utf8(info_bytes).unwrap(), "cp=cp932,name=game.mypak");
+    assert_eq!(std::str::from_utf8(&info_bytes).unwrap(), "cp=cp932,name=game.mypak");
 }
 
 #[test]
@@ -356,7 +356,7 @@ emit_slice("hello.txt", 8, n);
     )
     .unwrap();
     assert_eq!(
-        futures_lite::future::block_on(BlobExecutor::read_owned(&plan, &ctx, 0, 32)).unwrap(),
+        &futures_lite::future::block_on(BlobExecutor::read_owned(&plan, &ctx, 0, 32)).unwrap()[..],
         b"WORLD"
     );
 

@@ -8,12 +8,13 @@ pub mod meta;
 pub mod node;
 pub mod path;
 
+pub use bytes::{Bytes, BytesMut};
 pub use async_util::{
     BoxFuture, CancelToken, CancelledFuture, IoCtx, MaybeAsync, SinkExecModel,
 };
 pub use blob::{
-    AsyncBlobLeaf, BlobExecutor, BlobPlan, ExtentSegment, ExtentTable, GatherRead, GatherTransform,
-    LogicalRange, RangeLen, ReadIntoOut, ReadSpan, SyncBlobLeaf,
+    BlobExecutor, BlobPlan, BlobReader, ExtentSegment, ExtentTable, GatherRead, GatherTransform,
+    LogicalRange, RangeLen, ReadIntoOut, ReadSpan, SyncBlobReader,
 };
 pub use error::{VfsError, VfsErrorKind, VfsResult};
 pub use kernel::{InPlaceKernel, KERNEL_L1_TILE_BYTES, KernelChain, XorRepeatingKeyKernel};

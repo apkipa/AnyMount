@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anymount_core::{
-    AsyncBlobLeaf, BasicAttrPatch, BlobMeta, CreateDisposition, DeleteKind, IoCtx, MaybeAsync,
-    MutableBlobHandle, NodeKey, NodeKind, NodeMeta, ReadIntoOut, SyncBlobLeaf, Timestamp,
+    BasicAttrPatch, BlobMeta, BlobReader, Bytes, CreateDisposition, DeleteKind, IoCtx, MaybeAsync,
+    MutableBlobHandle, NodeKey, NodeKind, NodeMeta, ReadIntoOut, SyncBlobReader, Timestamp,
     Timestamps, VfsError, VfsErrorKind, VfsPathRef, VfsResult, VolumeSpace, WriteOffset,
 };
 use parking_lot::Mutex;
@@ -571,7 +571,7 @@ impl UnixSyncLeaf {
     }
 }
 
-impl SyncBlobLeaf for UnixSyncLeaf {
+impl SyncBlobReader for UnixSyncLeaf {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
         pread_all(&self.fd, ctx, offset, dst)
     }
@@ -589,13 +589,13 @@ impl UnixAsyncLeaf {
     }
 }
 
-impl AsyncBlobLeaf for UnixAsyncLeaf {
-    fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+impl BlobReader for UnixAsyncLeaf {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
         if len == 0 {
-            return MaybeAsync::ready(Ok(Vec::new()));
+            return MaybeAsync::ready(Ok(Bytes::new()));
         }
         let fd = Arc::clone(self.leaf.fd());
         let ctx = ctx.clone();
@@ -603,7 +603,7 @@ impl AsyncBlobLeaf for UnixAsyncLeaf {
             let mut buf = vec![0u8; len];
             let n = pread_all(&fd, &ctx, offset, &mut buf)?;
             buf.truncate(n);
-            Ok(buf)
+            Ok(Bytes::from(buf))
         }))
     }
 }
@@ -665,7 +665,7 @@ impl MutableBlobHandle for UnixMutableHandle {
         ReadIntoOut::from_maybe_async(self.read_owned(ctx, offset, dst.len()), dst)
     }
 
-    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
@@ -675,7 +675,7 @@ impl MutableBlobHandle for UnixMutableHandle {
             let mut buf = vec![0u8; len];
             let n = pread_all(&fd, &ctx, offset, &mut buf)?;
             buf.truncate(n);
-            Ok(buf)
+            Ok(Bytes::from(buf))
         })
     }
 
@@ -688,14 +688,14 @@ impl MutableBlobHandle for UnixMutableHandle {
         if !self.is_async {
             return MaybeAsync::ready(pwrite_all(&self.fd, &self.append_lock, ctx, offset, data));
         }
-        self.write_owned(ctx, offset, data.to_vec())
+        self.write_owned(ctx, offset, Bytes::copy_from_slice(data))
     }
 
     fn write_owned(
         &self,
         ctx: &IoCtx,
         offset: WriteOffset,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> MaybeAsync<VfsResult<usize>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));

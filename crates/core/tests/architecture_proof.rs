@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use anymount_core::{
-    AsyncBlobLeaf, BasicAttrPatch, BlobExecutor, BlobMeta, BlobPlan, CancelToken, ExtentSegment,
-    ExtentTable, GatherRead, GatherTransform, InPlaceKernel, IoCtx, LogicalRange, MaybeAsync,
-    MutableBlobHandle, NodeKey, NodeKind, NodeMeta, ReadIntoOut, ReadSpan, SyncBlobLeaf,
-    Timestamps, VfsErrorKind, VfsResult, WriteOffset, XorRepeatingKeyKernel,
+    BasicAttrPatch, BlobExecutor, BlobMeta, BlobPlan, BlobReader, Bytes, CancelToken,
+    ExtentSegment, ExtentTable, GatherRead, GatherTransform, InPlaceKernel, IoCtx, LogicalRange,
+    MaybeAsync, MutableBlobHandle, NodeKey, NodeKind, NodeMeta, ReadIntoOut, ReadSpan,
+    SyncBlobReader, Timestamps, VfsErrorKind, VfsResult, WriteOffset, XorRepeatingKeyKernel,
 };
 
 struct AddByteKernel(u8);
@@ -59,7 +59,7 @@ struct LiveSyncFile {
     reads: Arc<AtomicUsize>,
 }
 
-impl SyncBlobLeaf for LiveSyncFile {
+impl SyncBlobReader for LiveSyncFile {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
         ctx.cancel.check()?;
         self.reads.fetch_add(1, Ordering::Relaxed);
@@ -76,14 +76,14 @@ struct MockAsyncLeaf {
     yields: usize,
 }
 
-impl AsyncBlobLeaf for MockAsyncLeaf {
-    fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+impl BlobReader for MockAsyncLeaf {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
         let start = (offset as usize).min(self.data.len());
         let end = start.saturating_add(len).min(self.data.len());
-        let chunk = self.data[start..end].to_vec();
+        let chunk = Bytes::from(self.data[start..end].to_vec());
         if self.yields == 0 {
             MaybeAsync::ready(Ok(chunk))
         } else {
@@ -278,14 +278,14 @@ impl MutableBlobHandle for MockMutableHandle {
         ctx: &IoCtx,
         offset: u64,
         len: usize,
-    ) -> MaybeAsync<VfsResult<Vec<u8>>> {
+    ) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
         let g = self.buf.lock().unwrap();
         let s = (offset as usize).min(g.len());
         let e = s.saturating_add(len).min(g.len());
-        MaybeAsync::ready(Ok(g[s..e].to_vec()))
+        MaybeAsync::ready(Ok(Bytes::from(g[s..e].to_vec())))
     }
 
     fn write_slice(
@@ -300,7 +300,7 @@ impl MutableBlobHandle for MockMutableHandle {
             }
             MaybeAsync::ready(Ok(apply_write(&self.buf, offset, data)))
         } else {
-            self.write_owned(ctx, offset, data.to_vec())
+            self.write_owned(ctx, offset, Bytes::copy_from_slice(data))
         }
     }
 
@@ -308,7 +308,7 @@ impl MutableBlobHandle for MockMutableHandle {
         &self,
         ctx: &IoCtx,
         offset: WriteOffset,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> MaybeAsync<VfsResult<usize>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
@@ -458,7 +458,7 @@ fn live_to_eof_sees_concurrent_appends() {
         reads: Arc::clone(&reads),
     });
 
-    let plan = BlobPlan::from_sync_leaf(leaf, LogicalRange::FULL_LIVE);
+    let plan = BlobPlan::from_sync_reader(leaf, LogicalRange::FULL_LIVE);
 
     let ctx = IoCtx::default();
     let mut dst = [0u8; 32];
@@ -480,7 +480,7 @@ fn xor_subrange_xor_folds_and_matches_exact_bytes() {
     let k1: Arc<[u8]> = Arc::from(&[0xDE, 0xAD, 0xBE][..]);
     let k2: Arc<[u8]> = Arc::from(&[0x55, 0xAA, 0x33, 0xCC][..]);
 
-    let base = BlobPlan::from_memory(Arc::from(raw.clone()));
+    let base = BlobPlan::from_memory(raw.clone());
     let step1 = base.with_kernel(
         Arc::new(XorRepeatingKeyKernel::try_new(Arc::clone(&k1)).unwrap())
             as Arc<dyn InPlaceKernel>,
@@ -512,18 +512,12 @@ fn mixed_extents_sync_prefix_stays_sync_and_straddling_promotes_cleanly() {
         data: Arc::new(Mutex::new(b"SYNC".to_vec())),
         reads: Arc::new(AtomicUsize::new(0)),
     });
-    let seg0 = Arc::new(BlobPlan::from_sync_leaf(
-        sync_leaf,
-        LogicalRange::exact(0, 4),
-    ));
+    let seg0 = BlobPlan::from_sync_reader(sync_leaf, LogicalRange::exact(0, 4));
     let async_leaf = Arc::new(MockAsyncLeaf {
         data: Arc::from(&b"ASYNC!"[..]),
         yields: 2,
     });
-    let seg2 = Arc::new(BlobPlan::from_async_leaf(
-        async_leaf,
-        LogicalRange::exact(0, 6),
-    ));
+    let seg2 = BlobPlan::from_reader(async_leaf, LogicalRange::exact(0, 6));
 
     let table = ExtentTable::try_new(vec![
         ExtentSegment {
@@ -587,16 +581,16 @@ fn morton_2d_swizzle_coalesces_adjacent_tiles_and_unswizzles_scanlines() {
     }
 
     let reads = Arc::new(AtomicUsize::new(0));
-    let upstream = Arc::new(BlobPlan::from_sync_leaf(
+    let upstream = BlobPlan::from_sync_reader(
         Arc::new(LiveSyncFile {
             data: Arc::new(Mutex::new(swizzled)),
             reads: Arc::clone(&reads),
         }),
         LogicalRange::exact(0, 64),
-    ));
+    );
 
     let plan = BlobPlan::from_transform(
-        Arc::from([upstream]),
+        [upstream],
         Arc::new(Morton2x2Unswizzle { width, height }),
     );
     let ctx = IoCtx::default();
@@ -626,19 +620,19 @@ fn morton_2d_swizzle_coalesces_adjacent_tiles_and_unswizzles_scanlines() {
 
 #[test]
 fn multi_file_planar_rgb_interleave_async_and_budget_guard() {
-    let r = Arc::new(BlobPlan::from_memory(Arc::from(&[10u8, 20, 30, 40][..])));
-    let g = Arc::new(BlobPlan::from_async_leaf(
+    let r = BlobPlan::from_memory(Bytes::from_static(&[10u8, 20, 30, 40]));
+    let g = BlobPlan::from_reader(
         Arc::new(MockAsyncLeaf {
             data: Arc::from(&[11u8, 21, 31, 41][..]),
             yields: 1,
         }),
         LogicalRange::exact(0, 4),
-    ));
-    let b = Arc::new(BlobPlan::from_memory(Arc::from(&[12u8, 22, 32, 42][..])));
+    );
+    let b = BlobPlan::from_memory(Bytes::from_static(&[12u8, 22, 32, 42]));
 
     // Add outer XOR 0xFF kernel on top of multi-upstream interleave!
     let plan = BlobPlan::from_transform(
-        Arc::from([Arc::clone(&r), Arc::clone(&g), Arc::clone(&b)]),
+        [r.clone(), g.clone(), b.clone()],
         Arc::new(PlanarRgbInterleave {
             pixel_count: 4,
             max_gather: 64,
@@ -660,7 +654,7 @@ fn multi_file_planar_rgb_interleave_async_and_budget_guard() {
 
     // Budget guard: max_gather = 2 must reject a read needing 9 bytes with CorruptArchive!
     let tiny_budget = BlobPlan::from_transform(
-        Arc::from([r, g, b]),
+        [r, g, b],
         Arc::new(PlanarRgbInterleave {
             pixel_count: 4,
             max_gather: 2,
@@ -672,7 +666,7 @@ fn multi_file_planar_rgb_interleave_async_and_budget_guard() {
 
 #[test]
 fn sparse_zero_transform_runs_outer_kernel_with_zero_upstream_io() {
-    let plan = BlobPlan::from_transform(Arc::from([]), Arc::new(SparseZeroTransform(16)))
+    let plan = BlobPlan::from_transform([], Arc::new(SparseZeroTransform(16)))
         .with_kernel(Arc::new(AddByteKernel(0x42)));
     let ctx = IoCtx::default();
     let mut dst = [0u8; 8];
@@ -690,7 +684,7 @@ fn overlay_copy_up_sync_fast_path_and_async_upgrade() {
     let payload: Vec<u8> = (0u8..100).collect();
     let ctx = IoCtx::default();
 
-    let sync_lower = BlobPlan::from_memory(Arc::from(payload.clone()));
+    let sync_lower = BlobPlan::from_memory(payload.clone());
     let sync_buf = Arc::new(Mutex::new(Vec::new()));
     let sync_stage = Box::new(MockMutableHandle {
         buf: Arc::clone(&sync_buf),
@@ -701,7 +695,7 @@ fn overlay_copy_up_sync_fast_path_and_async_upgrade() {
     let _handle = res.try_into_ready().ok().unwrap().unwrap();
     assert_eq!(*sync_buf.lock().unwrap(), payload);
 
-    let async_lower = BlobPlan::from_async_leaf(
+    let async_lower = BlobPlan::from_reader(
         Arc::new(MockAsyncLeaf {
             data: Arc::from(payload.clone()),
             yields: 1,
@@ -727,7 +721,7 @@ fn cancel_token_aborts_read_cleanly() {
     let child = root.child();
     let ctx = IoCtx::new(child);
 
-    let plan = BlobPlan::from_memory(Arc::from(&b"hello"[..]));
+    let plan = BlobPlan::from_memory(Bytes::from_static(b"hello"));
     root.cancel();
 
     let err = BlobExecutor::read_into(&plan, &ctx, 0, &mut [0u8; 5]).unwrap_err();
@@ -738,30 +732,30 @@ fn cancel_token_aborts_read_cleanly() {
 fn gather_transform_polls_async_upstreams_concurrently() {
     // 3 independent async upstreams, each yielding Pending 3 times before Ready.
     // Serial execution would take >= 10 polls; concurrent TryJoinAll finishes in 4 polls.
-    let r = Arc::new(BlobPlan::from_async_leaf(
+    let r = BlobPlan::from_reader(
         Arc::new(MockAsyncLeaf {
             data: Arc::from(&[10u8, 20, 30, 40][..]),
             yields: 3,
         }),
         LogicalRange::exact(0, 4),
-    ));
-    let g = Arc::new(BlobPlan::from_async_leaf(
+    );
+    let g = BlobPlan::from_reader(
         Arc::new(MockAsyncLeaf {
             data: Arc::from(&[11u8, 21, 31, 41][..]),
             yields: 3,
         }),
         LogicalRange::exact(0, 4),
-    ));
-    let b = Arc::new(BlobPlan::from_async_leaf(
+    );
+    let b = BlobPlan::from_reader(
         Arc::new(MockAsyncLeaf {
             data: Arc::from(&[12u8, 22, 32, 42][..]),
             yields: 3,
         }),
         LogicalRange::exact(0, 4),
-    ));
+    );
 
     let plan = BlobPlan::from_transform(
-        Arc::from([r, g, b]),
+        [r, g, b],
         Arc::new(PlanarRgbInterleave {
             pixel_count: 4,
             max_gather: 64,
@@ -783,7 +777,7 @@ fn gather_transform_coalesce_gap_bytes_merges_and_respects_budget() {
         data: Vec<u8>,
         reads: Arc<std::sync::atomic::AtomicUsize>,
     }
-    impl SyncBlobLeaf for CountingSyncLeaf {
+    impl SyncBlobReader for CountingSyncLeaf {
         fn read_at(&self, _ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
             self.reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -833,14 +827,14 @@ fn gather_transform_coalesce_gap_bytes_merges_and_respects_budget() {
 
     let run = |max_gather: usize, gap: u64| -> (Vec<u8>, usize) {
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let up = Arc::new(BlobPlan::from_sync_leaf(
+        let up = BlobPlan::from_sync_reader(
             Arc::new(CountingSyncLeaf {
                 data: raw.clone(),
                 reads: Arc::clone(&reads),
             }),
             LogicalRange::exact(0, raw.len() as u64),
-        ));
-        let plan = BlobPlan::from_transform(Arc::from([up]), Arc::new(TwoGappedSpans { max_gather, gap }));
+        );
+        let plan = BlobPlan::from_transform([up], Arc::new(TwoGappedSpans { max_gather, gap }));
         let mut dst = vec![0u8; 8];
         let ReadIntoOut::Filled(n) = BlobExecutor::read_into(&plan, &ctx, 0, &mut dst).unwrap() else {
             panic!("expected sync Filled");
@@ -867,10 +861,10 @@ fn gather_transform_coalesce_gap_bytes_merges_and_respects_budget() {
 
 #[test]
 fn async_blob_leaf_read_into_fast_path_applies_kernels_without_read_at() {
-    struct DirectOnlyAsyncLeaf(Vec<u8>);
-    impl AsyncBlobLeaf for DirectOnlyAsyncLeaf {
-        fn read_at(&self, _ctx: &IoCtx, _offset: u64, _len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
-            panic!("read_into fast path must not fall back to allocating read_at");
+    struct DirectOnlyAsyncReader(Vec<u8>);
+    impl BlobReader for DirectOnlyAsyncReader {
+        fn read_owned(&self, _ctx: &IoCtx, _offset: u64, _len: usize) -> MaybeAsync<VfsResult<Bytes>> {
+            panic!("read_into fast path must not fall back to allocating read_owned");
         }
         fn read_into(&self, _ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
             let s = (offset as usize).min(self.0.len());
@@ -880,8 +874,8 @@ fn async_blob_leaf_read_into_fast_path_applies_kernels_without_read_at() {
         }
     }
 
-    let plan = BlobPlan::from_async_leaf(
-        Arc::new(DirectOnlyAsyncLeaf(vec![1, 2, 3, 4])),
+    let plan = BlobPlan::from_reader(
+        Arc::new(DirectOnlyAsyncReader(vec![1, 2, 3, 4])),
         LogicalRange::exact(0, 4),
     )
     .with_kernel(Arc::new(AddByteKernel(10)));
@@ -890,5 +884,41 @@ fn async_blob_leaf_read_into_fast_path_applies_kernels_without_read_at() {
     match BlobExecutor::read_into(&plan, &ctx, 0, &mut dst).unwrap() {
         ReadIntoOut::Filled(4) => assert_eq!(dst, [11, 12, 13, 14]),
         other => panic!("expected Filled(4), got {other:?}"),
+    }
+}
+
+#[test]
+fn blob_plan_fits_one_cache_line_and_single_extent_async_fast_path_works() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<BlobPlan>(), 80);
+
+    // Single async extent segment read via read_owned & read_into (empty kernel chain = 0 re-boxing).
+    let seg = BlobPlan::from_reader(
+        Arc::new(MockAsyncLeaf {
+            data: Arc::from(&b"EXTENT_FAST"[..]),
+            yields: 2,
+        }),
+        LogicalRange::exact(0, 11),
+    );
+    let table = ExtentTable::try_new(vec![ExtentSegment {
+        len: 11,
+        source: Some(seg),
+    }])
+    .unwrap();
+    let plan = BlobPlan::from_extents(table);
+    let ctx = IoCtx::default();
+
+    let (owned, polls1) = block_on_multi_poll(BlobExecutor::read_owned(&plan, &ctx, 2, 5));
+    assert_eq!(polls1, 3);
+    assert_eq!(&owned.unwrap()[..], b"TENT_");
+
+    let mut dst = [0u8; 5];
+    match BlobExecutor::read_into(&plan, &ctx, 6, &mut dst).unwrap() {
+        ReadIntoOut::Pending(fut) => {
+            let (res, polls2) = block_on_multi_poll(fut);
+            assert_eq!(polls2, 3);
+            assert_eq!(&res.unwrap()[..], b"_FAST");
+        }
+        ReadIntoOut::Filled(_) => panic!("async single extent must return Pending"),
     }
 }

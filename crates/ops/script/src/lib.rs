@@ -10,7 +10,7 @@
 //! compressed headers via QuickBMS-style `mem_reader` `MEMORY_FILE`s and `anymount-encoding`
 //! legacy codepages) and emits lightweight read recipes that materialize into native
 //! `anymount-core` [`anymount_core::BlobPlan`]s (`subrange`, `XorRepeatingKeyKernel`,
-//! `FlateStreamLeaf`, `ExtentTable`, or `from_memory`), keeping the hot path 100% native.
+//! `FlateStreamReader`, `ExtentTable`, or `from_memory`), keeping the hot path 100% native.
 
 use std::fmt;
 use std::sync::Arc;

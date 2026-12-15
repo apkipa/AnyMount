@@ -939,7 +939,7 @@ mod tests {
 
     #[derive(Debug)]
     struct DummyLeaf {
-        payload: Arc<[u8]>,
+        payload: anymount_core::Bytes,
         state: Arc<DummyState>,
     }
 
@@ -1002,7 +1002,7 @@ mod tests {
             self.state.counter.fetch_add(1, Ordering::Relaxed);
             MaybeAsync::ready(Ok((
                 self.file_meta(),
-                BlobPlan::from_memory(Arc::clone(&self.payload)),
+                BlobPlan::from_memory(self.payload.clone()),
             )))
         }
     }
@@ -1038,7 +1038,7 @@ mod tests {
                 })
             });
             Ok(Arc::new(DummyLeaf {
-                payload: Arc::from(p.message.into_bytes()),
+                payload: anymount_core::Bytes::from(p.message.into_bytes()),
                 state,
             }))
         }

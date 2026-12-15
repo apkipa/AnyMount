@@ -25,7 +25,7 @@ use anymount_core::{
     SinkExecModel, VfsError, VfsErrorKind, VfsPathRef, VfsResult, VolumeSpace,
 };
 #[cfg(windows)]
-use anymount_core::{BlobMeta, NodeKind, ReadIntoOut, Timestamp, Timestamps, WriteOffset};
+use anymount_core::{BlobMeta, Bytes, NodeKind, ReadIntoOut, Timestamp, Timestamps, WriteOffset};
 
 #[cfg(unix)]
 use rustix::fs::{Mode, OFlags};
@@ -415,7 +415,7 @@ impl LocalSource {
                         }
                         None => Arc::new(NtSyncLeaf::new(handle)),
                     };
-                    BlobPlan::from_sync_leaf(leaf, LogicalRange::FULL_LIVE)
+                    BlobPlan::from_sync_reader(leaf, LogicalRange::FULL_LIVE)
                 }
                 LocalDriver::AsyncIocp {
                     reactor,
@@ -429,7 +429,7 @@ impl LocalSource {
                         }
                         None => Arc::new(NtIocpLeaf::new(handle, reactor)?),
                     };
-                    BlobPlan::from_async_leaf(leaf, LogicalRange::FULL_LIVE)
+                    BlobPlan::from_reader(leaf, LogicalRange::FULL_LIVE)
                 }
             };
             Ok((node_meta, plan))
@@ -455,12 +455,12 @@ impl LocalSource {
             let plan = match self.driver.as_ref() {
                 LocalDriver::Sync { active_reads } => {
                     let leaf = get_or_try_insert_weak(active_reads, id, || Ok(UnixSyncLeaf::new(fd)))?;
-                    BlobPlan::from_sync_leaf(leaf, LogicalRange::FULL_LIVE)
+                    BlobPlan::from_sync_reader(leaf, LogicalRange::FULL_LIVE)
                 }
                 LocalDriver::AsyncUnix { active_reads } => {
                     let sync_leaf =
                         get_or_try_insert_weak(active_reads, id, || Ok(UnixSyncLeaf::new(fd)))?;
-                    BlobPlan::from_async_leaf(
+                    BlobPlan::from_reader(
                         Arc::new(UnixAsyncLeaf::new(sync_leaf)),
                         LogicalRange::FULL_LIVE,
                     )
@@ -614,29 +614,32 @@ impl NtMutableHandle {
 #[cfg(windows)]
 impl MutableBlobHandle for NtMutableHandle {
     fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
-        use anymount_core::{AsyncBlobLeaf, SyncBlobLeaf};
+        use anymount_core::{BlobReader, SyncBlobReader};
         match &self.leaf {
             NtMutableLeaf::Sync(l) => Ok(ReadIntoOut::Filled(l.read_at(ctx, offset, dst)?)),
-            NtMutableLeaf::Async(l) => {
-                ReadIntoOut::from_maybe_async(l.read_at(ctx, offset, dst.len()), dst)
-            }
+            NtMutableLeaf::Async(l) => l.read_into(ctx, offset, dst),
         }
     }
 
-    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
-        use anymount_core::{AsyncBlobLeaf, SyncBlobLeaf};
+    fn read_owned(
+        &self,
+        ctx: &IoCtx,
+        offset: u64,
+        len: usize,
+    ) -> MaybeAsync<VfsResult<anymount_core::Bytes>> {
+        use anymount_core::{BlobReader, Bytes, SyncBlobReader};
         match &self.leaf {
             NtMutableLeaf::Sync(l) => {
                 let mut buf = vec![0u8; len];
                 match l.read_at(ctx, offset, &mut buf) {
                     Ok(n) => {
                         buf.truncate(n);
-                        MaybeAsync::ready(Ok(buf))
+                        MaybeAsync::ready(Ok(Bytes::from(buf)))
                     }
                     Err(e) => MaybeAsync::ready(Err(e)),
                 }
             }
-            NtMutableLeaf::Async(l) => l.read_at(ctx, offset, len),
+            NtMutableLeaf::Async(l) => l.read_owned(ctx, offset, len),
         }
     }
 
@@ -648,7 +651,7 @@ impl MutableBlobHandle for NtMutableHandle {
     ) -> MaybeAsync<VfsResult<usize>> {
         match &self.leaf {
             NtMutableLeaf::Sync(l) => MaybeAsync::ready(l.write_sync(ctx, offset, data)),
-            NtMutableLeaf::Async(l) => l.write_async(ctx, offset, data.to_vec()),
+            NtMutableLeaf::Async(l) => l.write_async(ctx, offset, Bytes::copy_from_slice(data)),
         }
     }
 
@@ -656,7 +659,7 @@ impl MutableBlobHandle for NtMutableHandle {
         &self,
         ctx: &IoCtx,
         offset: WriteOffset,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> MaybeAsync<VfsResult<usize>> {
         match &self.leaf {
             NtMutableLeaf::Sync(l) => MaybeAsync::ready(l.write_sync(ctx, offset, &data)),

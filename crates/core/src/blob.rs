@@ -1,6 +1,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::async_util::{BoxFuture, IoCtx, MaybeAsync, TryJoinAll};
 use crate::error::{VfsError, VfsErrorKind, VfsResult};
 use crate::kernel::{InPlaceKernel, KernelChain};
@@ -79,7 +81,7 @@ pub struct GatherRead {
 ///
 /// TODO(v0.2): Currently has 0 production operator callers (covered by architecture tests and
 /// `gather_transform_eval` bench). Keep for future block/2D/multi-input transforms, or extract a
-/// shared generic `SansIoDriver<S>` if stateful streaming operators (like `FlateStreamLeaf`)
+/// shared generic `SansIoDriver<S>` if stateful streaming operators (like `FlateStreamReader`)
 /// proliferate.
 pub trait GatherTransform: Send + Sync {
     fn logical_size(&self) -> u64;
@@ -100,11 +102,11 @@ pub trait GatherTransform: Send + Sync {
     fn execute(&self, offset: u64, fetched: &[&[u8]], dst: &mut [u8]) -> VfsResult<usize>;
 }
 
-/// Contiguous segment entry for `ExtentTable` (`source == None` denotes a sparse zero hole).
+/// Input segment descriptor for building an [`ExtentTable`] (`source == None` denotes a sparse zero hole).
 #[derive(Clone)]
 pub struct ExtentSegment {
     pub len: u64,
-    pub source: Option<Arc<BlobPlan>>,
+    pub source: Option<BlobPlan>,
 }
 
 impl fmt::Debug for ExtentSegment {
@@ -116,130 +118,124 @@ impl fmt::Debug for ExtentSegment {
     }
 }
 
-/// Validated prefix-indexed extent table enabling O(log N) segment lookup.
+#[derive(Clone)]
+struct ExtentEntry {
+    /// Exclusive cumulative logical end offset (`end > prev_end`).
+    end: u64,
+    source: Option<BlobPlan>,
+}
+
+/// Validated prefix-indexed extent table enabling `O(log N)` segment lookup in one heap allocation.
 #[derive(Clone)]
 pub struct ExtentTable {
-    segments: Arc<[ExtentSegment]>,
-    starts: Arc<[u64]>,
-    total_len: u64,
+    entries: Arc<[ExtentEntry]>,
 }
 
 impl fmt::Debug for ExtentTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExtentTable")
-            .field("segment_count", &self.segments.len())
-            .field("total_len", &self.total_len)
+            .field("segment_count", &self.entries.len())
+            .field("total_len", &self.total_len())
             .finish()
     }
 }
 
 impl ExtentTable {
     pub fn try_new(raw_segments: Vec<ExtentSegment>) -> VfsResult<Self> {
-        let mut segments = Vec::with_capacity(raw_segments.len());
-        let mut starts = Vec::with_capacity(raw_segments.len());
+        let mut entries = Vec::with_capacity(raw_segments.len());
         let mut acc = 0u64;
         for seg in raw_segments {
             if seg.len == 0 {
                 continue;
             }
-            let next = acc.checked_add(seg.len).ok_or_else(|| {
+            acc = acc.checked_add(seg.len).ok_or_else(|| {
                 VfsError::new(VfsErrorKind::InvalidPath, "extent table total length overflow")
             })?;
-            starts.push(acc);
-            segments.push(seg);
-            acc = next;
+            entries.push(ExtentEntry {
+                end: acc,
+                source: seg.source,
+            });
         }
         Ok(Self {
-            segments: Arc::from(segments),
-            starts: Arc::from(starts),
-            total_len: acc,
+            entries: Arc::from(entries),
         })
     }
 
+    #[inline]
     pub fn total_len(&self) -> u64 {
-        self.total_len
+        self.entries.last().map_or(0, |e| e.end)
     }
 
     fn locate(&self, offset: u64) -> Option<(usize, u64)> {
-        if offset >= self.total_len || self.segments.is_empty() {
+        if offset >= self.total_len() || self.entries.is_empty() {
             return None;
         }
-        let idx = self.starts.partition_point(|&start| start <= offset) - 1;
-        Some((idx, offset - self.starts[idx]))
+        let idx = self.entries.partition_point(|e| e.end <= offset);
+        let start = if idx == 0 { 0 } else { self.entries[idx - 1].end };
+        Some((idx, offset - start))
     }
 }
 
-/// Synchronous direct-write leaf: writes straight into caller-borrowed `&mut [u8]`
+/// Pure synchronous direct-write opaque reader: writes straight into caller-borrowed `&mut [u8]`
 /// (zero heap allocation, zero copy, impossible to leak borrowed pointers into async Proactors).
 ///
+/// Used by always-sync storage sources (`NtSyncLeaf`, `UnixSyncLeaf`, `MemFile`).
 /// Contract: must fill `dst` completely unless EOF is reached (short read implies EOF;
 /// implementations handle `EINTR`/partial low-level reads internally).
-pub trait SyncBlobLeaf: Send + Sync {
+pub trait SyncBlobReader: Send + Sync {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize>;
 }
 
-/// Asynchronous owned-buffer leaf: always yields owned `Vec<u8>` (naturally safe for
-/// IOCP / `io_uring` / HTTP / S3; IOCP Page Cache hits may return `MaybeAsync::Ready` with zero boxing).
+/// General dual-mode opaque random-access reader boundary for `BlobPlan`:
+/// serves both async storage sources (`NtIocp`, `UnixAsync`, future HTTP/S3) and stateful/cached
+/// operator barriers (`BlockCache`, `FlateStream`, `7z`, `RAR`) that outer `subrange`/`KernelChain`
+/// folding cannot penetrate.
 ///
-/// Contract: must return `len` bytes unless EOF is reached (short read implies EOF).
-///
-/// TODO(v0.2): Evaluate upgrading the owned read output from `Vec<u8>` to `Bytes` (or a
-/// pooled owned buffer backed by `Bytes::from_owner`) so empty-kernel reads hitting
-/// `BlobLeaf::Memory` / `CachedBlobLeaf` can hand zero-copy slices directly to async sinks
-/// (`dav-server` / `fuse3`) and avoid per-request `Vec` allocation churn under high concurrency.
-pub trait AsyncBlobLeaf: Send + Sync {
-    fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>>;
+/// Contract: `read_owned` returns cheap-to-slice [`Bytes`] (`<= len` bytes; short read implies EOF),
+/// enabling zero-copy slice handoff from `Memory` / `BlockCache` / archive caches straight to async
+/// sinks (`dav-server` / `fuse3`) and CoW kernel execution via `Bytes::try_into_mut`.
+pub trait BlobReader: Send + Sync {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>>;
 
     /// Optional direct-write fast path for synchronous sinks (`Dokany` / `fuser` / `BlobExecutor::read_into`).
-    /// Leaves that can serve hits or sync misses directly into `dst` (e.g. `BlockCache`) override
-    /// this to avoid allocating an intermediate `Vec<u8>` bounce buffer and extra memcpy.
+    /// Readers that can serve cache hits or sync upstreams directly into `dst` (e.g. `BlockCache`,
+    /// `FlateStream`) override this to avoid allocating an intermediate bounce buffer.
     fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
-        ReadIntoOut::from_maybe_async(self.read_at(ctx, offset, dst.len()), dst)
+        ReadIntoOut::from_maybe_async(self.read_owned(ctx, offset, dst.len()), dst)
     }
 }
 
-#[derive(Clone)]
-enum BlobLeaf {
-    Memory(Arc<[u8]>),
-    Sync(Arc<dyn SyncBlobLeaf>),
-    Async(Arc<dyn AsyncBlobLeaf>),
-}
-
-impl fmt::Debug for BlobLeaf {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Memory(b) => f.debug_tuple("Memory").field(&b.len()).finish(),
-            Self::Sync(_) => f.write_str("Sync(..)"),
-            Self::Async(_) => f.write_str("Async(..)"),
-        }
-    }
+struct TransformPlan {
+    upstreams: Box<[BlobPlan]>,
+    op: Arc<dyn GatherTransform>,
 }
 
 #[derive(Clone)]
 enum BlobSource {
-    Leaf(BlobLeaf),
+    Memory(Bytes),
+    Sync(Arc<dyn SyncBlobReader>),
+    Async(Arc<dyn BlobReader>),
     Extents(ExtentTable),
-    Transform {
-        upstreams: Arc<[Arc<BlobPlan>]>,
-        op: Arc<dyn GatherTransform>,
-    },
+    Transform(Arc<TransformPlan>),
 }
 
 impl fmt::Debug for BlobSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Leaf(leaf) => f.debug_tuple("Leaf").field(leaf).finish(),
+            Self::Memory(b) => f.debug_tuple("Memory").field(&b.len()).finish(),
+            Self::Sync(_) => f.write_str("Sync(..)"),
+            Self::Async(_) => f.write_str("Async(..)"),
             Self::Extents(t) => f.debug_tuple("Extents").field(t).finish(),
-            Self::Transform { upstreams, op } => f
+            Self::Transform(tf) => f
                 .debug_struct("Transform")
-                .field("upstream_count", &upstreams.len())
-                .field("logical_size", &op.logical_size())
+                .field("upstream_count", &tf.upstreams.len())
+                .field("logical_size", &tf.op.logical_size())
                 .finish(),
         }
     }
 }
 
-/// Immutable, cheaply cloneable, random-access flattened read plan.
+/// Immutable, `O(1)` zero-allocation-clone random-access read plan.
 /// Private fields enforce phase-bias compensation and algebraic kernel folding.
 #[derive(Debug, Clone)]
 pub struct BlobPlan {
@@ -248,27 +244,35 @@ pub struct BlobPlan {
     kernels: KernelChain,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<BlobPlan>() == 80);
+    assert!(std::mem::size_of::<KernelChain>() == 16);
+    assert!(std::mem::size_of::<ExtentTable>() == 16);
+};
+
 impl BlobPlan {
-    pub fn from_memory(bytes: Arc<[u8]>) -> Self {
+    pub fn from_memory(bytes: impl Into<Bytes>) -> Self {
+        let bytes = bytes.into();
         let len = bytes.len() as u64;
         Self {
-            source: BlobSource::Leaf(BlobLeaf::Memory(bytes)),
+            source: BlobSource::Memory(bytes),
             range: LogicalRange::exact(0, len),
             kernels: KernelChain::new(),
         }
     }
 
-    pub fn from_sync_leaf(leaf: Arc<dyn SyncBlobLeaf>, range: LogicalRange) -> Self {
+    pub fn from_sync_reader(reader: Arc<dyn SyncBlobReader>, range: LogicalRange) -> Self {
         Self {
-            source: BlobSource::Leaf(BlobLeaf::Sync(leaf)),
+            source: BlobSource::Sync(reader),
             range,
             kernels: KernelChain::new(),
         }
     }
 
-    pub fn from_async_leaf(leaf: Arc<dyn AsyncBlobLeaf>, range: LogicalRange) -> Self {
+    pub fn from_reader(reader: Arc<dyn BlobReader>, range: LogicalRange) -> Self {
         Self {
-            source: BlobSource::Leaf(BlobLeaf::Async(leaf)),
+            source: BlobSource::Async(reader),
             range,
             kernels: KernelChain::new(),
         }
@@ -283,10 +287,16 @@ impl BlobPlan {
         }
     }
 
-    pub fn from_transform(upstreams: Arc<[Arc<BlobPlan>]>, op: Arc<dyn GatherTransform>) -> Self {
+    pub fn from_transform(
+        upstreams: impl Into<Box<[BlobPlan]>>,
+        op: Arc<dyn GatherTransform>,
+    ) -> Self {
         let len = op.logical_size();
         Self {
-            source: BlobSource::Transform { upstreams, op },
+            source: BlobSource::Transform(Arc::new(TransformPlan {
+                upstreams: upstreams.into(),
+                op,
+            })),
             range: LogicalRange::exact(0, len),
             kernels: KernelChain::new(),
         }
@@ -324,10 +334,10 @@ impl BlobPlan {
 }
 
 /// Sync-sink return type with zero illegal states: either `dst` is already filled in-place,
-/// or an async future producing owned `Vec<u8>` is returned (e.g. `STATUS_PENDING` / `block_on`).
+/// or an async future producing owned [`Bytes`] is returned (e.g. `STATUS_PENDING` / `block_on`).
 pub enum ReadIntoOut {
     Filled(usize),
-    Pending(BoxFuture<'static, VfsResult<Vec<u8>>>),
+    Pending(BoxFuture<'static, VfsResult<Bytes>>),
 }
 
 impl ReadIntoOut {
@@ -335,7 +345,7 @@ impl ReadIntoOut {
     /// copies `Ready(Ok(bytes))` into `dst` inline, surfaces `Ready(Err(e))` immediately,
     /// and forwards `Pending(fut)` unchanged.
     pub fn from_maybe_async(
-        ma: MaybeAsync<VfsResult<Vec<u8>>>,
+        ma: MaybeAsync<VfsResult<Bytes>>,
         dst: &mut [u8],
     ) -> VfsResult<Self> {
         match ma.try_into_ready() {
@@ -381,83 +391,77 @@ impl BlobExecutor {
         }
 
         match &plan.source {
-            BlobSource::Leaf(BlobLeaf::Memory(bytes)) => {
+            BlobSource::Memory(bytes) => {
                 let n = read_memory_slice(bytes, phys_offset, &mut dst[..take]);
                 plan.kernels.apply(offset, &mut dst[..n]);
                 Ok(ReadIntoOut::Filled(n))
             }
-            BlobSource::Leaf(BlobLeaf::Sync(leaf)) => {
-                let n = leaf.read_at(ctx, phys_offset, &mut dst[..take])?.min(take);
+            BlobSource::Sync(reader) => {
+                let n = reader.read_at(ctx, phys_offset, &mut dst[..take])?.min(take);
                 plan.kernels.apply(offset, &mut dst[..n]);
                 Ok(ReadIntoOut::Filled(n))
             }
-            BlobSource::Leaf(BlobLeaf::Async(leaf)) => {
-                match leaf.read_into(ctx, phys_offset, &mut dst[..take])? {
+            BlobSource::Async(reader) => {
+                match reader.read_into(ctx, phys_offset, &mut dst[..take])? {
                     ReadIntoOut::Filled(n) => {
                         let n = n.min(take);
                         plan.kernels.apply(offset, &mut dst[..n]);
                         Ok(ReadIntoOut::Filled(n))
                     }
                     ReadIntoOut::Pending(fut) => {
-                        let kernels = plan.kernels.clone();
-                        Ok(ReadIntoOut::Pending(Box::pin(async move {
-                            let mut vec = fut.await?;
-                            vec.truncate(take);
-                            kernels.apply(offset, &mut vec);
-                            Ok(vec)
-                        })))
+                        if plan.kernels.is_empty() {
+                            Ok(ReadIntoOut::Pending(fut))
+                        } else {
+                            let kernels = plan.kernels.clone();
+                            Ok(ReadIntoOut::Pending(Box::pin(async move {
+                                let bytes = fut.await?;
+                                Ok(apply_kernels_bytes(bytes, &kernels, offset, take))
+                            })))
+                        }
                     }
                 }
             }
             BlobSource::Extents(table) => {
                 Self::read_extents_into(plan, table, ctx, offset, phys_offset, &mut dst[..take])
             }
-            BlobSource::Transform { upstreams, op } => Self::read_transform_into(
-                plan,
-                upstreams,
-                op,
-                ctx,
-                offset,
-                phys_offset,
-                &mut dst[..take],
-            ),
+            BlobSource::Transform(tf) => {
+                Self::read_transform_into(plan, tf, ctx, offset, phys_offset, &mut dst[..take])
+            }
         }
     }
 
     /// Entry point for asynchronous event-loop sinks (WebDAV / NFSv3 / fuse3).
-    ///
-    /// TODO(v0.2): Consider evolving owned output from `Vec<u8>` to `Bytes` / pooled buffer
-    /// (see [`AsyncBlobLeaf`]) if async throughput profiling shows copy or allocator pressure.
+    /// Returns cheap-to-slice [`Bytes`]: empty-kernel reads hitting `Memory`, `BlockCache`, or
+    /// archive caches hand zero-copy slices directly to the transport without copying.
     pub fn read_owned(
         plan: &BlobPlan,
         ctx: &IoCtx,
         offset: u64,
         len: usize,
-    ) -> MaybeAsync<VfsResult<Vec<u8>>> {
+    ) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
         let Some((phys_offset, take)) = clamp_read(plan.range, offset, len) else {
-            return MaybeAsync::ready(Ok(Vec::new()));
+            return MaybeAsync::ready(Ok(Bytes::new()));
         };
         if take == 0 {
-            return MaybeAsync::ready(Ok(Vec::new()));
+            return MaybeAsync::ready(Ok(Bytes::new()));
         }
 
         match &plan.source {
-            BlobSource::Leaf(BlobLeaf::Memory(bytes)) => {
+            BlobSource::Memory(bytes) => {
                 let Ok(start) = usize::try_from(phys_offset) else {
-                    return MaybeAsync::ready(Ok(Vec::new()));
+                    return MaybeAsync::ready(Ok(Bytes::new()));
                 };
                 let start = start.min(bytes.len());
                 let end = start.saturating_add(take).min(bytes.len());
-                let mut out = bytes[start..end].to_vec();
-                plan.kernels.apply(offset, &mut out);
-                MaybeAsync::ready(Ok(out))
+                let slice = bytes.slice(start..end);
+                MaybeAsync::ready(Ok(apply_kernels_bytes(slice, &plan.kernels, offset, take)))
             }
-            BlobSource::Leaf(BlobLeaf::Sync(leaf)) => {
-                let res = read_sync_leaf_owned(
-                    leaf.as_ref(),
+            BlobSource::Sync(reader) => {
+                let res = read_sync_reader_owned(
+                    reader.as_ref(),
                     ctx,
                     phys_offset,
                     take,
@@ -466,13 +470,13 @@ impl BlobExecutor {
                 match res {
                     Ok(mut out) => {
                         plan.kernels.apply(offset, &mut out);
-                        MaybeAsync::ready(Ok(out))
+                        MaybeAsync::ready(Ok(Bytes::from(out)))
                     }
                     Err(e) => MaybeAsync::ready(Err(e)),
                 }
             }
-            BlobSource::Leaf(BlobLeaf::Async(leaf)) => finish_async_leaf_read(
-                leaf.read_at(ctx, phys_offset, take),
+            BlobSource::Async(reader) => finish_async_reader_read(
+                reader.read_owned(ctx, phys_offset, take),
                 &plan.kernels,
                 offset,
                 take,
@@ -483,39 +487,15 @@ impl BlobExecutor {
                 } else {
                     take
                 };
-                let mut buf = vec![0u8; cap];
-                match Self::read_extents_into(plan, table, ctx, offset, phys_offset, &mut buf) {
-                    Ok(ReadIntoOut::Filled(n)) => {
-                        buf.truncate(n);
-                        MaybeAsync::ready(Ok(buf))
-                    }
-                    Ok(ReadIntoOut::Pending(fut)) => MaybeAsync::from_boxed(fut),
-                    Err(e) => MaybeAsync::ready(Err(e)),
-                }
+                Self::read_extents_owned(plan, table, ctx, offset, phys_offset, cap)
             }
-            BlobSource::Transform { upstreams, op } => {
-                let avail = op.logical_size().saturating_sub(phys_offset);
+            BlobSource::Transform(tf) => {
+                let avail = tf.op.logical_size().saturating_sub(phys_offset);
                 let cap = (take as u64).min(avail) as usize;
                 if cap == 0 {
-                    return MaybeAsync::ready(Ok(Vec::new()));
+                    return MaybeAsync::ready(Ok(Bytes::new()));
                 }
-                let mut buf = vec![0u8; cap];
-                match Self::read_transform_into(
-                    plan,
-                    upstreams,
-                    op,
-                    ctx,
-                    offset,
-                    phys_offset,
-                    &mut buf,
-                ) {
-                    Ok(ReadIntoOut::Filled(n)) => {
-                        buf.truncate(n);
-                        MaybeAsync::ready(Ok(buf))
-                    }
-                    Ok(ReadIntoOut::Pending(fut)) => MaybeAsync::from_boxed(fut),
-                    Err(e) => MaybeAsync::ready(Err(e)),
-                }
+                Self::read_transform_owned(plan, tf, ctx, offset, phys_offset, cap)
             }
         }
     }
@@ -545,6 +525,45 @@ impl BlobExecutor {
             offset += written as u64;
         }
         Ok(offset)
+    }
+
+    fn read_extents_owned(
+        plan: &BlobPlan,
+        table: &ExtentTable,
+        ctx: &IoCtx,
+        logical_offset: u64,
+        phys_offset: u64,
+        cap: usize,
+    ) -> MaybeAsync<VfsResult<Bytes>> {
+        let Some(mut cursor) = ExtentCursor::new(table, phys_offset, cap) else {
+            return MaybeAsync::ready(Ok(Bytes::new()));
+        };
+        // Fast path: single extent segment covers the entire read -> delegate directly with
+        // zero upfront `vec![0u8; cap]` allocation and zero extra boxing when kernels are empty.
+        if let Some(ExtentStep::Read {
+            child,
+            offset,
+            take,
+        }) = cursor.next_step(table, 0)
+            && take == cap
+        {
+            return finish_async_reader_read(
+                Self::read_owned(child, ctx, offset, take),
+                &plan.kernels,
+                logical_offset,
+                take,
+            );
+        }
+
+        let mut buf = vec![0u8; cap];
+        match Self::read_extents_into(plan, table, ctx, logical_offset, phys_offset, &mut buf) {
+            Ok(ReadIntoOut::Filled(n)) => {
+                buf.truncate(n);
+                MaybeAsync::ready(Ok(Bytes::from(buf)))
+            }
+            Ok(ReadIntoOut::Pending(fut)) => MaybeAsync::from_boxed(fut),
+            Err(e) => MaybeAsync::ready(Err(e)),
+        }
     }
 
     fn read_extents_into(
@@ -579,6 +598,16 @@ impl BlobExecutor {
                         }
                     }
                     ReadIntoOut::Pending(first_fut) => {
+                        if written == 0 && take == cursor.target_len {
+                            if plan.kernels.is_empty() {
+                                return Ok(ReadIntoOut::Pending(first_fut));
+                            }
+                            let kernels = plan.kernels.clone();
+                            return Ok(ReadIntoOut::Pending(Box::pin(async move {
+                                let bytes = first_fut.await?;
+                                Ok(apply_kernels_bytes(bytes, &kernels, logical_offset, take))
+                            })));
+                        }
                         let mut out = Vec::with_capacity(cursor.target_len);
                         out.extend_from_slice(&dst[..written]);
                         let table = table.clone();
@@ -612,7 +641,7 @@ impl BlobExecutor {
                                 }
                             }
                             kernels.apply(logical_offset, &mut out);
-                            Ok(out)
+                            Ok(Bytes::from(out))
                         })));
                     }
                 },
@@ -623,16 +652,44 @@ impl BlobExecutor {
         Ok(ReadIntoOut::Filled(written))
     }
 
+    fn read_transform_owned(
+        plan: &BlobPlan,
+        tf: &Arc<TransformPlan>,
+        ctx: &IoCtx,
+        logical_offset: u64,
+        phys_offset: u64,
+        total_take: usize,
+    ) -> MaybeAsync<VfsResult<Bytes>> {
+        // Fast path: single transform window (<= 1 MiB) avoids upfront `vec![0u8; total_take]`
+        // allocation on async Pending and skips extra boxing when kernels are empty.
+        if total_take <= MAX_TRANSFORM_WINDOW {
+            let ma = match execute_transform_window_owned(tf, ctx, phys_offset, total_take) {
+                Ok(ma) => ma,
+                Err(e) => return MaybeAsync::ready(Err(e)),
+            };
+            return finish_async_reader_read(ma, &plan.kernels, logical_offset, total_take);
+        }
+
+        let mut buf = vec![0u8; total_take];
+        match Self::read_transform_into(plan, tf, ctx, logical_offset, phys_offset, &mut buf) {
+            Ok(ReadIntoOut::Filled(n)) => {
+                buf.truncate(n);
+                MaybeAsync::ready(Ok(Bytes::from(buf)))
+            }
+            Ok(ReadIntoOut::Pending(fut)) => MaybeAsync::from_boxed(fut),
+            Err(e) => MaybeAsync::ready(Err(e)),
+        }
+    }
+
     fn read_transform_into(
         plan: &BlobPlan,
-        upstreams: &Arc<[Arc<BlobPlan>]>,
-        op: &Arc<dyn GatherTransform>,
+        tf: &Arc<TransformPlan>,
         ctx: &IoCtx,
         logical_offset: u64,
         phys_offset: u64,
         dst: &mut [u8],
     ) -> VfsResult<ReadIntoOut> {
-        let avail = op.logical_size().saturating_sub(phys_offset);
+        let avail = tf.op.logical_size().saturating_sub(phys_offset);
         let total_take = (dst.len() as u64).min(avail) as usize;
         if total_take == 0 {
             return Ok(ReadIntoOut::Filled(0));
@@ -642,9 +699,8 @@ impl BlobExecutor {
         while let Some((win_phys, win_len)) = next_transform_window(phys_offset, total_take, written)
         {
             ctx.cancel.check()?;
-            match execute_transform_window(
-                upstreams,
-                op,
+            match execute_transform_window_into(
+                tf,
                 ctx,
                 win_phys,
                 &mut dst[written..written + win_len],
@@ -656,20 +712,21 @@ impl BlobExecutor {
                     }
                 }
                 ReadIntoOut::Pending(first_win_fut) => {
-                    let kernels = plan.kernels.clone();
                     if written == 0 && win_len == total_take {
+                        if plan.kernels.is_empty() {
+                            return Ok(ReadIntoOut::Pending(first_win_fut));
+                        }
+                        let kernels = plan.kernels.clone();
                         return Ok(ReadIntoOut::Pending(Box::pin(async move {
-                            let mut out = first_win_fut.await?;
-                            out.truncate(win_len);
-                            kernels.apply(logical_offset, &mut out);
-                            Ok(out)
+                            let bytes = first_win_fut.await?;
+                            Ok(apply_kernels_bytes(bytes, &kernels, logical_offset, win_len))
                         })));
                     }
                     let mut out = Vec::with_capacity(total_take);
                     out.extend_from_slice(&dst[..written]);
-                    let upstreams = Arc::clone(upstreams);
-                    let op = Arc::clone(op);
+                    let tf = Arc::clone(tf);
                     let ctx = ctx.clone();
+                    let kernels = plan.kernels.clone();
                     return Ok(ReadIntoOut::Pending(Box::pin(async move {
                         let first_chunk = first_win_fut.await?;
                         let got = first_chunk.len().min(win_len);
@@ -679,14 +736,9 @@ impl BlobExecutor {
                                 next_transform_window(phys_offset, total_take, out.len())
                             {
                                 ctx.cancel.check()?;
-                                let chunk = execute_transform_window_owned(
-                                    &upstreams,
-                                    &op,
-                                    &ctx,
-                                    next_phys,
-                                    next_len,
-                                )
-                                .await?;
+                                let chunk =
+                                    execute_transform_window_owned(&tf, &ctx, next_phys, next_len)?
+                                        .await?;
                                 let n = chunk.len().min(next_len);
                                 out.extend_from_slice(&chunk[..n]);
                                 if n < next_len {
@@ -695,7 +747,7 @@ impl BlobExecutor {
                             }
                         }
                         kernels.apply(logical_offset, &mut out);
-                        Ok(out)
+                        Ok(Bytes::from(out))
                     })));
                 }
             }
@@ -850,7 +902,7 @@ fn finish_transform_execute(
     merged: &[MergedSpan],
     slab: &[u8],
     async_start: usize,
-    async_bufs: &[Vec<u8>],
+    async_bufs: &[Bytes],
     slice_map: &[Option<SliceRef>],
     dst: &mut [u8],
 ) -> VfsResult<usize> {
@@ -884,17 +936,45 @@ fn finish_transform_execute(
     Ok(written)
 }
 
-fn finish_async_leaf_read(
-    ma: MaybeAsync<VfsResult<Vec<u8>>>,
+#[inline]
+fn apply_kernels_bytes(
+    mut bytes: Bytes,
     kernels: &KernelChain,
     offset: u64,
     take: usize,
-) -> MaybeAsync<VfsResult<Vec<u8>>> {
-    let apply = move |res: VfsResult<Vec<u8>>, kernels: &KernelChain| -> VfsResult<Vec<u8>> {
-        let mut vec = res?;
-        vec.truncate(take);
-        kernels.apply(offset, &mut vec);
-        Ok(vec)
+) -> Bytes {
+    if bytes.len() > take {
+        bytes.truncate(take);
+    }
+    if kernels.is_empty() || bytes.is_empty() {
+        return bytes;
+    }
+    // Zero-copy fast path for uniquely-owned Bytes (from Vec / BytesMut, refcount == 1);
+    // falls back to single CoW copy for shared slices (`Memory` / `BlockCache` / archive cache).
+    match bytes.try_into_mut() {
+        Ok(mut bm) => {
+            kernels.apply(offset, &mut bm);
+            bm.freeze()
+        }
+        Err(shared) => {
+            let mut copy = shared.to_vec();
+            kernels.apply(offset, &mut copy);
+            Bytes::from(copy)
+        }
+    }
+}
+
+fn finish_async_reader_read(
+    ma: MaybeAsync<VfsResult<Bytes>>,
+    kernels: &KernelChain,
+    offset: u64,
+    take: usize,
+) -> MaybeAsync<VfsResult<Bytes>> {
+    if kernels.is_empty() {
+        return ma;
+    }
+    let apply = move |res: VfsResult<Bytes>, kernels: &KernelChain| -> VfsResult<Bytes> {
+        Ok(apply_kernels_bytes(res?, kernels, offset, take))
     };
     match ma.try_into_ready() {
         Ok(res) => MaybeAsync::ready(apply(res, kernels)),
@@ -916,7 +996,7 @@ enum ExtentStep<'a> {
         take: usize,
     },
     Read {
-        child: &'a Arc<BlobPlan>,
+        child: &'a BlobPlan,
         offset: u64,
         take: usize,
     },
@@ -933,16 +1013,21 @@ impl ExtentCursor {
     }
 
     fn next_step<'a>(&mut self, table: &'a ExtentTable, written: usize) -> Option<ExtentStep<'a>> {
-        if written >= self.target_len || self.seg_idx >= table.segments.len() {
+        if written >= self.target_len || self.seg_idx >= table.entries.len() {
             return None;
         }
-        let seg = &table.segments[self.seg_idx];
-        let seg_avail = seg.len - self.seg_off;
+        let entry = &table.entries[self.seg_idx];
+        let seg_start = if self.seg_idx == 0 {
+            0
+        } else {
+            table.entries[self.seg_idx - 1].end
+        };
+        let seg_avail = (entry.end - seg_start) - self.seg_off;
         let take = ((self.target_len - written) as u64).min(seg_avail) as usize;
         let offset = self.seg_off;
         self.seg_idx += 1;
         self.seg_off = 0;
-        Some(match &seg.source {
+        Some(match &entry.source {
             None => ExtentStep::Zero { take },
             Some(child) => ExtentStep::Read {
                 child,
@@ -962,32 +1047,43 @@ fn next_transform_window(phys_offset: u64, total_take: usize, written: usize) ->
     Some((phys_offset + written as u64, win_len))
 }
 
-fn execute_transform_window(
-    upstreams: &Arc<[Arc<BlobPlan>]>,
-    op: &Arc<dyn GatherTransform>,
+enum WindowFetch {
+    Ready {
+        merged: Vec<MergedSpan>,
+        slab: Vec<u8>,
+        slice_map: Vec<Option<SliceRef>>,
+    },
+    Pending(BoxFuture<'static, VfsResult<Bytes>>),
+}
+
+fn fetch_transform_window(
+    tf: &Arc<TransformPlan>,
     ctx: &IoCtx,
     phys_offset: u64,
-    dst: &mut [u8],
-) -> VfsResult<ReadIntoOut> {
+    win_len: usize,
+) -> VfsResult<WindowFetch> {
     let mut reads = Vec::new();
-    op.plan_gather(phys_offset, dst.len(), &mut reads)?;
+    tf.op.plan_gather(phys_offset, win_len, &mut reads)?;
     let (merged, slice_map, total_bytes) = coalesce_gather_reads(
         &reads,
-        upstreams.len(),
-        op.max_gather_bytes(),
-        op.coalesce_gap_bytes(),
+        tf.upstreams.len(),
+        tf.op.max_gather_bytes(),
+        tf.op.coalesce_gap_bytes(),
     )?;
 
     if merged.is_empty() {
-        let n = finish_transform_execute(op.as_ref(), phys_offset, &[], &[], 0, &[], &slice_map, dst)?;
-        return Ok(ReadIntoOut::Filled(n));
+        return Ok(WindowFetch::Ready {
+            merged: Vec::new(),
+            slab: Vec::new(),
+            slice_map,
+        });
     }
 
     let mut slab = vec![0u8; total_bytes];
     for (idx, m) in merged.iter().enumerate() {
         ctx.cancel.check()?;
         let dst_slice = &mut slab[m.slab_off..m.slab_off + m.len];
-        match BlobExecutor::read_into(&upstreams[m.upstream_idx], ctx, m.offset, dst_slice)? {
+        match BlobExecutor::read_into(&tf.upstreams[m.upstream_idx], ctx, m.offset, dst_slice)? {
             ReadIntoOut::Filled(n) => {
                 if n < m.len {
                     return Err(VfsError::corrupt_archive(
@@ -999,18 +1095,16 @@ fn execute_transform_window(
                 // Release unused slab immediately if the very first span went async; otherwise
                 // keep the populated sync prefix `0..idx` and fetch `idx..` concurrently.
                 let slab_prefix = if idx == 0 { Vec::new() } else { slab };
-                let upstreams = Arc::clone(upstreams);
-                let op = Arc::clone(op);
+                let tf = Arc::clone(tf);
                 let ctx = ctx.clone();
-                let dst_len = dst.len();
-                return Ok(ReadIntoOut::Pending(Box::pin(async move {
-                    let mut futs: Vec<BoxFuture<'static, VfsResult<Vec<u8>>>> =
+                return Ok(WindowFetch::Pending(Box::pin(async move {
+                    let mut futs: Vec<BoxFuture<'static, VfsResult<Bytes>>> =
                         Vec::with_capacity(merged.len() - idx);
                     futs.push(first_fut);
                     for next in &merged[idx + 1..] {
                         ctx.cancel.check()?;
                         let ma = BlobExecutor::read_owned(
-                            &upstreams[next.upstream_idx],
+                            &tf.upstreams[next.upstream_idx],
                             &ctx,
                             next.offset,
                             next.len,
@@ -1028,9 +1122,9 @@ fn execute_transform_window(
                             ));
                         }
                     }
-                    let mut out = vec![0u8; dst_len];
+                    let mut out = vec![0u8; win_len];
                     let n = finish_transform_execute(
-                        op.as_ref(),
+                        tf.op.as_ref(),
                         phys_offset,
                         &merged,
                         &slab_prefix,
@@ -1040,39 +1134,74 @@ fn execute_transform_window(
                         &mut out,
                     )?;
                     out.truncate(n);
-                    Ok(out)
+                    Ok(Bytes::from(out))
                 })));
             }
         }
     }
 
-    let n = finish_transform_execute(
-        op.as_ref(),
-        phys_offset,
-        &merged,
-        &slab,
-        merged.len(),
-        &[],
-        &slice_map,
-        dst,
-    )?;
-    Ok(ReadIntoOut::Filled(n))
+    Ok(WindowFetch::Ready {
+        merged,
+        slab,
+        slice_map,
+    })
 }
 
-async fn execute_transform_window_owned(
-    upstreams: &Arc<[Arc<BlobPlan>]>,
-    op: &Arc<dyn GatherTransform>,
+fn execute_transform_window_into(
+    tf: &Arc<TransformPlan>,
+    ctx: &IoCtx,
+    phys_offset: u64,
+    dst: &mut [u8],
+) -> VfsResult<ReadIntoOut> {
+    match fetch_transform_window(tf, ctx, phys_offset, dst.len())? {
+        WindowFetch::Ready {
+            merged,
+            slab,
+            slice_map,
+        } => {
+            let n = finish_transform_execute(
+                tf.op.as_ref(),
+                phys_offset,
+                &merged,
+                &slab,
+                merged.len(),
+                &[],
+                &slice_map,
+                dst,
+            )?;
+            Ok(ReadIntoOut::Filled(n))
+        }
+        WindowFetch::Pending(fut) => Ok(ReadIntoOut::Pending(fut)),
+    }
+}
+
+fn execute_transform_window_owned(
+    tf: &Arc<TransformPlan>,
     ctx: &IoCtx,
     phys_offset: u64,
     win_len: usize,
-) -> VfsResult<Vec<u8>> {
-    let mut out = vec![0u8; win_len];
-    match execute_transform_window(upstreams, op, ctx, phys_offset, &mut out)? {
-        ReadIntoOut::Filled(n) => {
+) -> VfsResult<MaybeAsync<VfsResult<Bytes>>> {
+    match fetch_transform_window(tf, ctx, phys_offset, win_len)? {
+        WindowFetch::Ready {
+            merged,
+            slab,
+            slice_map,
+        } => {
+            let mut out = vec![0u8; win_len];
+            let n = finish_transform_execute(
+                tf.op.as_ref(),
+                phys_offset,
+                &merged,
+                &slab,
+                merged.len(),
+                &[],
+                &slice_map,
+                &mut out,
+            )?;
             out.truncate(n);
-            Ok(out)
+            Ok(MaybeAsync::ready(Ok(Bytes::from(out))))
         }
-        ReadIntoOut::Pending(fut) => fut.await,
+        WindowFetch::Pending(fut) => Ok(MaybeAsync::from_boxed(fut)),
     }
 }
 
@@ -1102,8 +1231,8 @@ fn read_memory_slice(bytes: &[u8], phys_offset: u64, dst: &mut [u8]) -> usize {
     n
 }
 
-fn read_sync_leaf_owned(
-    leaf: &dyn SyncBlobLeaf,
+fn read_sync_reader_owned(
+    reader: &dyn SyncBlobReader,
     ctx: &IoCtx,
     phys_offset: u64,
     take: usize,
@@ -1111,7 +1240,7 @@ fn read_sync_leaf_owned(
 ) -> VfsResult<Vec<u8>> {
     if !is_live_eof || take <= LIVE_EOF_INITIAL_CHUNK {
         let mut buf = vec![0u8; take];
-        let n = leaf.read_at(ctx, phys_offset, &mut buf)?.min(take);
+        let n = reader.read_at(ctx, phys_offset, &mut buf)?.min(take);
         buf.truncate(n);
         return Ok(buf);
     }
@@ -1125,7 +1254,7 @@ fn read_sync_leaf_owned(
         let step = (take - out.len()).min(chunk_size);
         let prev_len = out.len();
         out.resize(prev_len + step, 0);
-        let n = leaf
+        let n = reader
             .read_at(ctx, cur_off, &mut out[prev_len..prev_len + step])?
             .min(step);
         out.truncate(prev_len + n);

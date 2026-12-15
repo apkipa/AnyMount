@@ -158,7 +158,7 @@ fn overlay_ancestor_file_over_dir_truncation_and_subrange_xor() {
     .unwrap();
     assert_eq!(meta.blob_fingerprint().unwrap().size, Some(10));
     let bytes = block_on_sync_future(BlobExecutor::read_owned(&plan, &ctx, 0, 32)).unwrap();
-    assert_eq!(bytes, b"0123456789");
+    assert_eq!(&bytes[..], b"0123456789");
 }
 
 #[cfg(windows)]
@@ -312,7 +312,7 @@ fn dual_sink_sync_and_iocp_share_overlay_state_on_real_win32_files() {
         true,
     ))
     .unwrap();
-    block_on_iocp(handle.write_owned(&ctx, WriteOffset::Append, b"_via_iocp".to_vec())).unwrap();
+    block_on_iocp(handle.write_owned(&ctx, WriteOffset::Append, anymount_core::Bytes::from_static(b"_via_iocp"))).unwrap();
     block_on_iocp(handle.flush(&ctx)).unwrap();
     drop(handle);
 

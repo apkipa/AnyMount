@@ -1,17 +1,20 @@
-//! True Sans-I/O streaming DEFLATE / Zlib decompression leaf (`FlateStreamLeaf`) and bounded
+//! True Sans-I/O streaming DEFLATE / Zlib decompression reader (`FlateStreamReader`) and bounded
 //! in-memory decompression helper (`decompress_flate_bytes`).
 
 use std::io::Read;
 use std::sync::Arc;
 
-use anymount_core::{AsyncBlobLeaf, BlobExecutor, BlobPlan, IoCtx, MaybeAsync, VfsError, VfsResult};
+use anymount_core::{
+    BlobExecutor, BlobPlan, BlobReader, BoxFuture, Bytes, IoCtx, MaybeAsync, ReadIntoOut, VfsError,
+    VfsResult,
+};
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use flate2::{Decompress, FlushDecompress, Status};
 use parking_lot::Mutex;
 
 use crate::READ_AHEAD_BYTES;
 
-/// Compression framing supported by [`FlateStreamLeaf`] and [`decompress_flate_bytes`].
+/// Compression framing supported by [`FlateStreamReader`] and [`decompress_flate_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlateKind {
     RawDeflate,
@@ -23,13 +26,71 @@ enum FlateStep {
     NeedInput { in_offset: u64, len: usize },
 }
 
+enum FlateInput {
+    Owned(Vec<u8>),
+    Shared(Bytes),
+}
+
+impl FlateInput {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(b) => b,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        match self {
+            Self::Owned(v) => v.clear(),
+            Self::Shared(b) => *b = Bytes::new(),
+        }
+    }
+
+    #[inline]
+    fn drain_prefix(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        match self {
+            Self::Owned(v) => {
+                v.drain(..n);
+            }
+            Self::Shared(b) => {
+                *b = b.slice(n..);
+            }
+        }
+    }
+
+    fn make_owned_mut(&mut self) -> &mut Vec<u8> {
+        if let Self::Shared(b) = self {
+            let owned = if b.is_empty() {
+                Vec::new()
+            } else {
+                b.to_vec()
+            };
+            *self = Self::Owned(owned);
+        }
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+}
+
 /// Pure Sans-I/O streaming DEFLATE / Zlib state machine powered directly by `flate2::Decompress`
 /// (zero `std::io::Read`, zero `block_on`, zero `blocking::unblock`, and completely agnostic to
 /// whether the upstream `BlobPlan` is sync or async).
 struct SansIoFlateState {
     decompress: Decompress,
     in_offset: u64,
-    in_buf: Vec<u8>,
+    in_buf: FlateInput,
     in_pos: usize,
     in_eof: bool,
     out_pos: u64,
@@ -41,7 +102,7 @@ impl SansIoFlateState {
         Self {
             decompress: Decompress::new(matches!(kind, FlateKind::Zlib)),
             in_offset: 0,
-            in_buf: Vec::new(),
+            in_buf: FlateInput::Owned(Vec::new()),
             in_pos: 0,
             in_eof: false,
             out_pos: 0,
@@ -49,17 +110,20 @@ impl SansIoFlateState {
         }
     }
 
-    fn feed_input(&mut self, chunk: Vec<u8>) {
+    fn feed_input(&mut self, chunk: Bytes) {
         if chunk.is_empty() {
             self.in_eof = true;
             return;
         }
         self.in_offset = self.in_offset.saturating_add(chunk.len() as u64);
-        if self.in_buf.is_empty() {
-            self.in_buf = chunk;
+        if self.in_pos >= self.in_buf.len() {
+            // Zero-copy & zero-alloc fast path: take ownership of the incoming `Bytes` directly.
+            self.in_buf = FlateInput::Shared(chunk);
             self.in_pos = 0;
         } else {
-            self.in_buf.extend_from_slice(&chunk);
+            self.in_buf.drain_prefix(self.in_pos);
+            self.in_pos = 0;
+            self.in_buf.make_owned_mut().extend_from_slice(&chunk);
         }
     }
 
@@ -70,7 +134,7 @@ impl SansIoFlateState {
             return None;
         }
         if self.in_pos > 0 {
-            self.in_buf.drain(..self.in_pos);
+            self.in_buf.drain_prefix(self.in_pos);
             self.in_pos = 0;
         }
         Some(FlateStep::NeedInput {
@@ -99,7 +163,7 @@ impl SansIoFlateState {
                 return Ok(need);
             }
 
-            let input = &self.in_buf[self.in_pos..];
+            let input = &self.in_buf.as_slice()[self.in_pos..];
             let flush = if self.in_eof && input.is_empty() {
                 FlushDecompress::Sync
             } else {
@@ -154,22 +218,20 @@ impl SansIoFlateState {
     }
 }
 
-/// True Sans-I/O streaming DEFLATE / Zlib [`AsyncBlobLeaf`]:
-/// - Drives `flate2::Decompress` directly against `BlobExecutor::read_owned` (`MaybeAsync`):
-///   zero `blocking::unblock`, zero `block_on`, zero sync/async inspection of upstream.
-/// - Sync upstreams run completely inline (`MaybeAsync::Ready`, 0 `Box::pin`); async upstreams
-///   suspend natively on `.await` with zero blocked worker threads.
-/// - Retains the active `Decompress` state across sequential `read_at` calls (`O(N)` streaming
-///   with only 64 KiB compressed input buffer + 32 KiB sliding window).
+/// True Sans-I/O streaming DEFLATE / Zlib [`BlobReader`]:
+/// - Drives `flate2::Decompress` directly against `BlobExecutor` (`read_into` on sync fast paths,
+///   `read_owned` on async paths): zero `blocking::unblock`, zero `block_on`.
+/// - Sync `read_into` inflates straight into caller `dst: &mut [u8]` while reusing the 64 KiB
+///   compressed `in_buf` (zero output `Vec` bounce copy and zero per-chunk input `Vec` allocs).
+/// - Async upstreams suspend natively on `.await` with zero blocked worker threads.
+/// - Retains the active `Decompress` state across sequential reads (`O(N)` streaming with only
+///   64 KiB compressed input buffer + 32 KiB sliding window).
 ///
-/// TODO(v0.2/stream_transform): Promote `SansIoFlateState` to a core Sans-I/O `StreamTransform`
-/// driven directly by `BlobExecutor` (shared with Zstd/BZip2/LZ4 `decompress` operators) so
-/// sync `read_into` inflates straight into caller `dst: &mut [u8]` with zero output `Vec` copy;
-/// also add incremental 32 KiB sliding-window Checkpoint snapshots (`inflateCopy` / seek_bridge)
-/// for O(1) backward random seek on huge Deflate streams. Once Rust stabilizes resumable
-/// coroutines, complex multi-step Sans-I/O parsers can also replace hand-written state enums.
+/// TODO(v0.2/stream_transform): Extract a shared generic Sans-I/O stream driver (shared with
+/// future Zstd/BZip2/LZ4 operators) and add incremental 32 KiB sliding-window checkpoint
+/// snapshots (`inflateCopy` / seek_bridge) for `O(1)` backward random seek on huge Deflate streams.
 #[derive(Clone)]
-pub struct FlateStreamLeaf {
+pub struct FlateStreamReader {
     compressed_plan: BlobPlan,
     compressed_size: u64,
     kind: FlateKind,
@@ -177,10 +239,10 @@ pub struct FlateStreamLeaf {
     live_state: Arc<Mutex<Option<SansIoFlateState>>>,
 }
 
-impl std::fmt::Debug for FlateStreamLeaf {
+impl std::fmt::Debug for FlateStreamReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let pos = self.live_state.lock().as_ref().map(|s| s.out_pos);
-        f.debug_struct("FlateStreamLeaf")
+        f.debug_struct("FlateStreamReader")
             .field("kind", &self.kind)
             .field("compressed_size", &self.compressed_size)
             .field("uncompressed_size", &self.uncompressed_size)
@@ -189,7 +251,7 @@ impl std::fmt::Debug for FlateStreamLeaf {
     }
 }
 
-impl FlateStreamLeaf {
+impl FlateStreamReader {
     pub fn new(
         compressed_plan: BlobPlan,
         compressed_size: u64,
@@ -205,6 +267,13 @@ impl FlateStreamLeaf {
         }
     }
 
+    fn take_state(&self, offset: u64) -> SansIoFlateState {
+        match self.live_state.lock().take() {
+            Some(s) if s.out_pos <= offset => s,
+            _ => SansIoFlateState::new(self.kind),
+        }
+    }
+
     fn park_if_live(&self, state: SansIoFlateState) {
         if !state.stream_end && state.out_pos < self.uncompressed_size {
             let mut g = self.live_state.lock();
@@ -213,25 +282,54 @@ impl FlateStreamLeaf {
             }
         }
     }
+
+    fn resume_async(
+        &self,
+        ctx: &IoCtx,
+        offset: u64,
+        mut state: SansIoFlateState,
+        mut out: Vec<u8>,
+        mut out_filled: usize,
+        first_fut: BoxFuture<'static, VfsResult<Bytes>>,
+    ) -> BoxFuture<'static, VfsResult<Bytes>> {
+        let reader = self.clone();
+        let ctx = ctx.clone();
+        Box::pin(async move {
+            state.feed_input(first_fut.await?);
+            loop {
+                ctx.cancel.check()?;
+                match state.step(reader.compressed_size, offset, &mut out, &mut out_filled)? {
+                    FlateStep::Done => {
+                        out.truncate(out_filled);
+                        reader.park_if_live(state);
+                        return Ok(Bytes::from(out));
+                    }
+                    FlateStep::NeedInput { in_offset, len } => {
+                        let chunk =
+                            BlobExecutor::read_owned(&reader.compressed_plan, &ctx, in_offset, len)
+                                .await?;
+                        state.feed_input(chunk);
+                    }
+                }
+            }
+        })
+    }
 }
 
-impl AsyncBlobLeaf for FlateStreamLeaf {
-    fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+impl BlobReader for FlateStreamReader {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
         if len == 0 || offset >= self.uncompressed_size || self.compressed_size == 0 {
-            return MaybeAsync::ready(Ok(Vec::new()));
+            return MaybeAsync::ready(Ok(Bytes::new()));
         }
         let want = self
             .uncompressed_size
             .saturating_sub(offset)
             .min(len as u64) as usize;
 
-        let mut state = match self.live_state.lock().take() {
-            Some(s) if s.out_pos <= offset => s,
-            _ => SansIoFlateState::new(self.kind),
-        };
+        let mut state = self.take_state(offset);
         let mut out = vec![0u8; want];
         let mut out_filled = 0usize;
 
@@ -243,7 +341,7 @@ impl AsyncBlobLeaf for FlateStreamLeaf {
                 Ok(FlateStep::Done) => {
                     out.truncate(out_filled);
                     self.park_if_live(state);
-                    return MaybeAsync::ready(Ok(out));
+                    return MaybeAsync::ready(Ok(Bytes::from(out)));
                 }
                 Ok(FlateStep::NeedInput { in_offset, len }) => {
                     match BlobExecutor::read_owned(&self.compressed_plan, ctx, in_offset, len)
@@ -252,40 +350,70 @@ impl AsyncBlobLeaf for FlateStreamLeaf {
                         Ok(Ok(chunk)) => state.feed_input(chunk),
                         Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
                         Err(first_fut) => {
-                            let leaf = self.clone();
-                            let ctx = ctx.clone();
-                            return MaybeAsync::pending(async move {
-                                state.feed_input(first_fut.await?);
-                                loop {
-                                    ctx.cancel.check()?;
-                                    match state.step(
-                                        leaf.compressed_size,
-                                        offset,
-                                        &mut out,
-                                        &mut out_filled,
-                                    )? {
-                                        FlateStep::Done => {
-                                            out.truncate(out_filled);
-                                            leaf.park_if_live(state);
-                                            return Ok(out);
-                                        }
-                                        FlateStep::NeedInput { in_offset, len } => {
-                                            let chunk = BlobExecutor::read_owned(
-                                                &leaf.compressed_plan,
-                                                &ctx,
-                                                in_offset,
-                                                len,
-                                            )
-                                            .await?;
-                                            state.feed_input(chunk);
-                                        }
-                                    }
-                                }
-                            });
+                            return MaybeAsync::from_boxed(
+                                self.resume_async(ctx, offset, state, out, out_filled, first_fut),
+                            );
                         }
                     }
                 }
                 Err(e) => return MaybeAsync::ready(Err(e)),
+            }
+        }
+    }
+
+    fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
+        ctx.cancel.check()?;
+        if dst.is_empty() || offset >= self.uncompressed_size || self.compressed_size == 0 {
+            return Ok(ReadIntoOut::Filled(0));
+        }
+        let want = self
+            .uncompressed_size
+            .saturating_sub(offset)
+            .min(dst.len() as u64) as usize;
+
+        let mut state = self.take_state(offset);
+        let mut out_filled = 0usize;
+
+        loop {
+            ctx.cancel.check()?;
+            match state.step(
+                self.compressed_size,
+                offset,
+                &mut dst[..want],
+                &mut out_filled,
+            )? {
+                FlateStep::Done => {
+                    self.park_if_live(state);
+                    return Ok(ReadIntoOut::Filled(out_filled));
+                }
+                FlateStep::NeedInput { in_offset, len } => {
+                    let in_buf = state.in_buf.make_owned_mut();
+                    let prev = in_buf.len();
+                    in_buf.resize(prev + len, 0);
+                    match BlobExecutor::read_into(
+                        &self.compressed_plan,
+                        ctx,
+                        in_offset,
+                        &mut in_buf[prev..prev + len],
+                    )? {
+                        ReadIntoOut::Filled(n) => {
+                            in_buf.truncate(prev + n);
+                            if n == 0 {
+                                state.in_eof = true;
+                            } else {
+                                state.in_offset = state.in_offset.saturating_add(n as u64);
+                            }
+                        }
+                        ReadIntoOut::Pending(first_fut) => {
+                            in_buf.truncate(prev);
+                            let mut out = vec![0u8; want];
+                            out[..out_filled].copy_from_slice(&dst[..out_filled]);
+                            return Ok(ReadIntoOut::Pending(
+                                self.resume_async(ctx, offset, state, out, out_filled, first_fut),
+                            ));
+                        }
+                    }
+                }
             }
         }
     }

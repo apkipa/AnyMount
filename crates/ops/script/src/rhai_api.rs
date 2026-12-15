@@ -338,7 +338,7 @@ pub(crate) fn build_runtime_engine(
     });
     engine.register_fn("plan_memory", |blob: Blob| -> ScriptPlanSpec {
         ScriptPlanSpec {
-            kind: PlanKind::Memory(Arc::from(blob)),
+            kind: PlanKind::Memory(anymount_core::Bytes::from(blob)),
         }
     });
     engine.register_fn(
@@ -435,7 +435,8 @@ pub(crate) fn build_runtime_engine(
         c.lock().emit_file(path, kind)
     });
     reg_emit!(engine, collector, "emit_memory", |c, path: &str, blob: Blob| {
-        c.lock().emit_file(path, PlanKind::Memory(Arc::from(blob)))
+        c.lock()
+            .emit_file(path, PlanKind::Memory(anymount_core::Bytes::from(blob)))
     });
     reg_emit!(engine, collector, "emit_extents", |c, path: &str, items: Array| {
         let kind = PlanKind::from_extents_array(items, "emit_extents")?;

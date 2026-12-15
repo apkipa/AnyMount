@@ -414,7 +414,7 @@ async fn e2e_fused_unpack_magic_dispatch_arbitrary_nesting_and_extensionless_mag
         let bytes = BlobExecutor::read_owned(&plan, &ctx, 0, expected.len() + 16)
             .await
             .unwrap();
-        assert_eq!(bytes.as_slice(), expected, "mismatch for {path}");
+        assert_eq!(bytes.as_ref(), expected, "mismatch for {path}");
     }
 
     // Verify nested archives are projected as Tree at intermediate levels
@@ -460,6 +460,6 @@ async fn e2e_fused_unpack_magic_dispatch_arbitrary_nesting_and_extensionless_mag
         let bytes = BlobExecutor::read_owned(&plan, &ctx, 0, expected.len() + 16)
             .await
             .unwrap();
-        assert_eq!(bytes.as_slice(), expected, "magic mismatch for {path}");
+        assert_eq!(bytes.as_ref(), expected, "magic mismatch for {path}");
     }
 }

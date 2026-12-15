@@ -1,6 +1,6 @@
 //! Real-world evaluation benchmark comparing `Native`, `GatherTransform` (naive vs aligned),
-//! `GatherTransform + BlockCacheNode`, and custom stateful `SyncBlobLeaf` / concurrent
-//! `AsyncBlobLeaf` across three realistic non-1:1 workloads:
+//! `GatherTransform + BlockCacheNode`, and custom stateful `SyncBlobReader` / concurrent
+//! `BlobReader` across three realistic non-1:1 workloads:
 //!
 //! 1. **2D GPU Texture De-Swizzle** (1024x1024 RGBA8 = 4 MiB, 16x16 Morton Z-order tiles;
 //!    both in-memory and real OS Page Cache `LocalSource` file, across 4 KiB / 16 KiB / 64 KiB reads).
@@ -23,9 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Orderin
 use std::time::{Duration, Instant};
 
 use anymount_core::{
-    AsyncBlobLeaf, BlobExecutor, BlobMeta, BlobPlan, Capabilities, CaseSemantics, FsNode,
+    BlobExecutor, BlobMeta, BlobPlan, BlobReader, Bytes, Capabilities, CaseSemantics, FsNode,
     GatherRead, GatherTransform, IoCtx, LogicalRange, MaybeAsync, Mutability, NodeKey, NodeKind,
-    NodeMeta, ReadIntoOut, ReadSpan, SinkExecModel, SyncBlobLeaf, Timestamps, VfsError,
+    NodeMeta, ReadIntoOut, ReadSpan, SinkExecModel, SyncBlobReader, Timestamps, VfsError,
     VfsPathRef, VfsResult,
 };
 use anymount_op_cache::{BlockCacheNode, BlockCachePool};
@@ -138,12 +138,12 @@ impl CountingLeaf {
     }
 
     fn into_plan(self: &Arc<Self>, len: u64) -> BlobPlan {
-        let leaf: Arc<dyn SyncBlobLeaf> = Arc::<Self>::clone(self);
-        BlobPlan::from_sync_leaf(leaf, LogicalRange::exact(0, len))
+        let reader: Arc<dyn SyncBlobReader> = Arc::<Self>::clone(self);
+        BlobPlan::from_sync_reader(reader, LogicalRange::exact(0, len))
     }
 }
 
-impl SyncBlobLeaf for CountingLeaf {
+impl SyncBlobReader for CountingLeaf {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
         let n = read_plan_sync(&self.inner, ctx, offset, dst)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
@@ -595,7 +595,7 @@ impl GatherTransform for MortonTileAlignedGather {
     }
 }
 
-/// 1c. Custom stateful `SyncBlobLeaf` keeping ONE decoded 64 KiB tile band + 64 KiB scratch buffer
+/// 1c. Custom stateful `SyncBlobReader` keeping ONE decoded 64 KiB tile band + 64 KiB scratch buffer
 /// (128 KiB fixed RAM total, 0 per-read heap allocations, 1.0x read & decode amplification!).
 struct MortonStatefulLeaf {
     upstream: BlobPlan,
@@ -621,7 +621,7 @@ impl MortonStatefulLeaf {
     }
 }
 
-impl SyncBlobLeaf for MortonStatefulLeaf {
+impl SyncBlobReader for MortonStatefulLeaf {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
         if dst.is_empty() || offset >= TEX_BYTES as u64 {
             return Ok(0);
@@ -802,12 +802,12 @@ impl GatherTransform for PlanarRgbGather {
     }
 }
 
-/// Custom zero-heap-allocation `SyncBlobLeaf` interleaving 3 upstreams via small stack slices.
+/// Custom zero-heap-allocation `SyncBlobReader` interleaving 3 upstreams via small stack slices.
 struct PlanarRgbSyncLeaf {
     planes: [BlobPlan; 3],
 }
 
-impl SyncBlobLeaf for PlanarRgbSyncLeaf {
+impl SyncBlobReader for PlanarRgbSyncLeaf {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
         const CHUNK_PX: usize = 8192; // 3 x 8 KiB on stack = 24 KiB, 0 heap allocs
         let start = offset as usize;
@@ -879,8 +879,8 @@ impl DelayedAsyncLeaf {
     }
 }
 
-impl AsyncBlobLeaf for DelayedAsyncLeaf {
-    fn read_at(&self, _ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+impl BlobReader for DelayedAsyncLeaf {
+    fn read_owned(&self, _ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         let data = Arc::clone(&self.data);
         let delay = self.delay;
         self.reads.fetch_add(1, Ordering::Relaxed);
@@ -888,22 +888,22 @@ impl AsyncBlobLeaf for DelayedAsyncLeaf {
             tokio::time::sleep(delay).await;
             let start = (offset as usize).min(data.len());
             let end = start.saturating_add(len).min(data.len());
-            Ok(data[start..end].to_vec())
+            Ok(Bytes::from(data[start..end].to_vec()))
         })
     }
 }
 
-/// Concurrent 3-way `AsyncBlobLeaf` for Planar RGB (issues all 3 upstream reads in parallel!).
+/// Concurrent 3-way `BlobReader` for Planar RGB (issues all 3 upstream reads in parallel!).
 struct PlanarRgbConcurrentAsyncLeaf {
     planes: [BlobPlan; 3],
 }
 
-impl AsyncBlobLeaf for PlanarRgbConcurrentAsyncLeaf {
-    fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+impl BlobReader for PlanarRgbConcurrentAsyncLeaf {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         let start = offset as usize;
         let take = len.min(RGB24_BYTES.saturating_sub(start));
         if take == 0 {
-            return MaybeAsync::ready(Ok(Vec::new()));
+            return MaybeAsync::ready(Ok(Bytes::new()));
         }
         let px0 = start / 3;
         let px_len = (start + take).div_ceil(3) - px0;
@@ -947,7 +947,7 @@ impl AsyncBlobLeaf for PlanarRgbConcurrentAsyncLeaf {
                 };
                 i += 1;
             }
-            Ok(out)
+            Ok(Bytes::from(out))
         })
     }
 }
@@ -1086,7 +1086,7 @@ impl ChunkedZlibStatefulLeaf {
     }
 }
 
-impl SyncBlobLeaf for ChunkedZlibStatefulLeaf {
+impl SyncBlobReader for ChunkedZlibStatefulLeaf {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
         if dst.is_empty() || offset >= CHUNKED_TOTAL as u64 {
             return Ok(0);
@@ -1176,20 +1176,22 @@ impl BenchFixtures {
         read_plan_sync(&disk_plan, &ctx, 0, &mut warm).unwrap();
         black_box(&warm);
 
-        let morton_swizzled: Arc<[u8]> = Arc::from(morton_swizzled);
-        let morton_mem_src = CountingLeaf::new(BlobPlan::from_memory(Arc::clone(&morton_swizzled)));
+        let morton_swizzled_bytes = Bytes::from(morton_swizzled);
+        let morton_swizzled: Arc<[u8]> = Arc::from(morton_swizzled_bytes.as_ref());
+        let morton_mem_src = CountingLeaf::new(BlobPlan::from_memory(morton_swizzled_bytes));
         let morton_disk_src = CountingLeaf::new(disk_plan);
 
         let (r_plane, g_plane, b_plane, rgb_expected) = build_planar_rgb();
         let rgb_plane_counters = [
-            CountingLeaf::new(BlobPlan::from_memory(Arc::from(r_plane.clone()))),
-            CountingLeaf::new(BlobPlan::from_memory(Arc::from(g_plane.clone()))),
-            CountingLeaf::new(BlobPlan::from_memory(Arc::from(b_plane.clone()))),
+            CountingLeaf::new(BlobPlan::from_memory(r_plane.clone())),
+            CountingLeaf::new(BlobPlan::from_memory(g_plane.clone())),
+            CountingLeaf::new(BlobPlan::from_memory(b_plane.clone())),
         ];
 
         let (zlib_expected, zlib_comp, zlib_index) = build_chunked_zlib();
-        let zlib_comp: Arc<[u8]> = Arc::from(zlib_comp);
-        let zlib_src = CountingLeaf::new(BlobPlan::from_memory(Arc::clone(&zlib_comp)));
+        let zlib_comp_bytes = Bytes::from(zlib_comp);
+        let zlib_comp: Arc<[u8]> = Arc::from(zlib_comp_bytes.as_ref());
+        let zlib_src = CountingLeaf::new(BlobPlan::from_memory(zlib_comp_bytes));
 
         Self {
             temp_dir,
@@ -1257,19 +1259,16 @@ fn run_diagnostics_and_verify(fx: &BenchFixtures) {
 
     // --- 1. Morton 16x16 De-Swizzle (4 MiB) ---
     let mem_src_plan = fx.morton_mem_src.into_plan(TEX_BYTES as u64);
-    let naive_plan = BlobPlan::from_transform(
-        Arc::from([Arc::new(mem_src_plan.clone())]),
-        Arc::new(MortonNaiveFragsGather),
-    );
+    let naive_plan = BlobPlan::from_transform([mem_src_plan.clone()], Arc::new(MortonNaiveFragsGather));
     let naive_gap_plan = BlobPlan::from_transform(
-        Arc::from([Arc::new(mem_src_plan.clone())]),
+        [mem_src_plan.clone()],
         Arc::new(MortonNaiveFragsGap4kGather),
     );
     let aligned_plan = BlobPlan::from_transform(
-        Arc::from([Arc::new(mem_src_plan.clone())]),
+        [mem_src_plan.clone()],
         Arc::new(MortonTileAlignedGather),
     );
-    let stateful_plan = BlobPlan::from_sync_leaf(
+    let stateful_plan = BlobPlan::from_sync_reader(
         MortonStatefulLeaf::new(mem_src_plan.clone()),
         LogicalRange::exact(0, TEX_BYTES as u64),
     );
@@ -1332,14 +1331,14 @@ fn run_diagnostics_and_verify(fx: &BenchFixtures) {
         &fx.rgb_plane_counters[2],
     ];
     let rgb_gather = BlobPlan::from_transform(
-        Arc::from([
-            Arc::new(plane_plans[0].clone()),
-            Arc::new(plane_plans[1].clone()),
-            Arc::new(plane_plans[2].clone()),
-        ]),
+        [
+            plane_plans[0].clone(),
+            plane_plans[1].clone(),
+            plane_plans[2].clone(),
+        ],
         Arc::new(PlanarRgbGather),
     );
-    let rgb_sync_leaf = BlobPlan::from_sync_leaf(
+    let rgb_sync_leaf = BlobPlan::from_sync_reader(
         Arc::new(PlanarRgbSyncLeaf {
             planes: plane_plans.clone(),
         }),
@@ -1366,7 +1365,7 @@ fn run_diagnostics_and_verify(fx: &BenchFixtures) {
             &mut |out| scan_plan_chunks(&rgb_gather, RGB24_BYTES, sz, &ctx, out),
         );
         report(
-            &format!("2c. PlanarRGB SyncBlobLeaf ({label_sz} read)"),
+            &format!("2c. PlanarRGB SyncBlobReader ({label_sz} read)"),
             &fx.rgb_expected,
             RGB24_BYTES,
             &plane_refs,
@@ -1378,12 +1377,12 @@ fn run_diagnostics_and_verify(fx: &BenchFixtures) {
     let z_comp_len = fx.zlib_comp.len();
     let z_src_plan = fx.zlib_src.into_plan(z_comp_len as u64);
     let z_gather = BlobPlan::from_transform(
-        Arc::from([Arc::new(z_src_plan.clone())]),
+        [z_src_plan.clone()],
         Arc::new(ChunkedZlibGather {
             index: Arc::clone(&fx.zlib_index),
         }),
     );
-    let z_stateful = BlobPlan::from_sync_leaf(
+    let z_stateful = BlobPlan::from_sync_reader(
         ChunkedZlibStatefulLeaf::new(z_src_plan.clone(), Arc::clone(&fx.zlib_index)),
         LogicalRange::exact(0, CHUNKED_TOTAL as u64),
     );
@@ -1425,23 +1424,20 @@ fn run_diagnostics_and_verify(fx: &BenchFixtures) {
         .build()
         .unwrap();
     let delay = Duration::from_millis(2);
-    let a0 = BlobPlan::from_async_leaf(
+    let a0 = BlobPlan::from_reader(
         DelayedAsyncLeaf::new(fx.r_plane.clone(), delay),
         LogicalRange::exact(0, PLANE_PIXELS as u64),
     );
-    let a1 = BlobPlan::from_async_leaf(
+    let a1 = BlobPlan::from_reader(
         DelayedAsyncLeaf::new(fx.g_plane.clone(), delay),
         LogicalRange::exact(0, PLANE_PIXELS as u64),
     );
-    let a2 = BlobPlan::from_async_leaf(
+    let a2 = BlobPlan::from_reader(
         DelayedAsyncLeaf::new(fx.b_plane.clone(), delay),
         LogicalRange::exact(0, PLANE_PIXELS as u64),
     );
-    let async_gather = BlobPlan::from_transform(
-        Arc::from([Arc::new(a0.clone()), Arc::new(a1.clone()), Arc::new(a2.clone())]),
-        Arc::new(PlanarRgbGather),
-    );
-    let async_concurrent = BlobPlan::from_async_leaf(
+    let async_gather = BlobPlan::from_transform([a0.clone(), a1.clone(), a2.clone()], Arc::new(PlanarRgbGather));
+    let async_concurrent = BlobPlan::from_reader(
         Arc::new(PlanarRgbConcurrentAsyncLeaf { planes: [a0, a1, a2] }),
         LogicalRange::exact(0, RGB24_BYTES as u64),
     );
@@ -1451,7 +1447,7 @@ fn run_diagnostics_and_verify(fx: &BenchFixtures) {
             let got = BlobExecutor::read_owned(&async_gather, &ctx, (i * 64 * 1024) as u64, 64 * 1024)
                 .await
                 .unwrap();
-            assert_eq!(&got, &fx.rgb_expected[i * 64 * 1024..(i + 1) * 64 * 1024]);
+            assert_eq!(&got[..], &fx.rgb_expected[i * 64 * 1024..(i + 1) * 64 * 1024]);
         }
         let d_serial = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1460,14 +1456,14 @@ fn run_diagnostics_and_verify(fx: &BenchFixtures) {
             let got = BlobExecutor::read_owned(&async_concurrent, &ctx, (i * 64 * 1024) as u64, 64 * 1024)
                 .await
                 .unwrap();
-            assert_eq!(&got, &fx.rgb_expected[i * 64 * 1024..(i + 1) * 64 * 1024]);
+            assert_eq!(&got[..], &fx.rgb_expected[i * 64 * 1024..(i + 1) * 64 * 1024]);
         }
         let d_conc = t1.elapsed().as_secs_f64() * 1000.0;
         (d_serial, d_conc)
     });
     println!("{}", "-".repeat(102));
     println!(
-        "4. Async Remote 3-Plane RGB (5 x 64KiB, 2ms RTT): GatherTransform(concurrent) = {serial_ms:.1} ms | Concurrent AsyncBlobLeaf = {conc_ms:.1} ms ({:.2}x ratio)",
+        "4. Async Remote 3-Plane RGB (5 x 64KiB, 2ms RTT): GatherTransform(concurrent) = {serial_ms:.1} ms | Concurrent BlobReader = {conc_ms:.1} ms ({:.2}x ratio)",
         serial_ms / conc_ms
     );
     println!("=================================================================================\n");
@@ -1486,9 +1482,9 @@ fn bench_workloads(c: &mut Criterion, fx: &BenchFixtures) {
         g.measurement_time(Duration::from_secs(3));
 
         let mem_plan = fx.morton_mem_src.inner.clone();
-        let naive = BlobPlan::from_transform(Arc::from([Arc::new(mem_plan.clone())]), Arc::new(MortonNaiveFragsGather));
-        let aligned = BlobPlan::from_transform(Arc::from([Arc::new(mem_plan.clone())]), Arc::new(MortonTileAlignedGather));
-        let stateful = BlobPlan::from_sync_leaf(
+        let naive = BlobPlan::from_transform([mem_plan.clone()], Arc::new(MortonNaiveFragsGather));
+        let aligned = BlobPlan::from_transform([mem_plan.clone()], Arc::new(MortonTileAlignedGather));
+        let stateful = BlobPlan::from_sync_reader(
             MortonStatefulLeaf::new(mem_plan.clone()),
             LogicalRange::exact(0, TEX_BYTES as u64),
         );
@@ -1553,10 +1549,10 @@ fn bench_workloads(c: &mut Criterion, fx: &BenchFixtures) {
         g.measurement_time(Duration::from_secs(3));
 
         let disk_plan = fx.morton_disk_src.inner.clone();
-        let naive = BlobPlan::from_transform(Arc::from([Arc::new(disk_plan.clone())]), Arc::new(MortonNaiveFragsGather));
-        let naive_gap4k = BlobPlan::from_transform(Arc::from([Arc::new(disk_plan.clone())]), Arc::new(MortonNaiveFragsGap4kGather));
-        let aligned = BlobPlan::from_transform(Arc::from([Arc::new(disk_plan.clone())]), Arc::new(MortonTileAlignedGather));
-        let stateful = BlobPlan::from_sync_leaf(
+        let naive = BlobPlan::from_transform([disk_plan.clone()], Arc::new(MortonNaiveFragsGather));
+        let naive_gap4k = BlobPlan::from_transform([disk_plan.clone()], Arc::new(MortonNaiveFragsGap4kGather));
+        let aligned = BlobPlan::from_transform([disk_plan.clone()], Arc::new(MortonTileAlignedGather));
+        let stateful = BlobPlan::from_sync_reader(
             MortonStatefulLeaf::new(disk_plan.clone()),
             LogicalRange::exact(0, TEX_BYTES as u64),
         );
@@ -1623,14 +1619,10 @@ fn bench_workloads(c: &mut Criterion, fx: &BenchFixtures) {
             fx.rgb_plane_counters[2].inner.clone(),
         ];
         let rgb_gather = BlobPlan::from_transform(
-            Arc::from([
-                Arc::new(planes[0].clone()),
-                Arc::new(planes[1].clone()),
-                Arc::new(planes[2].clone()),
-            ]),
+            [planes[0].clone(), planes[1].clone(), planes[2].clone()],
             Arc::new(PlanarRgbGather),
         );
-        let rgb_sync_leaf = BlobPlan::from_sync_leaf(
+        let rgb_sync_leaf = BlobPlan::from_sync_reader(
             Arc::new(PlanarRgbSyncLeaf { planes }),
             LogicalRange::exact(0, RGB24_BYTES as u64),
         );
@@ -1678,12 +1670,12 @@ fn bench_workloads(c: &mut Criterion, fx: &BenchFixtures) {
 
         let z_src = fx.zlib_src.inner.clone();
         let z_gather = BlobPlan::from_transform(
-            Arc::from([Arc::new(z_src.clone())]),
+            [z_src.clone()],
             Arc::new(ChunkedZlibGather {
                 index: Arc::clone(&fx.zlib_index),
             }),
         );
-        let z_stateful = BlobPlan::from_sync_leaf(
+        let z_stateful = BlobPlan::from_sync_reader(
             ChunkedZlibStatefulLeaf::new(z_src.clone(), Arc::clone(&fx.zlib_index)),
             LogicalRange::exact(0, CHUNKED_TOTAL as u64),
         );

@@ -6,10 +6,10 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 use anymount_core::{
-    BasicAttrPatch, BlobMeta, BlobPlan, Capabilities, CaseSemantics, CreateDisposition, DeleteKind,
-    FsNode, IoCtx, LogicalRange, MaybeAsync, Mutability, MutableBlobHandle, NodeKey, NodeKind,
-    NodeMeta, ReadIntoOut, SyncBlobLeaf, Timestamp, Timestamps, VfsError, VfsErrorKind, VfsPathRef,
-    VfsResult, VolumeSpace, WriteOffset,
+    BasicAttrPatch, BlobMeta, BlobPlan, Bytes, Capabilities, CaseSemantics, CreateDisposition,
+    DeleteKind, FsNode, IoCtx, LogicalRange, MaybeAsync, Mutability, MutableBlobHandle, NodeKey,
+    NodeKind, NodeMeta, ReadIntoOut, SyncBlobReader, Timestamp, Timestamps, VfsError, VfsErrorKind,
+    VfsPathRef, VfsResult, VolumeSpace, WriteOffset,
 };
 
 const DEFAULT_MEMFS_FREE_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB hint for Explorer
@@ -134,7 +134,7 @@ impl MemFile {
     }
 }
 
-impl SyncBlobLeaf for MemFile {
+impl SyncBlobReader for MemFile {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
         ctx.cancel.check()?;
         let g = self.data.read();
@@ -423,12 +423,17 @@ impl MutableBlobHandle for MemFileHandle {
         Ok(ReadIntoOut::Filled(self.file.read_at(ctx, offset, dst)?))
     }
 
-    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+    fn read_owned(
+        &self,
+        ctx: &IoCtx,
+        offset: u64,
+        len: usize,
+    ) -> MaybeAsync<VfsResult<anymount_core::Bytes>> {
         ready_vfs(ctx, || {
             let mut buf = vec![0u8; len];
             let n = self.file.read_at(ctx, offset, &mut buf)?;
             buf.truncate(n);
-            Ok(buf)
+            Ok(anymount_core::Bytes::from(buf))
         })
     }
 
@@ -468,7 +473,7 @@ impl MutableBlobHandle for MemFileHandle {
         &self,
         ctx: &IoCtx,
         offset: WriteOffset,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> MaybeAsync<VfsResult<usize>> {
         self.write_slice(ctx, offset, &data)
     }
@@ -557,7 +562,7 @@ impl FsNode for MemFs {
         ready_vfs(ctx, || match self.state.resolve_entry(path)? {
             (name, MemEntry::File(file)) => Ok((
                 file.snapshot_meta(name),
-                BlobPlan::from_sync_leaf(file, LogicalRange::FULL_LIVE),
+                BlobPlan::from_sync_reader(file, LogicalRange::FULL_LIVE),
             )),
             (_, MemEntry::Dir(_)) => Err(VfsError::new(
                 VfsErrorKind::IsADirectory,

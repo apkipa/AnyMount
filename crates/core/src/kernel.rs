@@ -102,12 +102,15 @@ impl fmt::Debug for BoundKernel {
 /// Ordered chain of algorithm-agnostic in-place byte kernels with exact `offset_bias` tracking
 /// and L1-cache-friendly chunk tiling for multi-kernel reads over large buffers.
 ///
+/// Backed by `Option<Arc<[BoundKernel]>>` (16 bytes via `NonNull` niche): empty chains allocate
+/// zero heap memory, and cloning a non-empty chain is an `O(1)` atomic refcount bump.
+///
 /// TODO(v0.3/JIT): User-authored hot-path transforms (and optional multi-kernel SIMD128 fusion)
 /// will compile via Wasmtime (Cranelift) and plug directly into `InPlaceKernel` without adding
 /// unsafe executable-memory management to `anymount-core`.
 #[derive(Debug, Clone, Default)]
 pub struct KernelChain {
-    steps: Vec<BoundKernel>,
+    steps: Option<Arc<[BoundKernel]>>,
 }
 
 impl KernelChain {
@@ -115,30 +118,42 @@ impl KernelChain {
         Self::default()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.steps.is_empty()
+    #[inline]
+    fn as_slice(&self) -> &[BoundKernel] {
+        self.steps.as_deref().unwrap_or(&[])
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
-        self.steps.len()
+        self.as_slice().len()
     }
 
     /// Appends an in-place kernel anchored at the current plan's logical offset `0`.
     pub fn push(&mut self, kernel: Arc<dyn InPlaceKernel>) {
-        self.steps.push(BoundKernel {
+        let cur = self.as_slice();
+        let mut next = Vec::with_capacity(cur.len() + 1);
+        next.extend_from_slice(cur);
+        next.push(BoundKernel {
             kernel,
             offset_bias: 0,
         });
+        self.steps = Some(Arc::from(next));
     }
 
     /// Shifts phase by `delta` when `BlobPlan::subrange` advances `base_offset` by `delta`.
     /// Works uniformly for every `InPlaceKernel` (XOR, AES-CTR, ChaCha20, custom Wasm kernels).
     pub fn shift_bias(&self, delta: u64) -> VfsResult<Self> {
-        if delta == 0 || self.steps.is_empty() {
+        let cur = self.as_slice();
+        if delta == 0 || cur.is_empty() {
             return Ok(self.clone());
         }
-        let mut out = Vec::with_capacity(self.steps.len());
-        for step in &self.steps {
+        let mut out = Vec::with_capacity(cur.len());
+        for step in cur {
             let next_bias = step.offset_bias.checked_add(delta).ok_or_else(|| {
                 VfsError::new(VfsErrorKind::InvalidPath, "kernel offset_bias overflow")
             })?;
@@ -147,17 +162,20 @@ impl KernelChain {
                 offset_bias: next_bias,
             });
         }
-        Ok(Self { steps: out })
+        Ok(Self {
+            steps: Some(Arc::from(out)),
+        })
     }
 
     /// Executes all kernels in-place on `buf`, tiling at [`KERNEL_L1_TILE_BYTES`] when multiple
     /// kernels run on a buffer larger than L1d.
     pub fn apply(&self, logical_offset: u64, buf: &mut [u8]) {
-        if buf.is_empty() || self.steps.is_empty() {
+        let steps = self.as_slice();
+        if buf.is_empty() || steps.is_empty() {
             return;
         }
-        if self.steps.len() == 1 || buf.len() <= KERNEL_L1_TILE_BYTES {
-            for step in &self.steps {
+        if steps.len() == 1 || buf.len() <= KERNEL_L1_TILE_BYTES {
+            for step in steps {
                 step.kernel
                     .apply(logical_offset.wrapping_add(step.offset_bias), buf);
             }
@@ -165,7 +183,7 @@ impl KernelChain {
         }
         for (i, tile) in buf.chunks_mut(KERNEL_L1_TILE_BYTES).enumerate() {
             let tile_off = logical_offset.wrapping_add((i * KERNEL_L1_TILE_BYTES) as u64);
-            for step in &self.steps {
+            for step in steps {
                 step.kernel
                     .apply(tile_off.wrapping_add(step.offset_bias), tile);
             }

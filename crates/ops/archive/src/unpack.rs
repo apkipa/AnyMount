@@ -229,12 +229,16 @@ fn join_remaining<'a>(iter: impl Iterator<Item = &'a str>) -> VfsResult<VfsPath>
     Ok(rest)
 }
 
-async fn probe_header(plan: &BlobPlan, ctx: &IoCtx, size: Option<u64>) -> VfsResult<Vec<u8>> {
+async fn probe_header(
+    plan: &BlobPlan,
+    ctx: &IoCtx,
+    size: Option<u64>,
+) -> VfsResult<anymount_core::Bytes> {
     let probe_len = size
         .unwrap_or(MAGIC_PROBE_BYTES as u64)
         .min(MAGIC_PROBE_BYTES as u64) as usize;
     if probe_len == 0 {
-        return Ok(Vec::new());
+        return Ok(anymount_core::Bytes::new());
     }
     BlobExecutor::read_owned(plan, ctx, 0, probe_len).await
 }

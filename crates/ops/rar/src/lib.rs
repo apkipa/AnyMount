@@ -18,7 +18,7 @@ use anymount_archive::{
     hash_encoding_tag, hash_password_tag, slice_bytes,
 };
 use anymount_core::{
-    AsyncBlobLeaf, BlobFingerprint, BlobPlan, CancelToken, IoCtx, LogicalRange, MaybeAsync,
+    BlobFingerprint, BlobPlan, BlobReader, Bytes, CancelToken, IoCtx, LogicalRange, MaybeAsync,
     NodeKey, Timestamp, Timestamps, VfsError, VfsErrorKind, VfsResult,
 };
 use anymount_encoding::{EncodingDetector, FilenameEncoding, RawEntryName, resolve_entry_names};
@@ -124,7 +124,7 @@ impl ArchiveToc for RarToc {
         };
 
         if rec.unpacked_size == 0 {
-            return MaybeAsync::ready(Ok(BlobPlan::from_memory(Arc::from([]))));
+            return MaybeAsync::ready(Ok(BlobPlan::from_memory(Bytes::new())));
         }
 
         if let Some(stored_offset) = rec.stored_data_offset {
@@ -133,22 +133,22 @@ impl ArchiveToc for RarToc {
             );
         }
 
-        let leaf = Arc::new(RarEntryLeaf {
+        let reader = Arc::new(RarEntryReader {
             toc: self,
             member_index: rec.member_index,
             solid_segment_index: rec.solid_segment_index,
             file_size: rec.unpacked_size,
         });
-        MaybeAsync::ready(Ok(BlobPlan::from_async_leaf(
-            leaf,
+        MaybeAsync::ready(Ok(BlobPlan::from_reader(
+            reader,
             LogicalRange::exact(0, rec.unpacked_size),
         )))
     }
 }
 
-/// Async random-access leaf for compressed / solid / encrypted RAR entries backed by
+/// Dual-mode random-access reader for compressed / solid / encrypted RAR entries backed by
 /// `RarToc::streams` (one continuous live stream for solid RAR; per-member live cursor otherwise).
-struct RarEntryLeaf {
+struct RarEntryReader {
     toc: Arc<RarToc>,
     member_index: usize,
     solid_segment_index: Option<usize>,
@@ -191,13 +191,13 @@ fn open_rar_solid_stream(toc: Arc<RarToc>, ctx: &IoCtx) -> VfsResult<RarStreamRe
     Ok(RarStreamReader::Solid(reader))
 }
 
-impl AsyncBlobLeaf for RarEntryLeaf {
-    fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+impl BlobReader for RarEntryReader {
+    fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
         if len == 0 || offset >= self.file_size {
-            return MaybeAsync::ready(Ok(Vec::new()));
+            return MaybeAsync::ready(Ok(Bytes::new()));
         }
 
         let target_key = DecodedEntryKey {

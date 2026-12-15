@@ -69,6 +69,7 @@ async fn read_all(node: &dyn FsNode, ctx: &IoCtx, path: &str) -> Vec<u8> {
     BlobExecutor::read_owned(&plan, ctx, 0, 1024 * 1024)
         .await
         .expect("read_owned")
+        .to_vec()
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! ZIP / ZIP64 / SFX [`ArchiveFormat`] driver powered by `rawzip` + `flate2` (`zlib-rs`),
 //! supporting Info-ZIP `0x7075` + Bit 11 + `0x5C`-safe legacy filename encoding detection via
 //! `anymount-encoding`, zero-copy `subrange` for `STORE`, and reusable live-cursor streaming
-//! ([`FlateStreamLeaf`]) for `DEFLATE`.
+//! ([`FlateStreamReader`]) for `DEFLATE`.
 
 use std::fmt;
 use std::io;
@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc,
-    ArchiveTree, ArchiveTreeBuilder, DuplicateEntryPolicy, FlateKind, FlateStreamLeaf,
+    ArchiveTree, ArchiveTreeBuilder, DuplicateEntryPolicy, FlateKind, FlateStreamReader,
     hash_encoding_tag,
 };
 use anymount_core::{
-    BlobExecutor, BlobPlan, IoCtx, LogicalRange, MaybeAsync, NodeKey, Timestamps, VfsError,
+    BlobExecutor, BlobPlan, Bytes, IoCtx, LogicalRange, MaybeAsync, NodeKey, Timestamps, VfsError,
     VfsErrorKind, VfsResult,
 };
 use anymount_encoding::{
@@ -106,18 +106,18 @@ impl ArchiveToc for ZipToc {
                 }
                 CompressionMethod::DEFLATE => {
                     if rec.uncompressed_size == 0 {
-                        return Ok(BlobPlan::from_memory(Arc::from([])));
+                        return Ok(BlobPlan::from_memory(anymount_core::Bytes::new()));
                     }
                     let compressed_plan =
                         archive_plan.subrange(LogicalRange::exact(data_offset, compressed_len))?;
-                    let leaf = Arc::new(FlateStreamLeaf::new(
+                    let reader = Arc::new(FlateStreamReader::new(
                         compressed_plan,
                         compressed_len,
                         FlateKind::RawDeflate,
                         rec.uncompressed_size,
                     ));
-                    Ok(BlobPlan::from_async_leaf(
-                        leaf,
+                    Ok(BlobPlan::from_reader(
+                        reader,
                         LogicalRange::exact(0, rec.uncompressed_size),
                     ))
                 }
@@ -138,7 +138,7 @@ impl ArchiveToc for ZipToc {
 /// over both synchronous and asynchronous `BlobPlan`s without ever blocking an async executor.
 struct SparseArchiveBuf {
     archive_size: u64,
-    chunks: Vec<(u64, Vec<u8>)>,
+    chunks: Vec<(u64, Bytes)>,
     missing: Mutex<Option<(u64, usize)>>,
 }
 
@@ -151,7 +151,7 @@ impl SparseArchiveBuf {
         }
     }
 
-    fn insert(&mut self, offset: u64, data: Vec<u8>) {
+    fn insert(&mut self, offset: u64, data: Bytes) {
         if !data.is_empty() {
             self.chunks.push((offset, data));
         }
@@ -163,7 +163,7 @@ impl SparseArchiveBuf {
         *self.missing.lock() = None;
     }
 
-    fn set_single_chunk(&mut self, offset: u64, data: Vec<u8>) {
+    fn set_single_chunk(&mut self, offset: u64, data: Bytes) {
         self.chunks.clear();
         self.chunks.push((offset, data));
         *self.missing.lock() = None;

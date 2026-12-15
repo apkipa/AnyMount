@@ -53,7 +53,7 @@ fn linux_openat2_blocks_symlinks_while_default_follows_symlinks() {
         .unwrap();
         let (_, plan) = allow_src.open_read(&ctx, p("link.txt")).await.unwrap();
         assert_eq!(
-            BlobExecutor::read_owned(&plan, &ctx, 0, 64).await.unwrap(),
+            &BlobExecutor::read_owned(&plan, &ctx, 0, 64).await.unwrap()[..],
             b"outside-secret"
         );
         let (_, plan2) = allow_src
@@ -61,7 +61,7 @@ fn linux_openat2_blocks_symlinks_while_default_follows_symlinks() {
             .await
             .unwrap();
         assert_eq!(
-            BlobExecutor::read_owned(&plan2, &ctx, 0, 64).await.unwrap(),
+            &BlobExecutor::read_owned(&plan2, &ctx, 0, 64).await.unwrap()[..],
             b"outside-secret"
         );
 
@@ -93,7 +93,7 @@ fn linux_openat2_blocks_symlinks_while_default_follows_symlinks() {
         // Normal file still works cleanly.
         let (_, ok_plan) = block_src.open_read(&ctx, p("normal.txt")).await.unwrap();
         assert_eq!(
-            BlobExecutor::read_owned(&ok_plan, &ctx, 0, 64).await.unwrap(),
+            &BlobExecutor::read_owned(&ok_plan, &ctx, 0, 64).await.unwrap()[..],
             b"inside-ok"
         );
 
@@ -134,12 +134,12 @@ fn linux_local_async_and_sync_crud_unlink_while_open_rename_attrs_statvfs() {
                 .open_mutable(&ctx, p("sub/data.bin"), CreateDisposition::CreateNew, true)
                 .await
                 .unwrap();
-            assert_eq!(h.write_owned(&ctx, WriteOffset::At(0), b"hello".to_vec()).await.unwrap(), 5);
-            assert_eq!(h.write_owned(&ctx, WriteOffset::Append, b"-world!".to_vec()).await.unwrap(), 7);
+            assert_eq!(h.write_owned(&ctx, WriteOffset::At(0), anymount_core::Bytes::from_static(b"hello")).await.unwrap(), 5);
+            assert_eq!(h.write_owned(&ctx, WriteOffset::Append, anymount_core::Bytes::from_static(b"-world!")).await.unwrap(), 7);
             h.flush(&ctx).await.unwrap();
-            assert_eq!(h.read_owned(&ctx, 0, 32).await.unwrap(), b"hello-world!");
+            assert_eq!(&h.read_owned(&ctx, 0, 32).await.unwrap()[..], b"hello-world!");
             h.set_len(&ctx, 11).await.unwrap();
-            assert_eq!(h.read_owned(&ctx, 0, 32).await.unwrap(), b"hello-world");
+            assert_eq!(&h.read_owned(&ctx, 0, 32).await.unwrap()[..], b"hello-world");
 
             // set_basic_attrs (futimens)
             let target_ts = Timestamp::new(1_700_000_123, 456_000_000);
@@ -169,7 +169,7 @@ fn linux_local_async_and_sync_crud_unlink_while_open_rename_attrs_statvfs() {
                 .await
                 .unwrap();
             assert_eq!(
-                BlobExecutor::read_owned(&read_plan, &ctx, 0, 32).await.unwrap(),
+                &BlobExecutor::read_owned(&read_plan, &ctx, 0, 32).await.unwrap()[..],
                 b"hello-world"
             );
             drop(read_plan);
@@ -179,13 +179,13 @@ fn linux_local_async_and_sync_crud_unlink_while_open_rename_attrs_statvfs() {
                 .open_mutable(&ctx, p("a.txt"), CreateDisposition::CreateNew, false)
                 .await
                 .unwrap();
-            h1.write_owned(&ctx, WriteOffset::At(0), b"AAA".to_vec()).await.unwrap();
+            h1.write_owned(&ctx, WriteOffset::At(0), anymount_core::Bytes::from_static(b"AAA")).await.unwrap();
             drop(h1);
             let (_, h2) = src
                 .open_mutable(&ctx, p("b.txt"), CreateDisposition::CreateNew, false)
                 .await
                 .unwrap();
-            h2.write_owned(&ctx, WriteOffset::At(0), b"BBB".to_vec()).await.unwrap();
+            h2.write_owned(&ctx, WriteOffset::At(0), anymount_core::Bytes::from_static(b"BBB")).await.unwrap();
             drop(h2);
 
             let err = src
@@ -196,7 +196,7 @@ fn linux_local_async_and_sync_crud_unlink_while_open_rename_attrs_statvfs() {
 
             src.rename(&ctx, p("a.txt"), p("b.txt"), true).await.unwrap();
             let (_, p_b) = src.open_read(&ctx, p("b.txt")).await.unwrap();
-            assert_eq!(BlobExecutor::read_owned(&p_b, &ctx, 0, 16).await.unwrap(), b"AAA");
+            assert_eq!(&BlobExecutor::read_owned(&p_b, &ctx, 0, 16).await.unwrap()[..], b"AAA");
 
             // Remove empty dir & verify list
             src.check_deletable(&ctx, p("sub"), DeleteKind::DirOnly)

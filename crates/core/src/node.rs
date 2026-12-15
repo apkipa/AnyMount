@@ -1,3 +1,5 @@
+use bytes::Bytes;
+
 use crate::async_util::{IoCtx, MaybeAsync};
 use crate::blob::{BlobPlan, ReadIntoOut};
 use crate::error::{VfsError, VfsResult};
@@ -118,7 +120,7 @@ pub trait FsNode: Send + Sync {
 /// (safe across POSIX unlink-while-open and rename-while-open).
 ///
 /// Sync handles override `read_into` / `write_slice` for zero-copy borrowed I/O;
-/// Async handles implement `read_owned` / `write_owned` directly with owned `Vec<u8>`.
+/// Async handles implement `read_owned` / `write_owned` directly with owned [`Bytes`].
 pub trait MutableBlobHandle: Send + Sync {
     fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
         ReadIntoOut::from_maybe_async(self.read_owned(ctx, offset, dst.len()), dst)
@@ -129,7 +131,7 @@ pub trait MutableBlobHandle: Send + Sync {
         ctx: &IoCtx,
         offset: u64,
         len: usize,
-    ) -> MaybeAsync<VfsResult<Vec<u8>>>;
+    ) -> MaybeAsync<VfsResult<Bytes>>;
 
     fn write_slice(
         &self,
@@ -137,14 +139,14 @@ pub trait MutableBlobHandle: Send + Sync {
         offset: WriteOffset,
         data: &[u8],
     ) -> MaybeAsync<VfsResult<usize>> {
-        self.write_owned(ctx, offset, data.to_vec())
+        self.write_owned(ctx, offset, Bytes::copy_from_slice(data))
     }
 
     fn write_owned(
         &self,
         ctx: &IoCtx,
         offset: WriteOffset,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> MaybeAsync<VfsResult<usize>>;
 
     fn set_len(&self, ctx: &IoCtx, new_len: u64) -> MaybeAsync<VfsResult<()>>;

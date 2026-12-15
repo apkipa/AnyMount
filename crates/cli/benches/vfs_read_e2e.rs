@@ -408,7 +408,7 @@ mod mount_bench_fs {
     }
 
     #[cfg(windows)]
-    impl anymount_core::SyncBlobLeaf for CountingSyncLeaf {
+    impl anymount_core::SyncBlobReader for CountingSyncLeaf {
         fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
             self.hits.fetch_add(1, Ordering::Relaxed);
             match BlobExecutor::read_into(&self.inner, ctx, offset, dst)? {
@@ -430,8 +430,13 @@ mod mount_bench_fs {
     }
 
     #[cfg(unix)]
-    impl anymount_core::AsyncBlobLeaf for CountingAsyncLeaf {
-        fn read_at(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Vec<u8>>> {
+    impl anymount_core::BlobReader for CountingAsyncLeaf {
+        fn read_owned(
+            &self,
+            ctx: &IoCtx,
+            offset: u64,
+            len: usize,
+        ) -> MaybeAsync<VfsResult<anymount_core::Bytes>> {
             self.hits.fetch_add(1, Ordering::Relaxed);
             BlobExecutor::read_owned(&self.inner, ctx, offset, len)
         }
@@ -524,12 +529,12 @@ mod mount_bench_fs {
                             len: base.range().len,
                         };
                         #[cfg(windows)]
-                        let counted = BlobPlan::from_sync_leaf(
+                        let counted = BlobPlan::from_sync_reader(
                             Arc::new(CountingSyncLeaf { inner: base, hits }),
                             range,
                         );
                         #[cfg(unix)]
-                        let counted = BlobPlan::from_async_leaf(
+                        let counted = BlobPlan::from_reader(
                             Arc::new(CountingAsyncLeaf { inner: base, hits }),
                             range,
                         );

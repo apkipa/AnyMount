@@ -192,14 +192,14 @@ fn end_to_end_design_dag_unpack_xor_overlay_combine() {
         block_on_sync_future(combined.open_read(&ctx, secret_path.as_ref())).unwrap();
     let decrypted_bytes =
         block_on_sync_future(BlobExecutor::read_owned(&secret_plan, &ctx, 0, 1024)).unwrap();
-    assert_eq!(decrypted_bytes, plain_secret);
+    assert_eq!(&decrypted_bytes[..], plain_secret);
 
     let readme_path = VfsPath::parse_posix("/game/game.pak/docs/readme.txt").unwrap();
     let (_, readme_plan) =
         block_on_sync_future(combined.open_read(&ctx, readme_path.as_ref())).unwrap();
     let readme_bytes =
         block_on_sync_future(BlobExecutor::read_owned(&readme_plan, &ctx, 0, 1024)).unwrap();
-    assert_eq!(readme_bytes, readme_plain);
+    assert_eq!(&readme_bytes[..], readme_plain);
 
     let (_, handle) = block_on_sync_future(combined.open_mutable(
         &ctx,
@@ -217,7 +217,7 @@ fn end_to_end_design_dag_unpack_xor_overlay_combine() {
         block_on_sync_future(combined.open_read(&ctx, secret_path.as_ref())).unwrap();
     let modded_bytes =
         block_on_sync_future(BlobExecutor::read_owned(&modded_plan, &ctx, 0, 1024)).unwrap();
-    assert_eq!(modded_bytes, b"TOP_SECRET_GAME_ASSET_DATA_1234567890_MODDED");
+    assert_eq!(&modded_bytes[..], b"TOP_SECRET_GAME_ASSET_DATA_1234567890_MODDED");
 
     let game_entries = block_on_sync_future(combined.list(
         &ctx,
@@ -452,7 +452,7 @@ fn unpack_zip_handles_cp932_0x5c_damemoji_0x7075_and_encoding_override() {
     ))
     .unwrap();
     assert_eq!(
-        block_on_sync_future(BlobExecutor::read_owned(&cover_plan, &ctx, 0, 64)).unwrap(),
+        &block_on_sync_future(BlobExecutor::read_owned(&cover_plan, &ctx, 0, 64)).unwrap()[..],
         b"PNG_COVER_PAYLOAD"
     );
     let (_, func_plan) = block_on_sync_future(unpack.open_read(
@@ -463,7 +463,7 @@ fn unpack_zip_handles_cp932_0x5c_damemoji_0x7075_and_encoding_override() {
     ))
     .unwrap();
     assert_eq!(
-        block_on_sync_future(BlobExecutor::read_owned(&func_plan, &ctx, 0, 64)).unwrap(),
+        &block_on_sync_future(BlobExecutor::read_owned(&func_plan, &ctx, 0, 64)).unwrap()[..],
         b"FUNC_LIST_DATA"
     );
 
@@ -530,7 +530,7 @@ fn unpack_zip_reads_zip64_archives_via_rawzip() {
     ))
     .unwrap();
     assert_eq!(
-        block_on_sync_future(BlobExecutor::read_owned(&plan, &ctx, 0, 64)).unwrap(),
+        &block_on_sync_future(BlobExecutor::read_owned(&plan, &ctx, 0, 64)).unwrap()[..],
         b"hello_from_rawzip_writer"
     );
 
@@ -553,7 +553,7 @@ fn unpack_zip_reads_zip64_archives_via_rawzip() {
     ))
     .unwrap();
     assert_eq!(
-        block_on_sync_future(BlobExecutor::read_owned(&sfx_plan, &ctx, 0, 64)).unwrap(),
+        &block_on_sync_future(BlobExecutor::read_owned(&sfx_plan, &ctx, 0, 64)).unwrap()[..],
         b"sfx_payload_ok"
     );
 }
@@ -618,38 +618,38 @@ fn unpack_zip_deflate_reuses_live_stream_cursor_for_sequential_skip_and_rewind()
             }
         }
     }
-    struct AsyncBytesLeaf(Arc<[u8]>);
-    impl anymount_core::AsyncBlobLeaf for AsyncBytesLeaf {
-        fn read_at(
+    struct AsyncBytesReader(anymount_core::Bytes);
+    impl anymount_core::BlobReader for AsyncBytesReader {
+        fn read_owned(
             &self,
             _ctx: &IoCtx,
             offset: u64,
             len: usize,
-        ) -> anymount_core::MaybeAsync<anymount_core::VfsResult<Vec<u8>>> {
-            let data = Arc::clone(&self.0);
+        ) -> anymount_core::MaybeAsync<anymount_core::VfsResult<anymount_core::Bytes>> {
+            let data = self.0.clone();
             anymount_core::MaybeAsync::pending(async move {
                 YieldOnce(false).await;
                 let s = (offset as usize).min(data.len());
                 let e = s.saturating_add(len).min(data.len());
-                Ok(data[s..e].to_vec())
+                Ok(data.slice(s..e))
             })
         }
     }
 
     let compressed = deflate_raw(&payload);
     let comp_len = compressed.len() as u64;
-    let async_plan = anymount_core::BlobPlan::from_async_leaf(
-        Arc::new(AsyncBytesLeaf(Arc::from(compressed))),
+    let async_plan = anymount_core::BlobPlan::from_reader(
+        Arc::new(AsyncBytesReader(anymount_core::Bytes::from(compressed))),
         anymount_core::LogicalRange::exact(0, comp_len),
     );
-    let flate_leaf = Arc::new(anymount_archive::FlateStreamLeaf::new(
+    let flate_reader = Arc::new(anymount_archive::FlateStreamReader::new(
         async_plan,
         comp_len,
         anymount_archive::FlateKind::RawDeflate,
         payload.len() as u64,
     ));
-    let flate_plan = anymount_core::BlobPlan::from_async_leaf(
-        flate_leaf,
+    let flate_plan = anymount_core::BlobPlan::from_reader(
+        flate_reader,
         anymount_core::LogicalRange::exact(0, payload.len() as u64),
     );
 

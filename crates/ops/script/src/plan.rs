@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveToc, ArchiveTree, ArchiveTreeBuilder, DuplicateEntryPolicy, FlateKind,
-    FlateStreamLeaf,
+    FlateStreamReader,
 };
 use anymount_core::{
-    BlobPlan, ExtentSegment, ExtentTable, IoCtx, LogicalRange, MaybeAsync, Timestamps, VfsError,
-    VfsPath, VfsResult, XorRepeatingKeyKernel,
+    BlobPlan, Bytes, ExtentSegment, ExtentTable, IoCtx, LogicalRange, MaybeAsync, Timestamps,
+    VfsError, VfsPath, VfsResult, XorRepeatingKeyKernel,
 };
 use rhai::{Array, EvalAltResult};
 
@@ -31,7 +31,7 @@ pub(crate) enum PlanKind {
         offset: u64,
         len: u64,
     },
-    Memory(Arc<[u8]>),
+    Memory(Bytes),
     Sparse {
         len: u64,
     },
@@ -161,7 +161,7 @@ impl PlanKind {
             Self::Slice { offset, len } => {
                 archive_plan.subrange(LogicalRange::exact(*offset, *len))
             }
-            Self::Memory(bytes) => Ok(BlobPlan::from_memory(Arc::clone(bytes))),
+            Self::Memory(bytes) => Ok(BlobPlan::from_memory(bytes.clone())),
             Self::Sparse { len } => Ok(BlobPlan::from_extents(ExtentTable::try_new(vec![
                 ExtentSegment {
                     len: *len,
@@ -175,8 +175,8 @@ impl PlanKind {
                 uncompressed_size,
             } => {
                 let upstream_plan = compressed.materialize(archive_plan)?;
-                Ok(BlobPlan::from_async_leaf(
-                    Arc::new(FlateStreamLeaf::new(
+                Ok(BlobPlan::from_reader(
+                    Arc::new(FlateStreamReader::new(
                         upstream_plan,
                         *compressed_len,
                         *kind,
@@ -205,7 +205,7 @@ impl PlanKind {
                             let sub = other.materialize(archive_plan)?;
                             segments.push(ExtentSegment {
                                 len,
-                                source: Some(Arc::new(sub)),
+                                source: Some(sub),
                             });
                         }
                     }

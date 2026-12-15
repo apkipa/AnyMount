@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anymount_core::{BlobFingerprint, NodeKey};
+use anymount_core::{BlobFingerprint, Bytes, NodeKey};
 use anymount_encoding::FilenameEncoding;
 use moka::sync::Cache;
 
@@ -22,7 +22,7 @@ pub struct DecodedEntryKey {
 /// 7z and RAR so sequential solid traversal stays $O(N)$).
 pub struct DecodedEntryCache {
     budget_bytes: usize,
-    cache: Cache<DecodedEntryKey, Arc<[u8]>>,
+    cache: Cache<DecodedEntryKey, Bytes>,
     stream_opens: AtomicU64,
 }
 
@@ -38,7 +38,7 @@ impl DecodedEntryCache {
     pub fn new(budget_bytes: usize) -> Arc<Self> {
         let cache = Cache::builder()
             .max_capacity(budget_bytes as u64)
-            .weigher(|_k: &DecodedEntryKey, data: &Arc<[u8]>| {
+            .weigher(|_k: &DecodedEntryKey, data: &Bytes| {
                 data.len().max(1).min(u32::MAX as usize) as u32
             })
             .build();
@@ -58,14 +58,14 @@ impl DecodedEntryCache {
         (self.budget_bytes / 2).min(MAX_SOLID_PREFETCH_BYTES) as u64
     }
 
-    pub fn get(&self, key: DecodedEntryKey) -> Option<Arc<[u8]>> {
+    pub fn get(&self, key: DecodedEntryKey) -> Option<Bytes> {
         if self.budget_bytes == 0 {
             return None;
         }
         self.cache.get(&key)
     }
 
-    pub fn insert(&self, key: DecodedEntryKey, data: Arc<[u8]>) {
+    pub fn insert(&self, key: DecodedEntryKey, data: Bytes) {
         if self.budget_bytes == 0 || data.len() > self.budget_bytes {
             return;
         }
