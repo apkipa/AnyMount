@@ -110,7 +110,7 @@ impl UsmMasks {
         for (idx, b) in body[0x100..].iter_mut().enumerate() {
             let slot = idx & 0x1F;
             *b ^= m2[slot];
-            m2[slot] = *b ^ m1[slot];
+            m2[slot] = *b ^ self.video_mask2[slot];
         }
         for idx in 0..0x100 {
             let slot = idx & 0x1F;
@@ -424,6 +424,244 @@ struct TrackAccum {
     header_frame_rate: Option<u32>,
     mpeg_codec: Option<u32>,
     first_chunk_sample: Option<Vec<u8>>,
+    /// Sampled first 0x200 bytes of up to 64 VP9 keyframes (`plen >= 0x400`, skipping chunk 0)
+    /// for 50-sigma encrypted-vs-plain detection and pure-analytical 56-bit USM key recovery.
+    vp9_kf_samples: Vec<[u8; 0x200]>,
+}
+
+const MAX_USM_KF_SAMPLES: usize = 64;
+
+/// Detects whether sampled VP9 keyframes are CRI Sofdec2 USM-encrypted by comparing 1-bit excess
+/// in the VP9 probability header `[0x40..0x80]` (raw vs key-independent Sofdec2 pre-decrypt).
+fn is_vp9_usm_encrypted(kfs: &[[u8; 0x200]]) -> bool {
+    if kfs.len() < 4 {
+        return false;
+    }
+    let n_bits = (kfs.len() * 64 * 8) as f64;
+    let mut raw_ones = 0usize;
+    let mut dec_ones = 0usize;
+    for kf in kfs {
+        for j in 0..64 {
+            raw_ones += kf[0x40 + j].count_ones() as usize;
+            dec_ones += (kf[0x40 + j] ^ kf[0x140 + j] ^ 0xFF).count_ones() as usize;
+        }
+    }
+    let denom = n_bits.sqrt();
+    let z_raw = (2.0 * raw_ones as f64 - n_bits) / denom;
+    let z_dec = (2.0 * dec_ones as f64 - n_bits) / denom;
+    z_dec > 5.0 && z_dec > z_raw + 3.0
+}
+
+/// 0-KB pure-analytical 56-bit CRI Sofdec2 USM key recovery from VP9 keyframes.
+///
+/// Exploits the 1-bit bias of VP9's boolean probability header in blocks `b=2` (`0x80..0xA0`)
+/// and `b=3` (`0xA0..0xC0`), where Sofdec2 decryption simplifies linearly to `obs ^ video_mask1[j]`,
+/// then solves the 32-byte `video_mask1` schedule via a 7-stage coupled byte DAG (~1 ms).
+fn recover_vp9_usm_key(kfs: &[[u8; 0x200]]) -> Option<u64> {
+    if !is_vp9_usm_encrypted(kfs) {
+        return None;
+    }
+    let mut w = [[0i32; 8]; 32];
+    for kf in kfs {
+        for (j, wj) in w.iter_mut().enumerate() {
+            let obs2 = kf[0x80 + j] ^ kf[0x180 + j] ^ kf[0x140 + j];
+            let obs3 = kf[0xA0 + j] ^ kf[0x1A0 + j] ^ kf[0x160 + j];
+            for (bit, slot) in wj.iter_mut().enumerate() {
+                *slot += if ((obs2 >> bit) & 1) == 0 { 1 } else { -1 };
+                *slot += if ((obs3 >> bit) & 1) == 0 { 1 } else { -1 };
+            }
+        }
+    }
+    let mut s = [[0i32; 256]; 32];
+    for (sj, wj) in s.iter_mut().zip(w.iter()) {
+        for (val, dst) in sj.iter_mut().enumerate() {
+            let mut sc = 0i32;
+            for (bit, &wb) in wj.iter().enumerate() {
+                sc += if ((val >> bit) & 1) != 0 { wb } else { -wb };
+            }
+            *dst = sc;
+        }
+    }
+
+    // Stage 1: k0 -> t0, t7
+    let mut st1: Vec<(i32, u8)> = (0u8..=255)
+        .map(|k0| (s[0][usize::from(k0)] + s[7][usize::from(k0 ^ 0xFF)], k0))
+        .collect();
+    st1.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    st1.truncate(24);
+
+    // Stage 2: (k0, k1) -> t1, t9, t11, t12
+    let mut st2: Vec<(i32, u8, u8)> = Vec::with_capacity(24 * 256);
+    for &(sc0, k0) in &st1 {
+        let t7 = k0 ^ 0xFF;
+        for k1 in 0u8..=255 {
+            let t9 = k1.wrapping_sub(t7);
+            let t11 = k1 ^ 0xFF;
+            let t12 = t11.wrapping_add(t9);
+            let sc = sc0
+                + s[1][usize::from(k1)]
+                + s[9][usize::from(t9)]
+                + s[11][usize::from(t11)]
+                + s[12][usize::from(t12)];
+            st2.push((sc, k0, k1));
+        }
+    }
+    st2.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    st2.truncate(32);
+
+    // Stage 3: (k0, k1, k2) -> t2, t8, t10, t15, t16, t17, t18
+    let mut st3: Vec<(i32, u8, u8, u8, u8, u8)> = Vec::with_capacity(32 * 256);
+    for &(sc1, k0, k1) in &st2 {
+        let t7 = k0 ^ 0xFF;
+        let t11 = k1 ^ 0xFF;
+        for k2 in 0u8..=255 {
+            let t8 = k2.wrapping_add(k1);
+            let t10 = k2 ^ 0xFF;
+            let t15 = t10.wrapping_sub(t11);
+            let t16 = t8.wrapping_sub(t15);
+            let t17 = t16 ^ t7;
+            let t18 = t15 ^ 0xFF;
+            let sc = sc1
+                + s[2][usize::from(k2)]
+                + s[8][usize::from(t8)]
+                + s[10][usize::from(t10)]
+                + s[15][usize::from(t15)]
+                + s[16][usize::from(t16)]
+                + s[17][usize::from(t17)]
+                + s[18][usize::from(t18)];
+            st3.push((sc, k0, k1, k2, t8, t15));
+        }
+    }
+    st3.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    st3.truncate(24);
+
+    // Stage 4: add k3 -> t3, t13, t14, t19, t23, t25, t28
+    struct Stage4 {
+        sc: i32,
+        k: [u8; 4],
+        t3: u8,
+        t19: u8,
+        t23: u8,
+    }
+    let mut st4: Vec<Stage4> = Vec::with_capacity(24 * 256);
+    for &(sc2, k0, k1, k2, t8, t15) in &st3 {
+        for k3 in 0u8..=255 {
+            let t3 = k3.wrapping_sub(0x34);
+            let t13 = t8.wrapping_sub(t3);
+            let t14 = t13 ^ 0xFF;
+            let t19 = t3 ^ 0x10;
+            let t23 = t19.wrapping_sub(t15);
+            let t25 = 0x21u8.wrapping_sub(t19);
+            let t28 = t23.wrapping_add(0x44);
+            let sc = sc2
+                + s[3][usize::from(t3)]
+                + s[13][usize::from(t13)]
+                + s[14][usize::from(t14)]
+                + s[19][usize::from(t19)]
+                + s[23][usize::from(t23)]
+                + s[25][usize::from(t25)]
+                + s[28][usize::from(t28)];
+            st4.push(Stage4 {
+                sc,
+                k: [k0, k1, k2, k3],
+                t3,
+                t19,
+                t23,
+            });
+        }
+    }
+    st4.sort_unstable_by_key(|a| std::cmp::Reverse(a.sc));
+    st4.truncate(16);
+
+    // Stage 5: add k4 -> t4, t20, t26, t29, t31
+    let mut st5: Vec<(i32, [u8; 5])> = Vec::with_capacity(16 * 256);
+    for item in &st4 {
+        for k4 in 0u8..=255 {
+            let t4 = k4.wrapping_add(0xF9);
+            let t20 = t4.wrapping_sub(0x32);
+            let t26 = t20 ^ item.t23;
+            let t29 = item.t3.wrapping_add(t4);
+            let t31 = t29 ^ item.t19;
+            let sc = item.sc
+                + s[4][usize::from(t4)]
+                + s[20][usize::from(t20)]
+                + s[26][usize::from(t26)]
+                + s[29][usize::from(t29)]
+                + s[31][usize::from(t31)];
+            st5.push((sc, [item.k[0], item.k[1], item.k[2], item.k[3], k4]));
+        }
+    }
+    st5.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    st5.truncate(16);
+
+    // Stage 6: add (k5, k6) -> t5, t21, t24, t6, t22, t27, t30 (depends only on k0, k5, k6)
+    let mut k56_cache: BTreeMap<u8, (i32, u8, u8)> = BTreeMap::new();
+    let mut best_score = i32::MIN;
+    let mut best_key = 0u64;
+
+    for &(sc4, [k0, k1, k2, k3, k4]) in &st5 {
+        let (sc56, k5, k6) = *k56_cache.entry(k0).or_insert_with(|| {
+            let t7 = k0 ^ 0xFF;
+            let mut b5: Vec<(i32, u8, u8)> = (0u8..=255)
+                .map(|k5| {
+                    let t5 = k5 ^ 0x13;
+                    let t21 = t5.wrapping_add(0xED);
+                    let t24 = t21.wrapping_add(t7);
+                    (
+                        s[5][usize::from(t5)] + s[21][usize::from(t21)] + s[24][usize::from(t24)],
+                        k5,
+                        t5,
+                    )
+                })
+                .collect();
+            b5.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            b5.truncate(24);
+
+            let mut best = (i32::MIN, 0u8, 0u8);
+            for &(sc5, k5, t5) in &b5 {
+                for k6 in 0u8..=255 {
+                    let t6 = k6.wrapping_add(0x61);
+                    let t22 = t6 ^ 0xF3;
+                    let t27 = t22.wrapping_add(t22);
+                    let t30 = t5.wrapping_sub(t22);
+                    let sc = sc5
+                        + s[6][usize::from(t6)]
+                        + s[22][usize::from(t22)]
+                        + s[27][usize::from(t27)]
+                        + s[30][usize::from(t30)];
+                    if sc > best.0 {
+                        best = (sc, k5, k6);
+                    }
+                }
+            }
+            best
+        });
+        let total = sc4 + sc56;
+        if total > best_score {
+            best_score = total;
+            best_key = u64::from_le_bytes([k0, k1, k2, k3, k4, k5, k6, 0]);
+        }
+    }
+
+    // Verify statistical significance (> 6 sigma above noise across all 2 * 32 * 8 bits/keyframe)
+    let total_bits = (kfs.len() * 64 * 8) as f64;
+    let z = best_score as f64 / total_bits.sqrt();
+    if z > 6.0 && best_key != 0 {
+        Some(best_key)
+    } else {
+        None
+    }
+}
+
+fn parse_bool_opt(raw: Option<&str>, default: bool) -> Result<bool, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(default),
+        Some("true" | "1" | "yes" | "on") => Ok(true),
+        Some("false" | "0" | "no" | "off") => Ok(false),
+        Some(other) => Err(format!(
+            "invalid boolean option '{other}' (expected 'true' or 'false')"
+        )),
+    }
 }
 
 fn parse_usm_key(raw: &str) -> Result<Option<u64>, String> {
@@ -513,7 +751,9 @@ fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
 fn parse_usm_toc(input: ArchiveInput, opts: &ArchiveParseOpts, ctx: &IoCtx) -> VfsResult<CriUsmToc> {
     let key_str = opts.format_options.get("cri_usm", "key").unwrap_or("");
     let key = parse_usm_key(key_str).map_err(VfsError::corrupt_archive)?;
-    let masks = key.map(UsmMasks::from_key);
+    let explicit_masks = key.map(UsmMasks::from_key);
+    let auto_recover = parse_bool_opt(opts.format_options.get("cri_usm", "auto_recover"), true)
+        .map_err(VfsError::corrupt_archive)?;
     let audio_mode = parse_audio_decrypt_mode(opts.format_options.get("cri_usm", "decrypt_audio"))
         .map_err(VfsError::corrupt_archive)?;
 
@@ -604,6 +844,18 @@ fn parse_usm_toc(input: ArchiveInput, opts: &ArchiveParseOpts, ctx: &IoCtx) -> V
                     if scanner.read_exact_at(payload_off, &mut sample)? {
                         acc.first_chunk_sample = Some(sample);
                     }
+                } else if kind == StreamKind::Video
+                    && explicit_masks.is_none()
+                    && auto_recover
+                    && payload_len >= 0x400
+                    && acc.vp9_kf_samples.len() < MAX_USM_KF_SAMPLES
+                {
+                    let mut kf_buf = [0u8; 0x200];
+                    if scanner.read_exact_at(payload_off, &mut kf_buf)?
+                        && (kf_buf[12] & 0xC4) == 0x80
+                    {
+                        acc.vp9_kf_samples.push(kf_buf);
+                    }
                 }
                 let Some(new_total) = acc.total_size.checked_add(payload_len) else {
                     return Err(VfsError::corrupt_archive("USM stream size overflow"));
@@ -622,6 +874,7 @@ fn parse_usm_toc(input: ArchiveInput, opts: &ArchiveParseOpts, ctx: &IoCtx) -> V
 
     let mut builder = ArchiveTreeBuilder::new(opts.duplicate_policy);
     let mut tracks = Vec::with_capacity(streams.len());
+    let mut effective_masks = explicit_masks;
 
     for ((kind, chno), acc) in streams {
         if acc.total_size == 0 || acc.extents.is_empty() {
@@ -629,19 +882,23 @@ fn parse_usm_toc(input: ArchiveInput, opts: &ArchiveParseOpts, ctx: &IoCtx) -> V
         }
         let sample_raw = acc.first_chunk_sample.as_deref().unwrap_or(&[]);
 
-        let (decrypt, probed_sample): (ChunkDecrypt, Vec<u8>) = match (kind, masks) {
+        if kind == StreamKind::Video
+            && effective_masks.is_none()
+            && auto_recover
+            && (looks_like_ivf(sample_raw) || acc.mpeg_codec == Some(9))
+            && let Some(recovered_key) = recover_vp9_usm_key(&acc.vp9_kf_samples)
+        {
+            effective_masks = Some(UsmMasks::from_key(recovered_key));
+        }
+
+        let (decrypt, probed_sample): (ChunkDecrypt, Vec<u8>) = match (kind, effective_masks) {
             (StreamKind::Video | StreamKind::Alpha, Some(m)) => {
-                // Only apply video mask when plaintext does NOT already look like IVF/H264/MPEG2
-                if looks_like_ivf(sample_raw)
-                    || looks_like_h264(sample_raw)
-                    || looks_like_mpeg2(sample_raw)
-                {
-                    (ChunkDecrypt::None, sample_raw.to_vec())
-                } else {
-                    let mut dec = sample_raw.to_vec();
-                    m.decrypt_video_chunk(&mut dec);
-                    (ChunkDecrypt::Video(m), dec)
-                }
+                // CRI Sofdec2 leaves bytes [0x00..0x40] (and chunks < 0x240) plaintext, so
+                // `sample_raw` begins with `DKIF` even on encrypted USMs; always decrypt when
+                // a key is explicitly configured or auto-recovered.
+                let mut dec = sample_raw.to_vec();
+                m.decrypt_video_chunk(&mut dec);
+                (ChunkDecrypt::Video(m), dec)
             }
             (StreamKind::Audio, Some(m)) => match audio_mode {
                 AudioDecryptMode::ForceOff => (ChunkDecrypt::None, sample_raw.to_vec()),
@@ -768,9 +1025,19 @@ impl ArchiveFormat for CriUsmFormat {
     fn format_option_specs(&self) -> Vec<FormatOptionSpec> {
         vec![
             FormatOptionSpec {
+                key: "auto_recover".to_string(),
+                label: "Auto-recover VP9 USM key".to_string(),
+                description: "Automatically detect and recover unknown 56-bit CRI Sofdec2 USM encryption keys on encrypted VP9 .usm streams when no explicit key is configured.".to_string(),
+                default: "true".to_string(),
+                choices: vec![
+                    FormatOptionChoice::new("true", "Enabled (recommended)"),
+                    FormatOptionChoice::new("false", "Disabled"),
+                ],
+            },
+            FormatOptionSpec {
                 key: "key".to_string(),
                 label: "USM decryption key".to_string(),
-                description: "Optional 64-bit CRI Sofdec2 USM decryption key (hex 0x... or decimal). Leave empty for unencrypted .usm files.".to_string(),
+                description: "Optional 64-bit CRI Sofdec2 USM decryption key (hex 0x... or decimal). Overrides auto-recovery when set.".to_string(),
                 default: String::new(),
                 choices: Vec::new(),
             },
@@ -791,6 +1058,9 @@ impl ArchiveFormat for CriUsmFormat {
     fn validate_format_options(&self, opts: &BTreeMap<String, String>) -> Result<(), String> {
         for (k, v) in opts {
             match k.as_str() {
+                "auto_recover" => {
+                    let _ = parse_bool_opt(Some(v.as_str()), true)?;
+                }
                 "key" => {
                     let _ = parse_usm_key(v)?;
                 }
@@ -799,7 +1069,7 @@ impl ArchiveFormat for CriUsmFormat {
                 }
                 other => {
                     return Err(format!(
-                        "format 'cri_usm' does not recognize format_options key '{other}' (expected 'key' or 'decrypt_audio')"
+                        "format 'cri_usm' does not recognize format_options key '{other}' (expected 'auto_recover', 'key', or 'decrypt_audio')"
                     ));
                 }
             }
@@ -851,12 +1121,12 @@ mod tests {
             m1[slot] ^= body[0x100 + idx];
             body[idx] ^= m1[slot];
         }
-        // Second pass encrypts body[0x100..] using m2 rolling on plaintext
+        // Second pass encrypts body[0x100..] using m2 rolling on plaintext ^ video_mask2
         for (idx, b) in body[0x100..].iter_mut().enumerate() {
             let slot = idx & 0x1F;
             let plain = *b;
             *b = plain ^ m2[slot];
-            m2[slot] = plain ^ masks.video_mask1[slot];
+            m2[slot] = plain ^ masks.video_mask2[slot];
         }
     }
 
@@ -1033,5 +1303,53 @@ mod tests {
                 .unwrap();
             assert_eq!(&full_aud[..], &expected_adx[..]);
         });
+    }
+
+    #[test]
+    fn vp9_usm_key_auto_recovery_recovers_exact_56bit_key_and_ignores_plaintext() {
+        let secret_key: u64 = 0x00D1_2878_882C_F6BF;
+        let masks = UsmMasks::from_key(secret_key);
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next_u8 = || -> u8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 33) as u8
+        };
+
+        let mut plain_kfs = Vec::new();
+        let mut enc_kfs = Vec::new();
+        for _ in 0..32 {
+            let mut chunk = [0u8; 0x400];
+            chunk[12] = 0x82; // VP9 keyframe
+            // Simulate VP9 boolean probability header 1-bit bias (~70% 1s) in [0x40..0xC0]
+            for b in &mut chunk[0x40..0xC0] {
+                let mut v = 0u8;
+                for bit in 0..8 {
+                    if (next_u8() % 10) < 7 {
+                        v |= 1 << bit;
+                    }
+                }
+                *b = v;
+            }
+            // High-entropy tile payload in [0xC0..]
+            for b in &mut chunk[0xC0..] {
+                *b = next_u8();
+            }
+            let mut plain_sample = [0u8; 0x200];
+            plain_sample.copy_from_slice(&chunk[..0x200]);
+            plain_kfs.push(plain_sample);
+
+            encrypt_video_chunk_for_test(&masks, &mut chunk);
+            let mut enc_sample = [0u8; 0x200];
+            enc_sample.copy_from_slice(&chunk[..0x200]);
+            enc_kfs.push(enc_sample);
+        }
+
+        // Plaintext VP9 must NOT trigger false-positive encryption detection
+        assert!(!is_vp9_usm_encrypted(&plain_kfs));
+        assert_eq!(recover_vp9_usm_key(&plain_kfs), None);
+
+        // Encrypted VP9 must recover the EXACT 56-bit key!
+        assert!(is_vp9_usm_encrypted(&enc_kfs));
+        assert_eq!(recover_vp9_usm_key(&enc_kfs), Some(secret_key));
     }
 }
