@@ -628,3 +628,129 @@ fn operators_propagate_volume_space_hint_with_read_only_and_combine_semantics() 
         assert_eq!(comb_all_ro.volume_space_hint(&ctx).await, Some(ro_space));
     });
 }
+
+#[test]
+fn xor_per_path_rules_cascade_and_transform_hash_isolation() {
+    use anymount_graph::{GraphRegistry, LogicalGraph, StatefulRegistry};
+
+    futures_lite::future::block_on(async {
+        let mut reg = GraphRegistry::new();
+        anymount_source_memfs::register(&mut reg);
+        anymount_ops::register(&mut reg);
+
+        let toml = r#"
+[nodes.mem]
+type = "memfs"
+
+[nodes.dec]
+type = "xor"
+input = "mem"
+enabled = false
+
+[[nodes.dec.rules]]
+match = "/game_a/**/*.dat"
+key_hex = "A55A"
+
+[[nodes.dec.rules]]
+match = "/game_b/**/*.dat"
+key_hex = "DEADBEEF"
+
+[[nodes.dec.rules]]
+match = "plain.dat"
+enabled = false
+"#;
+        let graph = LogicalGraph::from_toml_str(toml, &reg).expect("parse xor rules TOML");
+        let state = StatefulRegistry::new();
+        let node = graph
+            .compile_node(
+                "dec",
+                anymount_core::SinkExecModel::SyncThreadPool,
+                &reg,
+                &state,
+            )
+            .expect("compile xor node");
+
+        let xor_bytes = |data: &[u8], key: &[u8]| -> Vec<u8> {
+            data.iter()
+                .enumerate()
+                .map(|(i, b)| b ^ key[i % key.len()])
+                .collect()
+        };
+
+        let mem_state: Arc<anymount_source_memfs::MemFsState> =
+            state.get_or_init_arc("mem", || unreachable!());
+        mem_state
+            .insert_file(
+                VfsPath::parse_posix("/game_a/sub/a.dat").unwrap().as_ref(),
+                xor_bytes(b"GAME_A_PLAIN", &[0xA5, 0x5A]),
+            )
+            .unwrap();
+        mem_state
+            .insert_file(
+                VfsPath::parse_posix("/game_b/b.dat").unwrap().as_ref(),
+                xor_bytes(b"GAME_B_PLAIN", &[0xDE, 0xAD, 0xBE, 0xEF]),
+            )
+            .unwrap();
+        mem_state
+            .insert_file(
+                VfsPath::parse_posix("/game_a/sub/plain.dat").unwrap().as_ref(),
+                b"UNTOUCHED_BY_CASCADE".to_vec(),
+            )
+            .unwrap();
+        mem_state
+            .insert_file(
+                VfsPath::parse_posix("/other.dat").unwrap().as_ref(),
+                b"DEFAULT_DISABLED".to_vec(),
+            )
+            .unwrap();
+
+        let ctx = IoCtx::default();
+        let (m_a, p_a) = node
+            .open_read(&ctx, VfsPath::parse_posix("/game_a/sub/a.dat").unwrap().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            &BlobExecutor::read_owned(&p_a, &ctx, 0, 64).await.unwrap()[..],
+            b"GAME_A_PLAIN"
+        );
+
+        let (m_b, p_b) = node
+            .open_read(&ctx, VfsPath::parse_posix("/game_b/b.dat").unwrap().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            &BlobExecutor::read_owned(&p_b, &ctx, 0, 64).await.unwrap()[..],
+            b"GAME_B_PLAIN"
+        );
+
+        // Distinct per-path keys produce distinct transform hashes for downstream caches!
+        assert_ne!(
+            m_a.blob_fingerprint().unwrap().transform_hash,
+            m_b.blob_fingerprint().unwrap().transform_hash
+        );
+
+        // Later rule `plain.dat` with `enabled = false` overrides `/game_a/**/*.dat`!
+        let (m_plain, p_plain) = node
+            .open_read(
+                &ctx,
+                VfsPath::parse_posix("/game_a/sub/plain.dat").unwrap().as_ref(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            &BlobExecutor::read_owned(&p_plain, &ctx, 0, 64).await.unwrap()[..],
+            b"UNTOUCHED_BY_CASCADE"
+        );
+        assert_eq!(m_plain.blob_fingerprint().unwrap().transform_hash, 0);
+
+        // Default `enabled = false` leaves unmatched files untouched!
+        let (_, p_other) = node
+            .open_read(&ctx, VfsPath::parse_posix("/other.dat").unwrap().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            &BlobExecutor::read_owned(&p_other, &ctx, 0, 64).await.unwrap()[..],
+            b"DEFAULT_DISABLED"
+        );
+    });
+}

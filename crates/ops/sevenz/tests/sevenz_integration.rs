@@ -484,3 +484,164 @@ fn multi_run_lzma2_solid_7z_jumps_directly_to_reset_chunk_checkpoints() {
         );
     });
 }
+
+#[test]
+fn sevenz_path_rules_magic_disable_and_two_phase_password_pool() {
+    futures_lite::future::block_on(async {
+        let hp_secret = b"header-encrypted 7z unlocked by password_file!".to_vec();
+        let data_secret = b"data-only encrypted 7z unlocked on first read!".to_vec();
+        let rule_secret = b"rule-matched per-folder password 7z!".to_vec();
+        let magic_secret = b"extensionless 7z unlocked by scoped magic rule!".to_vec();
+
+        let hp_7z = build_7z(
+            &[("hp.txt", &hp_secret)],
+            false,
+            vec![
+                AesEncoderOptions::new(Password::from("pw-from-file")).into(),
+                EncoderConfiguration::new(EncoderMethod::LZMA2),
+            ],
+            true,
+        );
+        let data_7z = build_7z(
+            &[("data.txt", &data_secret)],
+            true,
+            vec![
+                AesEncoderOptions::new(Password::from("pw-data-pool")).into(),
+                EncoderConfiguration::new(EncoderMethod::LZMA2),
+            ],
+            false,
+        );
+        let rule_7z = build_7z(
+            &[("rule.txt", &rule_secret)],
+            false,
+            vec![
+                AesEncoderOptions::new(Password::from("pw-folder-a")).into(),
+                EncoderConfiguration::new(EncoderMethod::LZMA2),
+            ],
+            true,
+        );
+        let magic_7z = build_7z(
+            &[("inside.txt", &magic_secret)],
+            false,
+            vec![EncoderConfiguration::new(EncoderMethod::LZMA2)],
+            false,
+        );
+        let raw_7z = build_7z(
+            &[("ignored.txt", b"should stay packed")],
+            false,
+            vec![EncoderConfiguration::new(EncoderMethod::COPY)],
+            false,
+        );
+        let locked_7z = build_7z(
+            &[("no.txt", b"unreachable")],
+            false,
+            vec![
+                AesEncoderOptions::new(Password::from("not-in-any-pool")).into(),
+                EncoderConfiguration::new(EncoderMethod::LZMA2),
+            ],
+            true,
+        );
+
+        let home_dir = std::env::temp_dir().join(format!(
+            "anymount_7z_pw_rules_{}",
+            std::process::id()
+        ));
+        let keys_dir = home_dir.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        std::fs::write(
+            keys_dir.join("pws.txt"),
+            "wrong-file-pw\n\npw-from-file\r\n",
+        )
+        .unwrap();
+
+        let mut reg = GraphRegistry::new();
+        anymount_source_memfs::register(&mut reg);
+        let mut archives = ArchiveRegistry::new();
+        anymount_op_7z::register_format(&mut archives);
+        anymount_archive::register_with_home(&mut reg, archives, Some(home_dir.clone()));
+
+        let toml = r#"
+[nodes.mem]
+type = "memfs"
+
+[nodes.sz]
+type = "unpack"
+input = "mem"
+formats = ["7z"]
+passwords = ["wrong-inline", "pw-data-pool"]
+password_file = "keys/pws.txt"
+
+[[nodes.sz.rules]]
+match = "/batch_a/**"
+password = "pw-folder-a"
+
+[[nodes.sz.rules]]
+match = "/magic_zone/**"
+detect = "magic"
+
+[[nodes.sz.rules]]
+match = "/raw/**"
+enabled = false
+"#;
+        let graph = LogicalGraph::from_toml_str(toml, &reg).expect("parse TOML with rules");
+        let state = StatefulRegistry::new();
+        let node = graph
+            .compile_node("sz", SinkExecModel::SyncThreadPool, &reg, &state)
+            .expect("compile unpack node");
+
+        let mem_state: Arc<anymount_source_memfs::MemFsState> =
+            state.get_or_init_arc("mem", || unreachable!());
+        mem_state.insert_file(p("hp.7z"), hp_7z).unwrap();
+        mem_state.insert_file(p("data.7z"), data_7z).unwrap();
+        mem_state.insert_file(p("batch_a/pack.7z"), rule_7z).unwrap();
+        mem_state
+            .insert_file(p("magic_zone/no_ext_blob"), magic_7z)
+            .unwrap();
+        mem_state
+            .insert_file(p("raw/keep.7z"), raw_7z.clone())
+            .unwrap();
+        mem_state.insert_file(p("locked.7z"), locked_7z).unwrap();
+
+        let ctx = IoCtx::default();
+
+        // 1. Header-encrypted 7z unlocked via relative `password_file` anchored to <home>
+        assert_eq!(read_all(node.as_ref(), &ctx, "hp.7z/hp.txt").await, hp_secret);
+
+        // 2. Data-only encrypted 7z (`-mhe=off`): list succeeds without probing, first read probes pool!
+        let data_entries = node.list(&ctx, p("data.7z"), None).await.unwrap();
+        assert_eq!(data_entries.len(), 1);
+        assert_eq!(
+            read_all(node.as_ref(), &ctx, "data.7z/data.txt").await,
+            data_secret
+        );
+
+        // 3. Per-path rule password
+        assert_eq!(
+            read_all(node.as_ref(), &ctx, "batch_a/pack.7z/rule.txt").await,
+            rule_secret
+        );
+
+        // 4. Scoped `detect = "magic"` unpacks extensionless archive ONLY under `/magic_zone/**`
+        let magic_dir = node.list(&ctx, p("magic_zone"), None).await.unwrap();
+        assert_eq!(magic_dir.len(), 1);
+        assert!(magic_dir[0].is_dir());
+        assert_eq!(
+            read_all(node.as_ref(), &ctx, "magic_zone/no_ext_blob/inside.txt").await,
+            magic_secret
+        );
+
+        // 5. `enabled = false` rule keeps `/raw/keep.7z` as raw passthrough Blob!
+        let raw_dir = node.list(&ctx, p("raw"), None).await.unwrap();
+        assert_eq!(raw_dir.len(), 1);
+        assert!(raw_dir[0].is_blob());
+        assert_eq!(read_all(node.as_ref(), &ctx, "raw/keep.7z").await, raw_7z);
+
+        // 6. Exhausted pool returns PermissionDenied (and negative-caches for retries)
+        let err1 = node.list(&ctx, p("locked.7z"), None).await.unwrap_err();
+        assert_eq!(err1.kind(), VfsErrorKind::PermissionDenied);
+        let err2 = node.list(&ctx, p("locked.7z"), None).await.unwrap_err();
+        assert_eq!(err2.kind(), VfsErrorKind::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(&home_dir);
+    });
+}

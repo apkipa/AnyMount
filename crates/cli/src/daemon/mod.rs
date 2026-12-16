@@ -366,6 +366,7 @@ fn compute_node_summaries(
 #[derive(Clone)]
 struct RegistrySnapshot {
     factories: Arc<GraphRegistry>,
+    home_root: PathBuf,
     #[cfg(feature = "script")]
     presets: crate::registry::LoadedScriptPresets,
 }
@@ -375,6 +376,7 @@ impl RegistrySnapshot {
         sink_subgraph_fingerprint(
             graph,
             sink_id,
+            Some(&self.home_root),
             #[cfg(feature = "script")]
             &self.presets,
         )
@@ -416,13 +418,13 @@ impl DaemonState {
     ) -> (Arc<Self>, oneshot::Receiver<()>) {
         let (events_tx, _) = broadcast::channel(64);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let scripts_dir = home.scripts_dir();
         #[cfg(feature = "script")]
-        let (reg, presets) = build_registry(Some(&scripts_dir));
+        let (reg, presets) = build_registry(Some(&home.root));
         #[cfg(not(feature = "script"))]
-        let (reg, _) = build_registry(Some(&scripts_dir));
+        let (reg, _) = build_registry(Some(&home.root));
         let snap = RegistrySnapshot {
             factories: Arc::new(reg),
+            home_root: home.root.clone(),
             #[cfg(feature = "script")]
             presets,
         };
@@ -453,11 +455,11 @@ impl DaemonState {
 
     #[cfg(feature = "script")]
     async fn reload_script_registry_and_notify(&self) {
-        let scripts_dir = self.home.scripts_dir();
-        let (reg, presets) = build_registry(Some(&scripts_dir));
+        let (reg, presets) = build_registry(Some(&self.home.root));
         let fresh_factories = Arc::new(reg);
         *self.registry_snap.write() = RegistrySnapshot {
             factories: Arc::clone(&fresh_factories),
+            home_root: self.home.root.clone(),
             presets,
         };
         {

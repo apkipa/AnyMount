@@ -189,6 +189,9 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "criterion",
+ "globset",
+ "regex",
+ "serde",
  "tokio-util",
 ]
 

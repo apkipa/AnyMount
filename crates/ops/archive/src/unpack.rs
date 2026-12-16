@@ -7,59 +7,245 @@ use std::time::Duration;
 
 use anymount_core::{
     BlobExecutor, BlobMeta, BlobPlan, Capabilities, CaseSemantics, FsNode, IoCtx, MaybeAsync,
-    Mutability, NodeKey, NodeKind, NodeMeta, VfsError, VfsErrorKind, VfsPath, VfsPathRef,
-    VfsResult, VolumeSpace,
+    MergePolicy, Mutability, NodeKey, NodeKind, NodeMeta, PathRule, PathRuleSet, VfsError,
+    VfsErrorKind, VfsPath, VfsPathRef, VfsResult, VolumeSpace,
 };
 use path_charset::{CharsetPolicy, CrossEntropyDetector};
 
 use crate::{DEFAULT_DECODE_MEMORY_LIMIT, DEFAULT_SOLID_ORDER_GRACE_MS};
 use crate::cache::{ArchivePool, TocCacheKey, ends_with_suffix};
 use crate::format::{
-    ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc, SiblingBlob,
-    SiblingResolver, validate_sibling_name,
+    ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc, PasswordList,
+    SiblingBlob, SiblingResolver, validate_sibling_name,
 };
 use crate::tree::{ArchiveEntryMeta, DetectMode, DuplicateEntryPolicy};
 
 const MAGIC_PROBE_BYTES: usize = 32;
 const MAX_NESTED_DEPTH: usize = 16;
 
-/// Fused in-place archive unpacker (`FsNode`) dispatching across pluggable [`ArchiveFormat`]
-/// drivers with:
-/// - Lazy zero-I/O `list()` directory projection in [`DetectMode::Suffix`] (default), or opt-in
-///   header probing in [`DetectMode::Magic`];
-/// - Magic-first, suffix-fallback driver selection when opening any candidate archive;
-/// - Arbitrary-order recursive archive nesting (e.g. `outer.7z/inner.zip/deep.rar/a.txt`);
-/// - Unified bounded TOC + decoded-entry `moka` cache ([`ArchivePool`]).
+type DerivedFormatSuffixes = (Arc<[Vec<String>]>, Arc<[Arc<str>]>);
+
+fn derive_format_suffixes(formats: &[Arc<dyn ArchiveFormat>]) -> DerivedFormatSuffixes {
+    let mut default_sufs = Vec::with_capacity(formats.len());
+    let mut union_sufs: Vec<Arc<str>> = Vec::new();
+    for f in formats {
+        let sufs = f.default_suffixes();
+        for s in &sufs {
+            if !union_sufs
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(s))
+            {
+                union_sufs.push(Arc::from(s.as_str()));
+            }
+        }
+        default_sufs.push(sufs);
+    }
+    (Arc::from(default_sufs), Arc::from(union_sufs))
+}
+
+/// Effective per-path archive unpacking policy resolved by [`PathRuleSet`].
 #[derive(Clone)]
-pub struct UnpackNode {
-    upstream: Arc<dyn FsNode>,
-    formats: Arc<[Arc<dyn ArchiveFormat>]>,
+pub struct UnpackPolicy {
+    pub enabled: bool,
+    pub formats: Arc<[Arc<dyn ArchiveFormat>]>,
     /// Per-format default suffixes (parallel with `formats`) for suffix fallback dispatch.
     format_default_suffixes: Arc<[Vec<String>]>,
     /// Active candidate suffixes checked in `DetectMode::Suffix`.
     suffixes: Arc<[Arc<str>]>,
-    match_case: bool,
-    recursive: bool,
-    detect_mode: DetectMode,
-    parse_opts: ArchiveParseOpts,
-    /// Content-affecting tag (formats + duplicate policy + encoding + password) mixed into
+    pub match_case: bool,
+    pub recursive: bool,
+    pub detect_mode: DetectMode,
+    pub parse_opts: ArchiveParseOpts,
+    /// Content-affecting tag (formats + duplicate policy + encoding + passwords) mixed into
     /// `BlobMeta::transform_hash` so runtime tuning knobs never invalidate downstream caches/ETags.
-    content_tag: u64,
+    pub content_tag: u64,
     /// Full TOC pool cache tag (includes `memory_limit_bytes` and `solid_order_grace`).
-    toc_cache_tag: u64,
+    pub toc_cache_tag: u64,
+}
+
+impl fmt::Debug for UnpackPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<&str> = self.formats.iter().map(|fmt| fmt.id()).collect();
+        f.debug_struct("UnpackPolicy")
+            .field("enabled", &self.enabled)
+            .field("formats", &ids)
+            .field("suffixes", &self.suffixes)
+            .field("recursive", &self.recursive)
+            .field("detect_mode", &self.detect_mode)
+            .field("parse_opts", &self.parse_opts)
+            .finish()
+    }
+}
+
+impl UnpackPolicy {
+    fn new(formats: Vec<Arc<dyn ArchiveFormat>>, pool: &Arc<ArchivePool>) -> Self {
+        let (format_default_suffixes, suffixes) = derive_format_suffixes(&formats);
+        let parse_opts = ArchiveParseOpts {
+            duplicate_policy: DuplicateEntryPolicy::LastWins,
+            encoding: CharsetPolicy::Auto,
+            detector: CrossEntropyDetector::arc(),
+            passwords: PasswordList::empty(),
+            password_cache: Arc::clone(pool.password_cache()),
+            memory_limit_bytes: DEFAULT_DECODE_MEMORY_LIMIT,
+            solid_order_grace: Duration::from_millis(DEFAULT_SOLID_ORDER_GRACE_MS),
+            decode_pool: Arc::clone(pool.decoded()),
+        };
+        let formats: Arc<[Arc<dyn ArchiveFormat>]> = Arc::from(formats);
+        let (content_tag, toc_cache_tag) = compute_node_tags(&formats, &parse_opts);
+        Self {
+            enabled: true,
+            formats,
+            format_default_suffixes,
+            suffixes,
+            match_case: false,
+            recursive: true,
+            detect_mode: DetectMode::Suffix,
+            parse_opts,
+            content_tag,
+            toc_cache_tag,
+        }
+    }
+
+    fn refresh_tags(&mut self) {
+        let (content_tag, toc_cache_tag) = compute_node_tags(&self.formats, &self.parse_opts);
+        self.content_tag = content_tag;
+        self.toc_cache_tag = toc_cache_tag;
+    }
+
+    #[inline]
+    fn matches_suffix(&self, name: &str) -> bool {
+        self.suffixes
+            .iter()
+            .any(|s| ends_with_suffix(name, s.as_ref(), self.match_case))
+    }
+
+    #[inline]
+    fn matches_any_magic(&self, header: &[u8]) -> bool {
+        self.formats.iter().any(|f| f.matches_magic(header))
+    }
+
+    /// Selects format driver:
+    /// 1. Magic-byte match on header (handles renamed `.pak`/`.zip` containing 7z/RAR).
+    /// 2. Default suffix match on archive filename (handles SFX ZIP or script formats without magic).
+    /// 3. Single active format fallback / preamble-capable format fallback.
+    fn select_format(&self, archive_name: &str, header: &[u8]) -> Option<Arc<dyn ArchiveFormat>> {
+        if let Some(f) = self.formats.iter().find(|f| f.matches_magic(header)) {
+            return Some(Arc::clone(f));
+        }
+        for (idx, sufs) in self.format_default_suffixes.iter().enumerate() {
+            if sufs.iter().any(|s| ends_with_suffix(archive_name, s, false)) {
+                return Some(Arc::clone(&self.formats[idx]));
+            }
+        }
+        if self.formats.len() == 1 {
+            return Some(Arc::clone(&self.formats[0]));
+        }
+        self.formats
+            .iter()
+            .find(|f| f.can_have_preamble())
+            .cloned()
+    }
+}
+
+/// Per-path override patch applied over [`UnpackNode`]'s base [`UnpackPolicy`].
+///
+/// `Debug` redacts password values so secrets never leak into logs.
+#[derive(Clone, Default)]
+pub struct UnpackPolicyPatch {
+    pub enabled: Option<bool>,
+    pub formats: Option<Arc<[Arc<dyn ArchiveFormat>]>>,
+    pub suffixes: Option<Arc<[Arc<str>]>>,
+    pub match_case: Option<bool>,
+    pub recursive: Option<bool>,
+    pub detect_mode: Option<DetectMode>,
+    pub duplicate_policy: Option<DuplicateEntryPolicy>,
+    pub encoding: Option<CharsetPolicy>,
+    pub passwords: Option<PasswordList>,
+}
+
+impl fmt::Debug for UnpackPolicyPatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let fmt_ids = self
+            .formats
+            .as_ref()
+            .map(|list| list.iter().map(|d| d.id()).collect::<Vec<_>>());
+        f.debug_struct("UnpackPolicyPatch")
+            .field("enabled", &self.enabled)
+            .field("formats", &fmt_ids)
+            .field("suffixes", &self.suffixes)
+            .field("match_case", &self.match_case)
+            .field("recursive", &self.recursive)
+            .field("detect_mode", &self.detect_mode)
+            .field("duplicate_policy", &self.duplicate_policy)
+            .field("encoding", &self.encoding)
+            .field("passwords", &self.passwords)
+            .finish()
+    }
+}
+
+impl MergePolicy for UnpackPolicy {
+    type Patch = UnpackPolicyPatch;
+
+    fn apply_patch(&mut self, patch: &Self::Patch) {
+        if let Some(enabled) = patch.enabled {
+            self.enabled = enabled;
+        }
+        if let Some(ref fmts) = patch.formats {
+            let (default_sufs, union_sufs) = derive_format_suffixes(fmts);
+            self.formats = Arc::clone(fmts);
+            self.format_default_suffixes = default_sufs;
+            if patch.suffixes.is_none() {
+                self.suffixes = union_sufs;
+            }
+        }
+        if let Some(ref sufs) = patch.suffixes {
+            self.suffixes = Arc::clone(sufs);
+        }
+        if let Some(mc) = patch.match_case {
+            self.match_case = mc;
+        }
+        if let Some(rec) = patch.recursive {
+            self.recursive = rec;
+        }
+        if let Some(dm) = patch.detect_mode {
+            self.detect_mode = dm;
+        }
+        if let Some(dp) = patch.duplicate_policy {
+            self.parse_opts.duplicate_policy = dp;
+        }
+        if let Some(enc) = patch.encoding {
+            self.parse_opts.encoding = enc;
+        }
+        if let Some(ref pws) = patch.passwords {
+            self.parse_opts.passwords = pws.clone();
+        }
+        self.refresh_tags();
+    }
+}
+
+/// Fused in-place archive unpacker (`FsNode`) dispatching across pluggable [`ArchiveFormat`]
+/// drivers with:
+/// - Lazy zero-I/O `list()` directory projection in [`DetectMode::Suffix`] (default), or opt-in
+///   header probing in [`DetectMode::Magic`] (globally or scoped per path via [`PathRuleSet`]);
+/// - Magic-first, suffix-fallback driver selection when opening any candidate archive;
+/// - Arbitrary-order recursive archive nesting (e.g. `outer.7z/inner.zip/deep.rar/a.txt`);
+/// - Cascading per-path policy rules (`enabled`, `formats`, `detect`, `encoding`, `passwords`, ...);
+/// - Unified bounded TOC + decoded-entry `moka` cache ([`ArchivePool`]).
+#[derive(Clone)]
+pub struct UnpackNode {
+    upstream: Arc<dyn FsNode>,
+    rules: PathRuleSet<UnpackPolicy>,
+    /// True if base policy or any rule uses [`DetectMode::Magic`].
+    has_magic: bool,
     pool: Arc<ArchivePool>,
     scope_tag: u64,
 }
 
 impl fmt::Debug for UnpackNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ids: Vec<&str> = self.formats.iter().map(|fmt| fmt.id()).collect();
         f.debug_struct("UnpackNode")
-            .field("formats", &ids)
-            .field("suffixes", &self.suffixes)
-            .field("recursive", &self.recursive)
-            .field("detect_mode", &self.detect_mode)
-            .field("parse_opts", &self.parse_opts)
+            .field("rules", &self.rules)
+            .field("has_magic", &self.has_magic)
             .finish()
     }
 }
@@ -72,44 +258,11 @@ impl UnpackNode {
         pool: Arc<ArchivePool>,
         scope_tag: u64,
     ) -> Self {
-        let mut default_sufs = Vec::with_capacity(formats.len());
-        let mut union_sufs: Vec<Arc<str>> = Vec::new();
-        for f in &formats {
-            let sufs = f.default_suffixes();
-            for s in &sufs {
-                if !union_sufs
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(s))
-                {
-                    union_sufs.push(Arc::from(s.as_str()));
-                }
-            }
-            default_sufs.push(sufs);
-        }
-
-        let decode_pool = Arc::clone(pool.decoded());
-        let parse_opts = ArchiveParseOpts {
-            duplicate_policy: DuplicateEntryPolicy::LastWins,
-            encoding: CharsetPolicy::Auto,
-            detector: CrossEntropyDetector::arc(),
-            password: None,
-            memory_limit_bytes: DEFAULT_DECODE_MEMORY_LIMIT,
-            solid_order_grace: Duration::from_millis(DEFAULT_SOLID_ORDER_GRACE_MS),
-            decode_pool,
-        };
-        let formats: Arc<[Arc<dyn ArchiveFormat>]> = Arc::from(formats);
-        let (content_tag, toc_cache_tag) = compute_node_tags(&formats, &parse_opts);
+        let base = UnpackPolicy::new(formats, &pool);
         Self {
             upstream,
-            formats,
-            format_default_suffixes: Arc::from(default_sufs),
-            suffixes: Arc::from(union_sufs),
-            match_case: false,
-            recursive: true,
-            detect_mode: DetectMode::Suffix,
-            parse_opts,
-            content_tag,
-            toc_cache_tag,
+            rules: PathRuleSet::base_only(base),
+            has_magic: false,
             pool,
             scope_tag,
         }
@@ -124,83 +277,108 @@ impl UnpackNode {
         Self::new(upstream, registry.default_formats(), pool, scope_tag)
     }
 
+    fn recompute_has_magic(&mut self) {
+        self.has_magic = self.rules.base().detect_mode == DetectMode::Magic
+            || self
+                .rules
+                .any_rule(|p| p.detect_mode == Some(DetectMode::Magic));
+    }
+
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.rules.base_mut().enabled = enabled;
+        self
+    }
+
     pub fn with_suffixes<I, S>(mut self, suffixes: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<Arc<str>>,
     {
-        self.suffixes = Arc::from(suffixes.into_iter().map(Into::into).collect::<Vec<_>>());
+        self.rules.base_mut().suffixes =
+            Arc::from(suffixes.into_iter().map(Into::into).collect::<Vec<_>>());
         self
     }
 
     pub fn with_match_case(mut self, match_case: bool) -> Self {
-        self.match_case = match_case;
+        self.rules.base_mut().match_case = match_case;
         self
     }
 
     pub fn with_recursive(mut self, recursive: bool) -> Self {
-        self.recursive = recursive;
+        self.rules.base_mut().recursive = recursive;
         self
     }
 
     pub fn with_detect_mode(mut self, mode: DetectMode) -> Self {
-        self.detect_mode = mode;
+        self.rules.base_mut().detect_mode = mode;
+        self.recompute_has_magic();
         self
     }
 
-    fn refresh_tags(&mut self) {
-        let (content_tag, toc_cache_tag) = compute_node_tags(&self.formats, &self.parse_opts);
-        self.content_tag = content_tag;
-        self.toc_cache_tag = toc_cache_tag;
-    }
-
     pub fn with_duplicate_policy(mut self, policy: DuplicateEntryPolicy) -> Self {
-        self.parse_opts.duplicate_policy = policy;
-        self.refresh_tags();
+        let base = self.rules.base_mut();
+        base.parse_opts.duplicate_policy = policy;
+        base.refresh_tags();
         self
     }
 
     pub fn with_encoding(mut self, encoding: CharsetPolicy) -> Self {
-        self.parse_opts.encoding = encoding;
-        self.refresh_tags();
+        let base = self.rules.base_mut();
+        base.parse_opts.encoding = encoding;
+        base.refresh_tags();
         self
     }
 
     pub fn with_password(mut self, password: Option<impl Into<Arc<str>>>) -> Self {
-        self.parse_opts.password = password.map(Into::into).filter(|s| !s.is_empty());
-        self.refresh_tags();
+        let base = self.rules.base_mut();
+        base.parse_opts.passwords = PasswordList::from_single(password);
+        base.refresh_tags();
+        self
+    }
+
+    pub fn with_passwords(mut self, passwords: PasswordList) -> Self {
+        let base = self.rules.base_mut();
+        base.parse_opts.passwords = passwords;
+        base.refresh_tags();
         self
     }
 
     pub fn with_memory_limit_bytes(mut self, bytes: u64) -> Self {
-        self.parse_opts.memory_limit_bytes = bytes.max(1024 * 1024);
-        self.refresh_tags();
+        let base = self.rules.base_mut();
+        base.parse_opts.memory_limit_bytes = bytes.max(1024 * 1024);
+        base.refresh_tags();
         self
     }
 
     pub fn with_solid_order_grace(mut self, grace: Duration) -> Self {
-        self.parse_opts.solid_order_grace = grace;
-        self.refresh_tags();
+        let base = self.rules.base_mut();
+        base.parse_opts.solid_order_grace = grace;
+        base.refresh_tags();
         self
+    }
+
+    /// Attaches cascading per-path override rules inheriting upstream [`CaseSemantics`].
+    pub fn with_rules(mut self, rules: Vec<PathRule<UnpackPolicyPatch>>) -> Result<Self, String> {
+        let base = self.rules.base().clone();
+        let semantics = self.upstream.capabilities().case_semantics;
+        self.rules = PathRuleSet::compile_for_semantics(base, rules, semantics)?;
+        self.recompute_has_magic();
+        Ok(self)
     }
 
     fn is_case_insensitive(&self) -> bool {
         self.upstream.capabilities().case_semantics == CaseSemantics::CaseInsensitive
     }
 
-    fn matches_suffix(&self, name: &str) -> bool {
-        self.suffixes
-            .iter()
-            .any(|s| ends_with_suffix(name, s.as_ref(), self.match_case))
-    }
-
-    fn split_first_suffix(&self, path: VfsPathRef<'_>) -> Option<(VfsPath, VfsPath)> {
+    fn split_first_suffix(&self, path: VfsPathRef<'_>) -> Option<(VfsPath, VfsPath, UnpackPolicy)> {
         let mut cur = VfsPath::root();
         let mut iter = path.segments();
         while let Some(seg) = iter.next() {
             cur = cur.join_segment(seg).ok()?;
-            if self.matches_suffix(seg) {
-                return Some((cur, join_remaining(iter).ok()?));
+            let resolved = self.rules.resolve(cur.as_ref());
+            let policy = resolved.as_ref();
+            if policy.enabled && policy.matches_suffix(seg) {
+                return Some((cur, join_remaining(iter).ok()?, policy.clone()));
             }
         }
         None
@@ -229,32 +407,6 @@ impl UnpackNode {
         m.key = self.entry_key(m.key, VfsPathRef::ROOT);
         m
     }
-
-    fn matches_any_magic(&self, header: &[u8]) -> bool {
-        self.formats.iter().any(|f| f.matches_magic(header))
-    }
-
-    /// Selects format driver:
-    /// 1. Magic-byte match on header (handles renamed `.pak`/`.zip` containing 7z/RAR).
-    /// 2. Default suffix match on archive filename (handles SFX ZIP or script formats without magic).
-    /// 3. Single active format fallback / preamble-capable format fallback.
-    fn select_format(&self, archive_name: &str, header: &[u8]) -> Option<Arc<dyn ArchiveFormat>> {
-        if let Some(f) = self.formats.iter().find(|f| f.matches_magic(header)) {
-            return Some(Arc::clone(f));
-        }
-        for (idx, sufs) in self.format_default_suffixes.iter().enumerate() {
-            if sufs.iter().any(|s| ends_with_suffix(archive_name, s, false)) {
-                return Some(Arc::clone(&self.formats[idx]));
-            }
-        }
-        if self.formats.len() == 1 {
-            return Some(Arc::clone(&self.formats[0]));
-        }
-        self.formats
-            .iter()
-            .find(|f| f.can_have_preamble())
-            .cloned()
-    }
 }
 
 fn compute_node_tags(formats: &[Arc<dyn ArchiveFormat>], opts: &ArchiveParseOpts) -> (u64, u64) {
@@ -276,6 +428,17 @@ fn join_remaining<'a>(iter: impl Iterator<Item = &'a str>) -> VfsResult<VfsPath>
         rest = rest.join_segment(seg)?;
     }
     Ok(rest)
+}
+
+fn join_vfs_paths(base: &VfsPath, rel: VfsPathRef<'_>) -> VfsResult<VfsPath> {
+    if rel.is_root() {
+        return Ok(base.clone());
+    }
+    let mut out = base.clone();
+    for seg in rel.segments() {
+        out = out.join_segment(seg)?;
+    }
+    Ok(out)
 }
 
 async fn probe_header(
@@ -550,17 +713,20 @@ async fn sibling_deps_valid(
 }
 
 struct ResolvedArchive {
+    archive_virtual_path: VfsPath,
     archive_meta: NodeMeta,
     archive_plan: BlobPlan,
     archive_size: u64,
     toc: Arc<dyn ArchiveToc>,
     siblings: Option<Arc<dyn SiblingResolver>>,
     inner_path: VfsPath,
+    policy: UnpackPolicy,
 }
 
 async fn load_toc_for_blob(
     node: &UnpackNode,
     ctx: &IoCtx,
+    policy: &UnpackPolicy,
     archive_meta: &NodeMeta,
     archive_plan: &BlobPlan,
     siblings: Option<Arc<dyn SiblingResolver>>,
@@ -580,7 +746,7 @@ async fn load_toc_for_blob(
     // inside nested archives!).
     let cache_key = TocCacheKey {
         fingerprint: fp,
-        options_tag: node.toc_cache_tag,
+        options_tag: policy.toc_cache_tag,
     };
     if let Some(cached) = node.pool.get_toc(cache_key)
         && sibling_deps_valid(&cached, siblings.as_ref(), ctx).await?
@@ -589,7 +755,7 @@ async fn load_toc_for_blob(
     }
 
     let header = probe_header(archive_plan, ctx, Some(archive_size)).await?;
-    let format = node
+    let format = policy
         .select_format(&archive_meta.canonical_name, &header)
         .ok_or_else(|| {
             VfsError::corrupt_archive(format!(
@@ -608,7 +774,7 @@ async fn load_toc_for_blob(
                 timestamps: archive_meta.timestamps,
                 siblings,
             },
-            &node.parse_opts,
+            &policy.parse_opts,
             ctx,
         )
         .await?;
@@ -616,13 +782,15 @@ async fn load_toc_for_blob(
     Ok((archive_size, toc))
 }
 
-/// Resolves an initial `(archive_path, inner_path)` and descends through any nested archives
-/// when `node.recursive == true` (up to `MAX_NESTED_DEPTH`).
+/// Resolves an initial `(archive_path, inner_path, policy)` and descends through any nested
+/// archives while `cur_policy.recursive == true` (up to `MAX_NESTED_DEPTH`), evaluating
+/// per-path rules against the full virtual path at every level.
 async fn resolve_archive_chain(
     node: &UnpackNode,
     ctx: &IoCtx,
     first_archive: VfsPath,
     first_inner: VfsPath,
+    first_policy: UnpackPolicy,
     stop_at_nested_root: bool,
 ) -> VfsResult<ResolvedArchive> {
     let (mut cur_meta, mut cur_plan) = node
@@ -639,146 +807,176 @@ async fn resolve_archive_chain(
         parent_dir: first_parent,
     });
     let mut cur_siblings: Option<Arc<dyn SiblingResolver>> = Some(first_siblings);
-    let (mut cur_size, mut cur_toc) =
-        load_toc_for_blob(node, ctx, &cur_meta, &cur_plan, cur_siblings.clone()).await?;
+    let mut cur_virtual_path = first_archive;
+    let mut cur_policy = first_policy;
+    let (mut cur_size, mut cur_toc) = load_toc_for_blob(
+        node,
+        ctx,
+        &cur_policy,
+        &cur_meta,
+        &cur_plan,
+        cur_siblings.clone(),
+    )
+    .await?;
     let mut rem = first_inner;
 
-    if node.recursive {
-        let ci = node.is_case_insensitive();
-        let mut depth = 0usize;
-        while !rem.is_root() {
-            let next_split = match node.detect_mode {
-                DetectMode::Suffix => node.split_first_suffix(rem.as_ref()).and_then(
-                    |(cand, rest)| {
-                        cur_toc
-                            .tree()
-                            .get_entry(&cand, ci)
-                            .map(|rec| (rec.clone(), rest))
-                    },
-                ),
-                DetectMode::Magic => {
-                    find_magic_nested_split(
-                        node,
-                        ctx,
-                        &cur_toc,
-                        &cur_plan,
-                        cur_size,
-                        cur_siblings.as_ref(),
-                        rem.as_ref(),
-                        ci,
-                    )
-                    .await?
-                }
-            };
+    let ci = node.is_case_insensitive();
+    let mut depth = 0usize;
+    while cur_policy.recursive && !rem.is_root() {
+        let next_split = find_nested_split(
+            node,
+            ctx,
+            &cur_virtual_path,
+            &cur_toc,
+            &cur_plan,
+            cur_size,
+            cur_siblings.as_ref(),
+            rem.as_ref(),
+            ci,
+        )
+        .await?;
 
-            let Some((rec, nested_rem)) = next_split else {
-                break;
-            };
-            if nested_rem.is_root() && stop_at_nested_root {
-                break;
-            }
-
-            depth += 1;
-            if depth > MAX_NESTED_DEPTH {
-                return Err(VfsError::corrupt_archive(
-                    "nested archive depth limit exceeded",
-                ));
-            }
-
-            let nested_entry_path = &rec.path;
-            let next_plan = Arc::clone(&cur_toc)
-                .open_entry_with_siblings(
-                    &rec,
-                    cur_plan.clone(),
-                    cur_size,
-                    cur_siblings.clone(),
-                    ctx,
-                )
-                .await?;
-            let base_th = cur_meta
-                .blob_fingerprint()
-                .map(|f| f.transform_hash)
-                .unwrap_or(0);
-            let next_meta = NodeMeta {
-                key: derive_entry_key(cur_meta.key, node.scope_tag, nested_entry_path.as_ref()),
-                canonical_name: Arc::from(nested_entry_path.as_ref().file_name().unwrap_or("")),
-                kind: NodeKind::Blob(derive_entry_blob_meta(
-                    base_th,
-                    node.content_tag,
-                    cur_toc.sibling_deps_tag(),
-                    rec.size,
-                )),
-                timestamps: rec.timestamps,
-                readonly_attr: true,
-            };
-            let nested_parent = nested_entry_path
-                .as_ref()
-                .parent()
-                .map(VfsPathRef::to_owned_path)
-                .unwrap_or_else(VfsPath::root);
-            let nested_siblings: Arc<dyn SiblingResolver> = Arc::new(NestedSiblingResolver {
-                outer_toc: Arc::clone(&cur_toc),
-                outer_key: cur_meta.key,
-                outer_transform_hash: base_th,
-                outer_plan: cur_plan.clone(),
-                outer_size: cur_size,
-                outer_siblings: cur_siblings.clone(),
-                parent_dir: nested_parent,
-                case_insensitive: ci,
-                scope_tag: node.scope_tag,
-                content_tag: node.content_tag,
-            });
-            let next_siblings = Some(nested_siblings);
-
-            let (next_size, next_toc) =
-                load_toc_for_blob(node, ctx, &next_meta, &next_plan, next_siblings.clone()).await?;
-            cur_meta = next_meta;
-            cur_plan = next_plan;
-            cur_size = next_size;
-            cur_toc = next_toc;
-            cur_siblings = next_siblings;
-            rem = nested_rem;
+        let Some((rec, nested_rem, nested_virtual, nested_policy)) = next_split else {
+            break;
+        };
+        if nested_rem.is_root() && stop_at_nested_root {
+            break;
         }
+
+        depth += 1;
+        if depth > MAX_NESTED_DEPTH {
+            return Err(VfsError::corrupt_archive(
+                "nested archive depth limit exceeded",
+            ));
+        }
+
+        let nested_entry_path = &rec.path;
+        let next_plan = Arc::clone(&cur_toc)
+            .open_entry_with_siblings(
+                &rec,
+                cur_plan.clone(),
+                cur_size,
+                cur_siblings.clone(),
+                ctx,
+            )
+            .await?;
+        let base_th = cur_meta
+            .blob_fingerprint()
+            .map(|f| f.transform_hash)
+            .unwrap_or(0);
+        let next_meta = NodeMeta {
+            key: derive_entry_key(cur_meta.key, node.scope_tag, nested_entry_path.as_ref()),
+            canonical_name: Arc::from(nested_entry_path.as_ref().file_name().unwrap_or("")),
+            kind: NodeKind::Blob(derive_entry_blob_meta(
+                base_th,
+                cur_policy.content_tag,
+                cur_toc.sibling_deps_tag(),
+                rec.size,
+            )),
+            timestamps: rec.timestamps,
+            readonly_attr: true,
+        };
+        let nested_parent = nested_entry_path
+            .as_ref()
+            .parent()
+            .map(VfsPathRef::to_owned_path)
+            .unwrap_or_else(VfsPath::root);
+        let nested_siblings: Arc<dyn SiblingResolver> = Arc::new(NestedSiblingResolver {
+            outer_toc: Arc::clone(&cur_toc),
+            outer_key: cur_meta.key,
+            outer_transform_hash: base_th,
+            outer_plan: cur_plan.clone(),
+            outer_size: cur_size,
+            outer_siblings: cur_siblings.clone(),
+            parent_dir: nested_parent,
+            case_insensitive: ci,
+            scope_tag: node.scope_tag,
+            content_tag: cur_policy.content_tag,
+        });
+        let next_siblings = Some(nested_siblings);
+
+        let (next_size, next_toc) = load_toc_for_blob(
+            node,
+            ctx,
+            &nested_policy,
+            &next_meta,
+            &next_plan,
+            next_siblings.clone(),
+        )
+        .await?;
+        cur_meta = next_meta;
+        cur_plan = next_plan;
+        cur_size = next_size;
+        cur_toc = next_toc;
+        cur_siblings = next_siblings;
+        cur_virtual_path = nested_virtual;
+        cur_policy = nested_policy;
+        rem = nested_rem;
     }
 
     Ok(ResolvedArchive {
+        archive_virtual_path: cur_virtual_path,
         archive_meta: cur_meta,
         archive_plan: cur_plan,
         archive_size: cur_size,
         toc: cur_toc,
         siblings: cur_siblings,
         inner_path: rem,
+        policy: cur_policy,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn find_magic_nested_split(
+async fn find_nested_split(
     node: &UnpackNode,
     ctx: &IoCtx,
+    outer_virtual_path: &VfsPath,
     toc: &Arc<dyn ArchiveToc>,
     archive_plan: &BlobPlan,
     archive_size: u64,
     siblings: Option<&Arc<dyn SiblingResolver>>,
     rem: VfsPathRef<'_>,
     case_insensitive: bool,
-) -> VfsResult<Option<(ArchiveEntryMeta, VfsPath)>> {
+) -> VfsResult<Option<(ArchiveEntryMeta, VfsPath, VfsPath, UnpackPolicy)>> {
     let mut prefix = VfsPath::root();
+    let mut virtual_prefix = outer_virtual_path.clone();
     let mut iter = rem.segments();
     while let Some(seg) = iter.next() {
         prefix = prefix.join_segment(seg)?;
+        virtual_prefix = virtual_prefix.join_segment(seg)?;
         if let Some(rec) = toc.tree().get_entry(&prefix, case_insensitive) {
-            let entry_plan = Arc::clone(toc)
-                .open_entry_with_siblings(
-                    rec,
-                    archive_plan.clone(),
-                    archive_size,
-                    siblings.cloned(),
-                    ctx,
-                )
-                .await?;
-            let hdr = probe_header(&entry_plan, ctx, Some(rec.size)).await?;
-            return if node.matches_any_magic(&hdr) {
-                Ok(Some((rec.clone(), join_remaining(iter)?)))
+            let resolved = node.rules.resolve(virtual_prefix.as_ref());
+            let policy = resolved.as_ref();
+            if !policy.enabled {
+                return Ok(None);
+            }
+            let matched = match policy.detect_mode {
+                DetectMode::Suffix => policy.matches_suffix(seg),
+                DetectMode::Magic => {
+                    if rec.size == 0 {
+                        false
+                    } else {
+                        let entry_plan = Arc::clone(toc)
+                            .open_entry_with_siblings(
+                                rec,
+                                archive_plan.clone(),
+                                archive_size,
+                                siblings.cloned(),
+                                ctx,
+                            )
+                            .await?;
+                        let hdr = probe_header(&entry_plan, ctx, Some(rec.size)).await?;
+                        policy.matches_any_magic(&hdr)
+                    }
+                }
+            };
+            return if matched {
+                Ok(Some((
+                    rec.clone(),
+                    join_remaining(iter)?,
+                    virtual_prefix,
+                    policy.clone(),
+                )))
             } else {
                 Ok(None)
             };
@@ -787,27 +985,39 @@ async fn find_magic_nested_split(
     Ok(None)
 }
 
-async fn find_magic_upstream_split(
+async fn find_upstream_split_mixed(
     node: &UnpackNode,
     ctx: &IoCtx,
     path: VfsPathRef<'_>,
-) -> VfsResult<Option<(VfsPath, VfsPath)>> {
+) -> VfsResult<Option<(VfsPath, VfsPath, UnpackPolicy)>> {
     let mut prefix = VfsPath::root();
     let mut iter = path.segments();
     while let Some(seg) = iter.next() {
         prefix = prefix.join_segment(seg)?;
-        match node.upstream.lookup(ctx, prefix.as_ref()).await {
-            Ok(meta) if meta.is_blob() => {
-                let (_, plan) = node.upstream.open_read(ctx, prefix.as_ref()).await?;
-                let hdr = probe_header(&plan, ctx, meta.blob_size()).await?;
-                return if node.matches_any_magic(&hdr) {
-                    Ok(Some((prefix, join_remaining(iter)?)))
-                } else {
-                    Ok(None)
-                };
+        let resolved = node.rules.resolve(prefix.as_ref());
+        let policy = resolved.as_ref();
+        if !policy.enabled {
+            continue;
+        }
+        match policy.detect_mode {
+            DetectMode::Suffix => {
+                if policy.matches_suffix(seg) {
+                    return Ok(Some((prefix, join_remaining(iter)?, policy.clone())));
+                }
             }
-            Ok(_) => continue,
-            Err(_) => return Ok(None),
+            DetectMode::Magic => match node.upstream.lookup(ctx, prefix.as_ref()).await {
+                Ok(meta) if meta.is_blob() => {
+                    let (_, plan) = node.upstream.open_read(ctx, prefix.as_ref()).await?;
+                    let hdr = probe_header(&plan, ctx, meta.blob_size()).await?;
+                    return if policy.matches_any_magic(&hdr) {
+                        Ok(Some((prefix, join_remaining(iter)?, policy.clone())))
+                    } else {
+                        Ok(None)
+                    };
+                }
+                Ok(_) => continue,
+                Err(_) => return Ok(None),
+            },
         }
     }
     Ok(None)
@@ -829,7 +1039,7 @@ fn entry_meta_to_node_meta(
     } else {
         NodeKind::Blob(derive_entry_blob_meta(
             base_th,
-            node.content_tag,
+            resolved.policy.content_tag,
             resolved.toc.sibling_deps_tag(),
             rec.size,
         ))
@@ -870,9 +1080,9 @@ impl FsNode for UnpackNode {
             return MaybeAsync::ready(Err(e));
         }
 
-        if self.detect_mode == DetectMode::Suffix {
+        if !self.has_magic {
             let this = self.clone();
-            let Some((archive_path, inner_path)) = self.split_first_suffix(path) else {
+            let Some((archive_path, inner_path, policy)) = self.split_first_suffix(path) else {
                 return self
                     .upstream
                     .lookup(ctx, path)
@@ -887,15 +1097,16 @@ impl FsNode for UnpackNode {
             let ctx = ctx.clone();
             return MaybeAsync::pending(async move {
                 let resolved =
-                    resolve_archive_chain(&this, &ctx, archive_path, inner_path, true).await?;
+                    resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, true)
+                        .await?;
                 lookup_inside_resolved(&this, &ctx, &resolved).await
             });
         }
 
         let (this, ctx, owned) = (self.clone(), ctx.clone(), path.to_owned_path());
         MaybeAsync::pending(async move {
-            let Some((archive_path, inner_path)) =
-                find_magic_upstream_split(&this, &ctx, owned.as_ref()).await?
+            let Some((archive_path, inner_path, policy)) =
+                find_upstream_split_mixed(&this, &ctx, owned.as_ref()).await?
             else {
                 let m = this.upstream.lookup(&ctx, owned.as_ref()).await?;
                 return Ok(this.derive_passthrough_meta(m));
@@ -905,7 +1116,7 @@ impl FsNode for UnpackNode {
                 return Ok(this.project_archive_root_meta(m));
             }
             let resolved =
-                resolve_archive_chain(&this, &ctx, archive_path, inner_path, true).await?;
+                resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, true).await?;
             lookup_inside_resolved(&this, &ctx, &resolved).await
         })
     }
@@ -920,15 +1131,32 @@ impl FsNode for UnpackNode {
             return MaybeAsync::ready(Err(e));
         }
 
-        if self.detect_mode == DetectMode::Suffix {
+        if !self.has_magic {
             let this = self.clone();
-            let Some((archive_path, inner_path)) = self.split_first_suffix(path) else {
+            let Some((archive_path, inner_path, policy)) = self.split_first_suffix(path) else {
+                let parent_owned = if self.rules.is_empty() {
+                    None
+                } else {
+                    Some(path.to_owned_path())
+                };
                 return self.upstream.list(ctx, path, limit).map(move |res| {
                     res.map(|mut v| {
                         for m in &mut v {
-                            if m.is_blob() && this.matches_suffix(&m.canonical_name) {
-                                m.kind = NodeKind::Tree;
-                                m.readonly_attr = true;
+                            if m.is_blob() {
+                                let should_project = if let Some(ref parent) = parent_owned {
+                                    parent.join_segment(&m.canonical_name).ok().is_some_and(|cp| {
+                                        let r = this.rules.resolve(cp.as_ref());
+                                        let p = r.as_ref();
+                                        p.enabled && p.matches_suffix(&m.canonical_name)
+                                    })
+                                } else {
+                                    let p = this.rules.base();
+                                    p.enabled && p.matches_suffix(&m.canonical_name)
+                                };
+                                if should_project {
+                                    m.kind = NodeKind::Tree;
+                                    m.readonly_attr = true;
+                                }
                             }
                             m.key = m.key.derive(this.scope_tag);
                         }
@@ -939,35 +1167,52 @@ impl FsNode for UnpackNode {
             let ctx = ctx.clone();
             return MaybeAsync::pending(async move {
                 let resolved =
-                    resolve_archive_chain(&this, &ctx, archive_path, inner_path, false).await?;
+                    resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, false)
+                        .await?;
                 list_inside_resolved(&this, &ctx, &resolved, limit).await
             });
         }
 
         let (this, ctx, owned) = (self.clone(), ctx.clone(), path.to_owned_path());
         MaybeAsync::pending(async move {
-            let Some((archive_path, inner_path)) =
-                find_magic_upstream_split(&this, &ctx, owned.as_ref()).await?
+            let Some((archive_path, inner_path, policy)) =
+                find_upstream_split_mixed(&this, &ctx, owned.as_ref()).await?
             else {
                 let mut v = this.upstream.list(&ctx, owned.as_ref(), limit).await?;
                 for m in &mut v {
                     ctx.cancel.check()?;
                     if m.is_blob()
                         && let Ok(child_path) = owned.join_segment(&m.canonical_name)
-                        && let Ok((_, plan)) =
-                            this.upstream.open_read(&ctx, child_path.as_ref()).await
-                        && let Ok(hdr) = probe_header(&plan, &ctx, m.blob_size()).await
-                        && this.matches_any_magic(&hdr)
                     {
-                        m.kind = NodeKind::Tree;
-                        m.readonly_attr = true;
+                        let r = this.rules.resolve(child_path.as_ref());
+                        let p = r.as_ref();
+                        if p.enabled {
+                            let should_project = match p.detect_mode {
+                                DetectMode::Suffix => p.matches_suffix(&m.canonical_name),
+                                DetectMode::Magic => {
+                                    if let Ok((_, plan)) =
+                                        this.upstream.open_read(&ctx, child_path.as_ref()).await
+                                        && let Ok(hdr) =
+                                            probe_header(&plan, &ctx, m.blob_size()).await
+                                    {
+                                        p.matches_any_magic(&hdr)
+                                    } else {
+                                        false
+                                    }
+                                }
+                            };
+                            if should_project {
+                                m.kind = NodeKind::Tree;
+                                m.readonly_attr = true;
+                            }
+                        }
                     }
                     m.key = m.key.derive(this.scope_tag);
                 }
                 return Ok(v);
             };
             let resolved =
-                resolve_archive_chain(&this, &ctx, archive_path, inner_path, false).await?;
+                resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, false).await?;
             list_inside_resolved(&this, &ctx, &resolved, limit).await
         })
     }
@@ -981,9 +1226,9 @@ impl FsNode for UnpackNode {
             return MaybeAsync::ready(Err(e));
         }
 
-        if self.detect_mode == DetectMode::Suffix {
+        if !self.has_magic {
             let this = self.clone();
-            let Some((archive_path, inner_path)) = self.split_first_suffix(path) else {
+            let Some((archive_path, inner_path, policy)) = self.split_first_suffix(path) else {
                 return self.upstream.open_read(ctx, path).map(move |res| {
                     res.map(|(m, plan)| (this.derive_passthrough_meta(m), plan))
                 });
@@ -997,15 +1242,16 @@ impl FsNode for UnpackNode {
             let ctx = ctx.clone();
             return MaybeAsync::pending(async move {
                 let resolved =
-                    resolve_archive_chain(&this, &ctx, archive_path, inner_path, false).await?;
+                    resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, false)
+                        .await?;
                 open_inside_resolved(&this, &ctx, &resolved).await
             });
         }
 
         let (this, ctx, owned) = (self.clone(), ctx.clone(), path.to_owned_path());
         MaybeAsync::pending(async move {
-            let Some((archive_path, inner_path)) =
-                find_magic_upstream_split(&this, &ctx, owned.as_ref()).await?
+            let Some((archive_path, inner_path, policy)) =
+                find_upstream_split_mixed(&this, &ctx, owned.as_ref()).await?
             else {
                 let (m, plan) = this.upstream.open_read(&ctx, owned.as_ref()).await?;
                 return Ok((this.derive_passthrough_meta(m), plan));
@@ -1017,7 +1263,7 @@ impl FsNode for UnpackNode {
                 ));
             }
             let resolved =
-                resolve_archive_chain(&this, &ctx, archive_path, inner_path, false).await?;
+                resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, false).await?;
             open_inside_resolved(&this, &ctx, &resolved).await
         })
     }
@@ -1035,15 +1281,24 @@ async fn is_nested_entry_archive(
     resolved: &ResolvedArchive,
     rec: &ArchiveEntryMeta,
 ) -> bool {
-    if !node.recursive {
+    if !resolved.policy.recursive {
         return false;
     }
-    match node.detect_mode {
+    let Ok(entry_virtual) = join_vfs_paths(&resolved.archive_virtual_path, rec.path.as_ref())
+    else {
+        return false;
+    };
+    let r = node.rules.resolve(entry_virtual.as_ref());
+    let policy = r.as_ref();
+    if !policy.enabled {
+        return false;
+    }
+    match policy.detect_mode {
         DetectMode::Suffix => rec
             .path
             .as_ref()
             .file_name()
-            .is_some_and(|n| node.matches_suffix(n)),
+            .is_some_and(|n| policy.matches_suffix(n)),
         DetectMode::Magic => {
             if rec.size == 0 {
                 return false;
@@ -1062,7 +1317,7 @@ async fn is_nested_entry_archive(
             };
             probe_header(&entry_plan, ctx, Some(rec.size))
                 .await
-                .is_ok_and(|hdr| node.matches_any_magic(&hdr))
+                .is_ok_and(|hdr| policy.matches_any_magic(&hdr))
         }
     }
 }

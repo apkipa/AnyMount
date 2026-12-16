@@ -7,10 +7,10 @@ description = "Core pure-Rust VFS operators (read_only, sub_tree, sub_range, xor
 
 [features]
 default = ["graph"]
-graph = ["dep:anymount-graph", "dep:serde"]
+graph = ["dep:anymount-graph", "dep:serde", "anymount-core/serde"]
 
 [dependencies]
-anymount-core.workspace = true
+anymount-core = { workspace = true, features = ["rules"] }
 anymount-graph = { workspace = true, optional = true }
 async-lock.workspace = true
 globset.workspace = true

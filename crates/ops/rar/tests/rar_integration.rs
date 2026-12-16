@@ -296,3 +296,99 @@ fn large_rar5_streaming_reuses_live_cursor_across_sequential_skip_and_backward_s
         assert_eq!(pool.stream_open_count(), 3);
     });
 }
+
+#[test]
+fn rar5_two_phase_password_pool_and_per_path_encoding_rules() {
+    futures_lite::future::block_on(async {
+        let hp_secret = b"RAR5 header-encrypted secret from pool!".repeat(10);
+        let data_secret = b"RAR5 data-only encrypted secret from pool!".repeat(10);
+        let sjis_payload = b"RAR29 CP932 via per-path encoding rule!".to_vec();
+
+        let mut b_hp = Builder::new(ArchiveVersion::Rar50)
+            .password(Some(b"pool-hp-pw".to_vec()))
+            .header_encryption(true);
+        b_hp.add_bytes(b"hp.txt".to_vec(), hp_secret.clone(), None, None)
+            .unwrap();
+        let hp_rar = b_hp.to_bytes().unwrap();
+
+        let mut b_data = Builder::new(ArchiveVersion::Rar50)
+            .password(Some(b"pool-data-pw".to_vec()))
+            .header_encryption(false);
+        b_data
+            .add_bytes(b"data.txt".to_vec(), data_secret.clone(), None, None)
+            .unwrap();
+        let data_rar = b_data.to_bytes().unwrap();
+
+        let mut b_locked = Builder::new(ArchiveVersion::Rar50)
+            .password(Some(b"missing-pw".to_vec()))
+            .header_encryption(true);
+        b_locked
+            .add_bytes(b"x.txt".to_vec(), b"nope".to_vec(), None, None)
+            .unwrap();
+        let locked_rar = b_locked.to_bytes().unwrap();
+
+        let sjis_name: Vec<u8> = vec![0x95, 0x5C, 0x8C, 0xBB, b'.', b't', b'x', b't']; // "表現.txt"
+        let mut b_sjis = Builder::new(ArchiveVersion::Rar29).store(false);
+        b_sjis
+            .add_bytes(sjis_name, sjis_payload.clone(), None, None)
+            .unwrap();
+        let sjis_rar = b_sjis.to_bytes().unwrap();
+
+        let mut reg = GraphRegistry::new();
+        anymount_source_memfs::register(&mut reg);
+        let mut archives = ArchiveRegistry::new();
+        anymount_op_rar::register_format(&mut archives);
+        anymount_archive::register(&mut reg, archives);
+
+        let toml = r#"
+[nodes.mem]
+type = "memfs"
+
+[nodes.rar]
+type = "unpack"
+input = "mem"
+formats = ["rar"]
+encoding = "utf-8"
+passwords = ["wrong-1", "pool-hp-pw", "pool-data-pw"]
+
+[[nodes.rar.rules]]
+match = "/jp/**"
+encoding = "cp932"
+"#;
+        let graph = LogicalGraph::from_toml_str(toml, &reg).expect("parse RAR TOML");
+        let state = StatefulRegistry::new();
+        let node = graph
+            .compile_node("rar", SinkExecModel::SyncThreadPool, &reg, &state)
+            .expect("compile RAR unpack");
+
+        let mem_state: Arc<anymount_source_memfs::MemFsState> =
+            state.get_or_init_arc("mem", || unreachable!());
+        mem_state.insert_file(p("hp.rar"), hp_rar).unwrap();
+        mem_state.insert_file(p("data.rar"), data_rar).unwrap();
+        mem_state.insert_file(p("locked.rar"), locked_rar).unwrap();
+        mem_state.insert_file(p("jp/sjis.rar"), sjis_rar).unwrap();
+
+        let ctx = IoCtx::default();
+
+        // 1. Header-encrypted RAR5 unlocked via pool
+        assert_eq!(read_all(node.as_ref(), &ctx, "hp.rar/hp.txt").await, hp_secret);
+
+        // 2. Data-only encrypted RAR5 unlocked lazily on first read via pool
+        let listed = node.list(&ctx, p("data.rar"), None).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            read_all(node.as_ref(), &ctx, "data.rar/data.txt").await,
+            data_secret
+        );
+
+        // 3. Per-path encoding rule decodes Shift-JIS `表現.txt` under `/jp/**`
+        assert_eq!(
+            read_all(node.as_ref(), &ctx, "jp/sjis.rar/表現.txt").await,
+            sjis_payload
+        );
+
+        // 4. Exhausted pool returns PermissionDenied
+        let err = node.list(&ctx, p("locked.rar"), None).await.unwrap_err();
+        assert_eq!(err.kind(), VfsErrorKind::PermissionDenied);
+    });
+}

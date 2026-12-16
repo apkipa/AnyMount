@@ -2,16 +2,263 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anymount_core::{
-    BlobFingerprint, BlobPlan, IoCtx, MaybeAsync, Timestamps, VfsError, VfsResult,
+    BlobFingerprint, BlobPlan, IoCtx, MaybeAsync, NodeKey, Timestamps, VfsError, VfsResult,
 };
 use path_charset::{CharsetDetector, CharsetPolicy};
 
-use crate::cache::DecodedEntryCache;
+use crate::cache::{
+    DecodedEntryCache, PasswordProbeCache, PasswordProbeKey, PasswordProbeState,
+};
 use crate::tree::{ArchiveEntryMeta, ArchiveTree, DuplicateEntryPolicy};
+
+const DOMAIN_PASSWORD_LIST: u64 = 0x5041_5353_504F_4F4C; // "PASSPOOL"
+const MAX_PASSWORD_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PASSWORD_CANDIDATES: usize = 10_000;
+
+/// Ordered, deduplicated password candidate list with a stable domain-separated hash.
+///
+/// `Debug` prints only the candidate count and never leaks plaintext passwords into logs.
+#[derive(Clone)]
+pub struct PasswordList {
+    candidates: Arc<[Arc<str>]>,
+    pool_hash: u64,
+}
+
+impl Default for PasswordList {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl fmt::Debug for PasswordList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordList")
+            .field("count", &self.candidates.len())
+            .finish()
+    }
+}
+
+impl PartialEq for PasswordList {
+    fn eq(&self, other: &Self) -> bool {
+        self.pool_hash == other.pool_hash && self.candidates.len() == other.candidates.len()
+    }
+}
+
+impl Eq for PasswordList {}
+
+impl PasswordList {
+    pub fn empty() -> Self {
+        Self {
+            candidates: Arc::from([]),
+            pool_hash: 0,
+        }
+    }
+
+    pub fn from_single(password: Option<impl Into<Arc<str>>>) -> Self {
+        match password.map(Into::into).filter(|s| !s.is_empty()) {
+            Some(pw) => Self::new([pw]),
+            None => Self::empty(),
+        }
+    }
+
+    pub fn new<I, S>(iter: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Arc<str>>,
+    {
+        let mut dedup: Vec<Arc<str>> = Vec::new();
+        for item in iter {
+            let s: Arc<str> = item.into();
+            if s.is_empty() || dedup.iter().any(|existing| existing.as_ref() == s.as_ref()) {
+                continue;
+            }
+            dedup.push(s);
+            if dedup.len() >= MAX_PASSWORD_CANDIDATES {
+                break;
+            }
+        }
+        if dedup.is_empty() {
+            return Self::empty();
+        }
+        let mut key = NodeKey::ROOT_SEED.derive(DOMAIN_PASSWORD_LIST);
+        for pw in &dedup {
+            key = key.derive(pw.len() as u64).derive_bytes(pw.as_bytes());
+        }
+        Self {
+            candidates: Arc::from(dedup),
+            pool_hash: key.as_u64(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.candidates.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Arc<str>] {
+        &self.candidates
+    }
+
+    #[inline]
+    pub fn primary(&self) -> Option<&Arc<str>> {
+        self.candidates.first()
+    }
+
+    #[inline]
+    pub fn pool_hash(&self) -> u64 {
+        self.pool_hash
+    }
+}
+
+/// Resolves a `password_file` path: absolute paths stay as-is, relative paths anchor to
+/// `home_dir` when available (preventing daemon CWD drift).
+pub fn resolve_password_file_path(raw: &str, home_dir: Option<&Path>) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        p
+    } else if let Some(home) = home_dir {
+        home.join(p)
+    } else {
+        p
+    }
+}
+
+/// Loads one-password-per-line UTF-8 file (skipping empty lines, trimming trailing `\r`/`\n`).
+/// Returns `(passwords, content_hash)` for deterministic hot-reload fingerprinting.
+pub fn load_password_file(path: &Path) -> Result<(Vec<String>, u64), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat password_file '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "password_file '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_PASSWORD_FILE_BYTES {
+        return Err(format!(
+            "password_file '{}' exceeds {} MiB limit",
+            path.display(),
+            MAX_PASSWORD_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read password_file '{}': {e}", path.display()))?;
+    let content_hash = NodeKey::ROOT_SEED
+        .derive(DOMAIN_PASSWORD_LIST)
+        .derive_bytes(raw.as_bytes())
+        .as_u64();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(trimmed.to_string());
+        if out.len() >= MAX_PASSWORD_CANDIDATES {
+            break;
+        }
+    }
+    Ok((out, content_hash))
+}
+
+/// Shared two-phase password-pool probing helper with positive hit caching and negative exhaustion
+/// caching (cancellation-safe: cancelled probes are never negative-cached).
+///
+/// - When `try_empty_first` is `true` (e.g. TOC header opening), unencrypted archives succeed on
+///   the first call with `None` and zero KDF overhead.
+/// - When `try_empty_first` is `false` (already-known encrypted block/member), only candidates
+///   from `passwords` are tried.
+pub fn probe_password_pool<T, F>(
+    fingerprint: BlobFingerprint,
+    passwords: &PasswordList,
+    cache: &PasswordProbeCache,
+    ctx: &IoCtx,
+    try_empty_first: bool,
+    mut try_open: F,
+) -> VfsResult<(T, Option<Arc<str>>)>
+where
+    F: FnMut(Option<&str>) -> VfsResult<T>,
+{
+    ctx.cancel.check()?;
+    if passwords.is_empty() {
+        if try_empty_first {
+            let val = try_open(None)?;
+            return Ok((val, None));
+        }
+        return Err(VfsError::new(
+            anymount_core::VfsErrorKind::PermissionDenied,
+            "archive is encrypted and no password was configured",
+        ));
+    }
+
+    let key = PasswordProbeKey {
+        archive: fingerprint,
+        pool_hash: passwords.pool_hash(),
+    };
+
+    if let Some(cached) = cache.get(key) {
+        match cached {
+            PasswordProbeState::Matched(pw) => {
+                match try_open(Some(pw.as_ref())) {
+                    Ok(val) => return Ok((val, Some(pw))),
+                    Err(e) if e.kind() == anymount_core::VfsErrorKind::PermissionDenied => {
+                        // Fall through to full re-probe (e.g. per-member password difference).
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            PasswordProbeState::Exhausted => {
+                return Err(VfsError::new(
+                    anymount_core::VfsErrorKind::PermissionDenied,
+                    "no matching password in configured password pool (cached)",
+                ));
+            }
+        }
+    }
+
+    if try_empty_first {
+        match try_open(None) {
+            Ok(val) => return Ok((val, None)),
+            Err(e) if e.kind() == anymount_core::VfsErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let mut last_denied: Option<VfsError> = None;
+    for cand in passwords.as_slice() {
+        ctx.cancel.check()?;
+        match try_open(Some(cand.as_ref())) {
+            Ok(val) => {
+                cache.insert(key, PasswordProbeState::Matched(Arc::clone(cand)));
+                return Ok((val, Some(Arc::clone(cand))));
+            }
+            Err(e) if e.kind() == anymount_core::VfsErrorKind::Cancelled => return Err(e),
+            Err(e) if e.kind() == anymount_core::VfsErrorKind::PermissionDenied => {
+                last_denied = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    cache.insert(key, PasswordProbeState::Exhausted);
+    Err(last_denied.unwrap_or_else(|| {
+        VfsError::new(
+            anymount_core::VfsErrorKind::PermissionDenied,
+            "no matching password in configured password pool",
+        )
+    }))
+}
 
 /// Companion (sibling) blob resolved in the same parent directory as an archive.
 #[derive(Clone)]
@@ -99,10 +346,19 @@ pub struct ArchiveParseOpts {
     pub duplicate_policy: DuplicateEntryPolicy,
     pub encoding: CharsetPolicy,
     pub detector: Arc<dyn CharsetDetector>,
-    pub password: Option<Arc<str>>,
+    pub passwords: PasswordList,
+    pub password_cache: Arc<PasswordProbeCache>,
     pub memory_limit_bytes: u64,
     pub solid_order_grace: Duration,
     pub decode_pool: Arc<DecodedEntryCache>,
+}
+
+impl ArchiveParseOpts {
+    /// Returns the first configured password candidate, if any.
+    #[inline]
+    pub fn primary_password(&self) -> Option<&str> {
+        self.passwords.primary().map(AsRef::as_ref)
+    }
 }
 
 impl fmt::Debug for ArchiveParseOpts {
@@ -110,7 +366,7 @@ impl fmt::Debug for ArchiveParseOpts {
         f.debug_struct("ArchiveParseOpts")
             .field("duplicate_policy", &self.duplicate_policy)
             .field("encoding", &self.encoding)
-            .field("has_password", &self.password.is_some())
+            .field("passwords_count", &self.passwords.len())
             .field("memory_limit_bytes", &self.memory_limit_bytes)
             .field("solid_order_grace", &self.solid_order_grace)
             .finish()

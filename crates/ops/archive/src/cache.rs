@@ -240,6 +240,67 @@ pub(crate) struct TocCacheKey {
     pub(crate) options_tag: u64,
 }
 
+/// Cache key for archive password-pool probing results (both positive hits and negative exhaustion).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PasswordProbeKey {
+    pub archive: BlobFingerprint,
+    pub pool_hash: u64,
+}
+
+/// Outcome of probing a [`crate::PasswordList`] against an encrypted archive.
+///
+/// `Debug` redacts the matched secret so passwords never appear in logs.
+#[derive(Clone)]
+pub enum PasswordProbeState {
+    Matched(Arc<str>),
+    Exhausted,
+}
+
+impl fmt::Debug for PasswordProbeState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Matched(_) => f.write_str("PasswordProbeState::Matched(<redacted>)"),
+            Self::Exhausted => f.write_str("PasswordProbeState::Exhausted"),
+        }
+    }
+}
+
+/// Bounded cache storing winning passwords (avoiding re-probing across reloads/re-opens) and
+/// negative exhaustion results (preventing Explorer retries from re-running PBKDF2 loops).
+pub struct PasswordProbeCache {
+    cache: Cache<PasswordProbeKey, PasswordProbeState>,
+}
+
+impl fmt::Debug for PasswordProbeCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordProbeCache")
+            .field("entries", &self.cache.entry_count())
+            .finish()
+    }
+}
+
+impl Default for PasswordProbeCache {
+    fn default() -> Self {
+        Self {
+            cache: Cache::builder().max_capacity(4_096).build(),
+        }
+    }
+}
+
+impl PasswordProbeCache {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn get(&self, key: PasswordProbeKey) -> Option<PasswordProbeState> {
+        self.cache.get(&key)
+    }
+
+    pub fn insert(&self, key: PasswordProbeKey, state: PasswordProbeState) {
+        self.cache.insert(key, state);
+    }
+}
+
 /// Shared pure-memory concurrent TOC + decoded-entry pool backed by `moka::sync::Cache`,
 /// shared across all archive formats inside an [`crate::UnpackNode`] and across multi-Sink
 /// compilations via `StatefulRegistry`. Zero OS handles are retained.
@@ -247,6 +308,7 @@ pub struct ArchivePool {
     toc_budget_bytes: usize,
     tocs: Cache<TocCacheKey, Arc<dyn ArchiveToc>>,
     decoded: Arc<DecodedEntryCache>,
+    passwords: Arc<PasswordProbeCache>,
     toc_hits: AtomicU64,
     toc_misses: AtomicU64,
 }
@@ -272,6 +334,7 @@ impl ArchivePool {
             toc_budget_bytes,
             tocs,
             decoded: DecodedEntryCache::new(decode_budget_bytes),
+            passwords: PasswordProbeCache::new(),
             toc_hits: AtomicU64::new(0),
             toc_misses: AtomicU64::new(0),
         })
@@ -301,6 +364,10 @@ impl ArchivePool {
 
     pub fn decoded(&self) -> &Arc<DecodedEntryCache> {
         &self.decoded
+    }
+
+    pub fn password_cache(&self) -> &Arc<PasswordProbeCache> {
+        &self.passwords
     }
 
     pub fn decoded_entry_count(&self) -> u64 {

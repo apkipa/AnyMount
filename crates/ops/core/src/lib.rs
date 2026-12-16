@@ -19,14 +19,14 @@ pub use overlay::{CasePolicy, OverlayNode, OverlayState, WhiteoutMode};
 pub use read_only::ReadOnlyNode;
 pub use sub_range::SubRangeNode;
 pub use sub_tree::SubTreeNode;
-pub use xor::XorNode;
+pub use xor::{XorNode, XorPolicy, XorPolicyPatch};
 
 #[cfg(feature = "graph")]
 mod graph_binding {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use anymount_core::{LogicalRange, RangeLen, VfsPath};
+    use anymount_core::{LogicalRange, PathMatcherSpec, PathRule, RangeLen, StringOrVec, VfsPath};
     use anymount_graph::{
         GraphError, GraphRegistry, NodeCategory, NodeDescriptor, NodeMetric, NodeMetrics,
         NodeWiring, ParamDescriptor, ParamOption, PortModel, decode_hex, scope_tag_for,
@@ -70,15 +70,54 @@ mod graph_binding {
         len: Option<u64>,
     }
 
+    fn default_true() -> bool {
+        true
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct XorRuleParams {
+        #[serde(default, rename = "match")]
+        match_globs: StringOrVec,
+        #[serde(default)]
+        regex: StringOrVec,
+        #[serde(default)]
+        case_sensitive: Option<bool>,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        key_hex: Option<String>,
+    }
+
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct XorParams {
         input: String,
-        key_hex: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default)]
+        key_hex: Option<String>,
         #[serde(default)]
         suffix: Option<String>,
         #[serde(default)]
         match_case: bool,
+        #[serde(default)]
+        rules: Vec<XorRuleParams>,
+    }
+
+    struct ParsedXorRule {
+        matcher: PathMatcherSpec,
+        enabled: Option<bool>,
+        key: Option<Arc<[u8]>>,
+    }
+
+    struct ParsedXor {
+        input: String,
+        enabled: bool,
+        base_key: Option<Arc<[u8]>>,
+        suffix: Option<Arc<str>>,
+        match_case: bool,
+        rules: Vec<ParsedXorRule>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -216,19 +255,76 @@ mod graph_binding {
             .register_parsed_node(
                 "xor",
                 |id, p: XorParams| {
-                    let key =
-                        decode_hex(&p.key_hex).map_err(|d| GraphError::invalid_param(id, d))?;
-                    Ok((NodeWiring::single(&p.input), (p, key)))
+                    let base_key = match &p.key_hex {
+                        Some(hex) if !hex.trim().is_empty() => Some(Arc::<[u8]>::from(
+                            decode_hex(hex).map_err(|d| GraphError::invalid_param(id, d))?,
+                        )),
+                        _ => None,
+                    };
+                    if base_key.is_none() && p.rules.is_empty() {
+                        return Err(GraphError::invalid_param(
+                            id,
+                            "xor requires 'key_hex' (or at least one rule in [[nodes.<id>.rules]])",
+                        ));
+                    }
+                    let mut parsed_rules = Vec::with_capacity(p.rules.len());
+                    for (idx, r) in p.rules.into_iter().enumerate() {
+                        let matcher = PathMatcherSpec::from_parts(
+                            r.match_globs.into_vec(),
+                            r.regex.into_vec(),
+                            r.case_sensitive,
+                        );
+                        matcher.validate().map_err(|e| {
+                            GraphError::invalid_param(id, format!("rules[{idx}]: {e}"))
+                        })?;
+                        let r_key = match &r.key_hex {
+                            Some(hex) if !hex.trim().is_empty() => Some(Arc::<[u8]>::from(
+                                decode_hex(hex).map_err(|d| {
+                                    GraphError::invalid_param(id, format!("rules[{idx}]: {d}"))
+                                })?,
+                            )),
+                            _ => None,
+                        };
+                        parsed_rules.push(ParsedXorRule {
+                            matcher,
+                            enabled: r.enabled,
+                            key: r_key,
+                        });
+                    }
+                    let wiring = NodeWiring::single(&p.input);
+                    Ok((
+                        wiring,
+                        ParsedXor {
+                            input: p.input,
+                            enabled: p.enabled,
+                            base_key,
+                            suffix: p.suffix.map(Arc::from),
+                            match_case: p.match_case,
+                            rules: parsed_rules,
+                        },
+                    ))
                 },
-                |ctx, (p, key)| {
-                    let node = XorNode::try_new(
-                        ctx.input(&p.input)?,
-                        Arc::from(key),
-                        scope_tag_for(ctx.node_id),
-                        p.suffix.map(Arc::from),
-                        p.match_case,
+                |ctx, parsed| {
+                    let scope_tag = scope_tag_for(ctx.node_id);
+                    let mut rules = Vec::with_capacity(parsed.rules.len());
+                    for rule in parsed.rules {
+                        let patch = XorPolicyPatch::from_key(rule.enabled, rule.key, scope_tag)
+                            .map_err(|e| GraphError::invalid_param(ctx.node_id, e.to_string()))?;
+                        rules.push(PathRule {
+                            matcher: rule.matcher,
+                            patch,
+                        });
+                    }
+                    let node = XorNode::try_new_with_rules(
+                        ctx.input(&parsed.input)?,
+                        parsed.enabled,
+                        parsed.base_key,
+                        scope_tag,
+                        parsed.suffix,
+                        parsed.match_case,
+                        rules,
                     )
-                    .map_err(|e| GraphError::invalid_param(ctx.node_id, e.to_string()))?;
+                    .map_err(|e| GraphError::invalid_param(ctx.node_id, e))?;
                     Ok(Arc::new(node))
                 },
             )
@@ -238,14 +334,15 @@ mod graph_binding {
                     "XOR Transform",
                     NodeCategory::Operator,
                     PortModel::Single,
-                    "Apply repeating hex XOR key to file contents on the fly.",
+                    "Apply repeating hex XOR key to file contents on the fly (supports per-path rules).",
                 )
                 .params(vec![
                     ParamDescriptor::string("key_hex", "Key (hex)")
-                        .required()
-                        .placeholder("deadbeef or ${env:XOR_KEY}"),
+                        .placeholder("deadbeef or ${env:XOR_KEY}")
+                        .description("Default repeating hex XOR key (optional when per-path rules supply keys)."),
                     ParamDescriptor::string("suffix", "Only match suffix").placeholder(".enc"),
                     ParamDescriptor::boolean("match_case", "Case-sensitive suffix", false),
+                    ParamDescriptor::boolean("enabled", "Enabled by default", true).advanced(),
                 ]),
             )
             .register_parsed_node(

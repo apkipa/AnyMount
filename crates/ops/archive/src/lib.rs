@@ -31,19 +31,20 @@ mod tree;
 mod unpack;
 
 pub use cache::{
-    ArchivePool, DecodedEntryCache, DecodedEntryKey, ends_with_suffix, hash_encoding_tag,
-    hash_password_tag,
+    ArchivePool, DecodedEntryCache, DecodedEntryKey, PasswordProbeCache, PasswordProbeKey,
+    PasswordProbeState, ends_with_suffix, hash_encoding_tag, hash_password_tag,
 };
 #[cfg(feature = "flate")]
 pub use cache::SeekIndexKey;
 #[cfg(feature = "flate")]
 pub use flate::{DeflateSeekIndex, FlateKind, FlateStreamReader, decompress_flate_bytes};
 pub use format::{
-    ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc, SiblingBlob,
-    SiblingDep, SiblingResolver, open_sibling_blocking, validate_sibling_name,
+    ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc, PasswordList,
+    SiblingBlob, SiblingDep, SiblingResolver, load_password_file, open_sibling_blocking,
+    probe_password_pool, resolve_password_file_path, validate_sibling_name,
 };
 #[cfg(feature = "graph")]
-pub use graph_binding::{duplicate_entry_param_descriptor, register};
+pub use graph_binding::{duplicate_entry_param_descriptor, register, register_with_home};
 pub use stream::{
     BlobPlanReadSeek, ChannelStreamReader, ChannelStreamWriter, SolidStreamPool,
     SolidStreamSegment, read_plan_blocking, slice_bytes,
@@ -51,4 +52,4 @@ pub use stream::{
 pub use tree::{
     ArchiveEntryMeta, ArchiveTree, ArchiveTreeBuilder, DetectMode, DuplicateEntryPolicy,
 };
-pub use unpack::UnpackNode;
+pub use unpack::{UnpackNode, UnpackPolicy, UnpackPolicyPatch};

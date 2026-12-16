@@ -8,14 +8,14 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc,
     ArchiveTree, ArchiveTreeBuilder, BlobPlanReadSeek, ChannelStreamReader, ChannelStreamWriter,
-    DecodedEntryCache, DecodedEntryKey, DuplicateEntryPolicy, SolidStreamPool, SolidStreamSegment,
-    hash_encoding_tag, hash_password_tag, slice_bytes,
+    DecodedEntryCache, DecodedEntryKey, DuplicateEntryPolicy, PasswordList, PasswordProbeCache,
+    SolidStreamPool, SolidStreamSegment, hash_encoding_tag, probe_password_pool, slice_bytes,
 };
 use anymount_core::{
     BlobFingerprint, BlobPlan, BlobReader, Bytes, CancelToken, IoCtx, LogicalRange, MaybeAsync,
@@ -37,6 +37,7 @@ const MAX_LIVE_RAR_STREAMS: usize = 8;
 struct RarEntryRecord {
     member_index: usize,
     unpacked_size: u64,
+    is_encrypted: bool,
     /// Index into `RarToc::solid_segments` when `is_solid == true`.
     solid_segment_index: Option<usize>,
     /// Populated when unencrypted, stored without compression, non-split, and packed range matches
@@ -76,16 +77,78 @@ struct RarToc {
     fingerprint: BlobFingerprint,
     archive: Arc<RarArchive>,
     is_solid: bool,
+    has_encrypted_members: bool,
     /// Continuous archive-order payload segments for solid RAR streams.
     solid_segments: Vec<SolidStreamSegment>,
     /// Stream-level live decompression pool (`stream_id = 0` for solid RAR, `member_index` for non-solid).
     streams: SolidStreamPool<RarStreamReader>,
     tree: ArchiveTree,
     records: Vec<RarEntryRecord>,
-    password: Option<Arc<[u8]>>,
+    passwords: PasswordList,
+    password_cache: Arc<PasswordProbeCache>,
+    /// Cached data-phase password resolution (`None` = not yet probed, `Some(Some(pw))` = winner,
+    /// `Some(None)` = exhausted). Pre-populated when header encryption already resolved a password.
+    resolved_password: Mutex<Option<Option<Arc<str>>>>,
     max_dictionary_bytes: u64,
     decode_pool: Arc<DecodedEntryCache>,
     approx_bytes: usize,
+}
+
+impl RarToc {
+    fn resolve_data_password(
+        &self,
+        probe_member_index: Option<usize>,
+        ctx: &IoCtx,
+    ) -> VfsResult<Option<Arc<[u8]>>> {
+        let needs_pw = match probe_member_index {
+            Some(idx) => self
+                .records
+                .iter()
+                .find(|r| r.member_index == idx)
+                .is_some_and(|r| r.is_encrypted),
+            None => self.has_encrypted_members,
+        };
+        if !needs_pw {
+            return Ok(None);
+        }
+        let mut guard = self
+            .resolved_password
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref resolved) = *guard {
+            return match resolved {
+                Some(pw) => Ok(Some(Arc::<[u8]>::from(pw.as_bytes()))),
+                None => Err(VfsError::new(
+                    VfsErrorKind::PermissionDenied,
+                    "no matching password in configured password pool (cached)",
+                )),
+            };
+        }
+        let (_, matched) = probe_password_pool(
+            self.fingerprint,
+            &self.passwords,
+            &self.password_cache,
+            ctx,
+            false,
+            |cand| {
+                verify_rar_data_password(
+                    &self.archive,
+                    self.is_solid,
+                    probe_member_index,
+                    self.max_dictionary_bytes,
+                    cand,
+                    ctx,
+                )
+            },
+        )
+        .inspect_err(|e| {
+            if e.kind() == VfsErrorKind::PermissionDenied {
+                *guard = Some(None);
+            }
+        })?;
+        *guard = Some(matched.clone());
+        Ok(matched.map(|pw| Arc::<[u8]>::from(pw.as_bytes())))
+    }
 }
 
 impl fmt::Debug for RarToc {
@@ -155,13 +218,115 @@ struct RarEntryReader {
     file_size: u64,
 }
 
+struct ProbeSink {
+    seen: usize,
+    limit: usize,
+    cancel: CancelToken,
+}
+
+impl Write for ProbeSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        self.seen = self.seen.saturating_add(buf.len());
+        if self.seen >= self.limit {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "probe_ok"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn verify_rar_data_password(
+    archive: &RarArchive,
+    is_solid: bool,
+    member_index: Option<usize>,
+    max_dictionary_bytes: u64,
+    password: Option<&str>,
+    ctx: &IoCtx,
+) -> VfsResult<()> {
+    ctx.cancel.check()?;
+    let pw_bytes = password.map(str::as_bytes);
+    const MAX_PROBE_BYTES: usize = 64 * 1024;
+    if !is_solid
+        && let Some(idx) = member_index
+    {
+        let mut opts = ArchiveReadOptions::with_optional_password(pw_bytes);
+        opts.rar50_dictionary_size_limit = Some(max_dictionary_bytes);
+        let mut reader = archive.open_member(idx, opts).map_err(|e| {
+            if ctx.cancel.is_cancelled() {
+                VfsError::cancelled()
+            } else {
+                map_rar_err(e)
+            }
+        })?;
+        let mut buf = [0u8; 8192];
+        let mut total = 0usize;
+        while total < MAX_PROBE_BYTES {
+            ctx.cancel.check()?;
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Err(VfsError::cancelled());
+                }
+                Err(e) => {
+                    return Err(VfsError::new(
+                        VfsErrorKind::PermissionDenied,
+                        format!("RAR password candidate failed: {e}"),
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Solid RAR: extract up to 64 KiB of the first encrypted payload member, then stop cleanly.
+    let mut opts = ArchiveReadOptions::with_optional_password(pw_bytes);
+    opts.rar50_dictionary_size_limit = Some(max_dictionary_bytes);
+    let mut verified = false;
+    let res = archive.extract_with_control(opts, |member| {
+        if ctx.cancel.is_cancelled() {
+            return Ok(ExtractionDecision::Stop);
+        }
+        if verified {
+            return Ok(ExtractionDecision::Stop);
+        }
+        if !member.meta.has_payload() || member.meta.unpacked_size == 0 {
+            return Ok(ExtractionDecision::Skip);
+        }
+        verified = true;
+        Ok(ExtractionDecision::Extract(Box::new(ProbeSink {
+            seen: 0,
+            limit: MAX_PROBE_BYTES,
+            cancel: ctx.cancel.clone(),
+        })))
+    });
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) if ctx.cancel.is_cancelled() || e.kind() == RarErrorKind::Cancelled => {
+            Err(VfsError::cancelled())
+        }
+        Err(e) if e.to_string().contains("probe_ok") => Ok(()),
+        Err(e) => Err(VfsError::new(
+            VfsErrorKind::PermissionDenied,
+            format!("RAR solid password candidate failed: {e}"),
+        )),
+    }
+}
+
 fn open_rar_solid_stream(toc: Arc<RarToc>, ctx: &IoCtx) -> VfsResult<RarStreamReader> {
+    let resolved_pw = toc.resolve_data_password(None, ctx)?;
     let reader = ChannelStreamReader::spawn(
         "anymount-rar-solid",
         ctx.cancel.clone(),
         move |writer, _stream_cancel| {
             let shared = Rc::new(RefCell::new(writer));
-            let mut opts = ArchiveReadOptions::with_optional_password(toc.password.as_deref());
+            let mut opts = ArchiveReadOptions::with_optional_password(resolved_pw.as_deref());
             opts.rar50_dictionary_size_limit = Some(toc.max_dictionary_bytes);
             let res = toc.archive.extract_with_control(opts, |member| {
                 if shared.borrow().is_stopped() {
@@ -198,7 +363,8 @@ fn open_rar_member_stream(
 ) -> VfsResult<(u64, RarStreamReader)> {
     // `rars::Archive::open_member` cancels via `Drop` on `MemberReader`
     // and explicitly rejects `.with_cancellation(...)`.
-    let mut opts = ArchiveReadOptions::with_optional_password(toc.password.as_deref());
+    let resolved_pw = toc.resolve_data_password(Some(member_index), ctx)?;
+    let mut opts = ArchiveReadOptions::with_optional_password(resolved_pw.as_deref());
     opts.rar50_dictionary_size_limit = Some(toc.max_dictionary_bytes);
     toc.archive
         .open_member(member_index, opts)
@@ -410,6 +576,7 @@ struct StagedRarMember {
     name_is_unicode: bool,
     is_directory: bool,
     is_redirection: bool,
+    is_encrypted: bool,
     has_payload: bool,
     unpacked_size: u64,
     stored_data_offset: Option<u64>,
@@ -423,7 +590,8 @@ fn parse_rar_toc(
     rars_cancel: ReadCancellation,
     archive_size: u64,
     fp: BlobFingerprint,
-    password: Option<Arc<[u8]>>,
+    passwords: PasswordList,
+    password_cache: Arc<PasswordProbeCache>,
     dup_policy: DuplicateEntryPolicy,
     encoding_policy: CharsetPolicy,
     detector: &dyn CharsetDetector,
@@ -439,18 +607,22 @@ fn parse_rar_toc(
 
     // Clean `IoCtx::default()` so the cached `rars::Archive` is never poisoned by an earlier
     // request's `CancelToken`; per-request cancellation uses `rars::ReadCancellation`.
-    let reader = BlobPlanReadSeek::new(plan, IoCtx::default(), archive_size);
-    let opts = ArchiveReadOptions::with_optional_password(password.as_deref())
-        .with_cancellation(&rars_cancel)
-        .with_max_header_bytes(DEFAULT_MAX_HEADER_BYTES);
-    let archive = ArchiveReader::read_reader_with_options(reader, opts).map_err(|e| {
-        if ctx.cancel.is_cancelled() {
-            VfsError::cancelled()
-        } else {
-            map_rar_err(e)
-        }
-    })?;
+    let (archive, matched_header_pw) =
+        probe_password_pool(fp, &passwords, &password_cache, &ctx, true, |cand| {
+            let reader = BlobPlanReadSeek::new(plan.clone(), IoCtx::default(), archive_size);
+            let opts = ArchiveReadOptions::with_optional_password(cand.map(str::as_bytes))
+                .with_cancellation(&rars_cancel)
+                .with_max_header_bytes(DEFAULT_MAX_HEADER_BYTES);
+            ArchiveReader::read_reader_with_options(reader, opts).map_err(|e| {
+                if ctx.cancel.is_cancelled() {
+                    VfsError::cancelled()
+                } else {
+                    map_rar_err(e)
+                }
+            })
+        })?;
     let is_solid = archive.is_solid();
+    let mut has_encrypted_members = false;
 
     let mut staged = Vec::new();
     for (member_index, mref) in archive.member_refs().enumerate() {
@@ -460,6 +632,9 @@ fn parse_rar_toc(
                 VfsErrorKind::Unsupported,
                 "split multi-volume RAR archives are not yet supported",
             ));
+        }
+        if owned.meta.is_encrypted {
+            has_encrypted_members = true;
         }
         let packed = mref.packed_range();
         let stored_data_offset = if owned.meta.is_stored
@@ -480,6 +655,7 @@ fn parse_rar_toc(
             name_is_unicode: mref.name_is_unicode(),
             is_directory: owned.meta.is_directory,
             is_redirection: owned.meta.is_redirection,
+            is_encrypted: owned.meta.is_encrypted,
             has_payload: owned.meta.has_payload(),
             unpacked_size: owned.meta.unpacked_size,
             stored_data_offset,
@@ -526,6 +702,7 @@ fn parse_rar_toc(
             records.push(RarEntryRecord {
                 member_index: member.member_index,
                 unpacked_size: member.unpacked_size,
+                is_encrypted: member.is_encrypted,
                 solid_segment_index: None,
                 stored_data_offset: member.stored_data_offset,
             });
@@ -560,15 +737,19 @@ fn parse_rar_toc(
     }
 
     let approx_bytes = tree.approx_bytes() + records.len() * 56 + 512;
+    let initial_resolved = matched_header_pw.map(Some);
     Ok(RarToc {
         fingerprint: fp,
         archive: Arc::new(archive),
         is_solid,
+        has_encrypted_members,
         solid_segments,
         streams: SolidStreamPool::with_order_grace(MAX_LIVE_RAR_STREAMS, solid_order_grace),
         tree,
         records,
-        password,
+        passwords,
+        password_cache,
+        resolved_password: Mutex::new(initial_resolved),
         max_dictionary_bytes,
         decode_pool,
         approx_bytes,
@@ -604,7 +785,7 @@ impl ArchiveFormat for RarFormat {
         NodeKey::ROOT_SEED
             .derive_bytes(b"rar")
             .derive(opts.duplicate_policy.as_u64())
-            .derive(hash_password_tag(opts.password.as_deref()))
+            .derive(opts.passwords.pool_hash())
             .derive(hash_encoding_tag(opts.encoding))
             .as_u64()
     }
@@ -615,11 +796,8 @@ impl ArchiveFormat for RarFormat {
         opts: &ArchiveParseOpts,
         ctx: &IoCtx,
     ) -> MaybeAsync<VfsResult<Arc<dyn ArchiveToc>>> {
-        let password = opts
-            .password
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| Arc::<[u8]>::from(s.as_bytes()));
+        let passwords = opts.passwords.clone();
+        let password_cache = Arc::clone(&opts.password_cache);
         let dup_policy = opts.duplicate_policy;
         let encoding = opts.encoding;
         let detector = Arc::clone(&opts.detector);
@@ -637,7 +815,8 @@ impl ArchiveFormat for RarFormat {
                     rars_cancel,
                     input.size,
                     input.fingerprint,
-                    password,
+                    passwords,
+                    password_cache,
                     dup_policy,
                     encoding,
                     detector.as_ref(),

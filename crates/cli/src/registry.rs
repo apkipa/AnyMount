@@ -59,15 +59,16 @@ pub fn default_registry() -> GraphRegistry {
 }
 
 pub fn registry_for_home(home: &crate::home::HomeDir) -> GraphRegistry {
-    let scripts_dir = home.scripts_dir();
-    build_registry(Some(&scripts_dir)).0
+    build_registry(Some(&home.root)).0
 }
 
 #[cfg(feature = "script")]
-pub fn build_registry(scripts_dir: Option<&Path>) -> (GraphRegistry, LoadedScriptPresets) {
-    let presets = match scripts_dir {
-        Some(dir) => {
-            let (reg, errs) = anymount_op_script::ScriptPresetRegistry::load_with_user_dir(dir);
+pub fn build_registry(home_dir: Option<&Path>) -> (GraphRegistry, LoadedScriptPresets) {
+    let presets = match home_dir {
+        Some(root) => {
+            let scripts_dir = root.join("scripts");
+            let (reg, errs) =
+                anymount_op_script::ScriptPresetRegistry::load_with_user_dir(&scripts_dir);
             for err in errs {
                 warn!(error = %err, "Skipping invalid user script preset");
             }
@@ -75,18 +76,21 @@ pub fn build_registry(scripts_dir: Option<&Path>) -> (GraphRegistry, LoadedScrip
         }
         None => anymount_op_script::ScriptPresetRegistry::builtin().into_arc(),
     };
-    let reg = build_registry_inner(&presets);
+    let reg = build_registry_inner(home_dir, &presets);
     (reg, presets)
 }
 
 #[cfg(not(feature = "script"))]
-pub fn build_registry(_scripts_dir: Option<&Path>) -> (GraphRegistry, ()) {
-    (build_registry_inner(), ())
+pub fn build_registry(home_dir: Option<&Path>) -> (GraphRegistry, ()) {
+    (build_registry_inner(home_dir), ())
 }
 
 fn build_registry_inner(
+    home_dir: Option<&Path>,
     #[cfg(feature = "script")] presets: &LoadedScriptPresets,
 ) -> GraphRegistry {
+    #[cfg(not(any(feature = "zip", feature = "sevenz", feature = "rar", feature = "script")))]
+    let _ = home_dir;
     let mut reg = GraphRegistry::new();
     anymount_source_memfs::register(&mut reg);
     anymount_source_local::register(&mut reg);
@@ -104,7 +108,7 @@ fn build_registry_inner(
         anymount_op_rar::register_format(&mut archives);
         #[cfg(feature = "script")]
         presets.register_archive_formats(&mut archives);
-        anymount_archive::register(&mut reg, archives);
+        anymount_archive::register_with_home(&mut reg, archives, home_dir.map(Path::to_path_buf));
     }
     #[cfg(feature = "script")]
     anymount_op_script::register_with_presets(&mut reg, Arc::clone(presets));
@@ -403,8 +407,11 @@ pub async fn start_sink(
 pub fn sink_subgraph_fingerprint(
     graph: &LogicalGraph,
     sink_id: &str,
+    home_dir: Option<&Path>,
     #[cfg(feature = "script")] presets: &LoadedScriptPresets,
 ) -> Option<String> {
+    #[cfg(not(any(feature = "zip", feature = "sevenz", feature = "rar", feature = "script")))]
+    let _ = home_dir;
     let sink = graph.config().sinks.get(sink_id)?;
     let mut visited = BTreeSet::new();
     let mut stack = vec![sink.root.clone()];
@@ -445,18 +452,48 @@ pub fn sink_subgraph_fingerprint(
                     && let Some(pr) = presets.get(pid)
                 {
                     let _ = write!(&mut canonical, "|preset_hash={:016x}", pr.script_hash);
-                } else if node.kind == "unpack"
-                    && let Some(fmts) = node.params.get("formats").and_then(|v| v.as_array())
+                } else if node.kind == "unpack" {
+                    let hash_fmt_list = |out: &mut String, fmts: &[anymount_graph::toml::Value]| {
+                        for f in fmts {
+                            if let Some(fid) = f.as_str()
+                                && let Some(pr) = presets.get(fid)
+                            {
+                                let _ = write!(out, "|fmt_hash:{fid}={:016x}", pr.script_hash);
+                            }
+                        }
+                    };
+                    if let Some(fmts) = node.params.get("formats").and_then(|v| v.as_array()) {
+                        hash_fmt_list(&mut canonical, fmts);
+                    }
+                    if let Some(rules) = node.params.get("rules").and_then(|v| v.as_array()) {
+                        for rule in rules {
+                            if let Some(fmts) = rule.get("formats").and_then(|v| v.as_array()) {
+                                hash_fmt_list(&mut canonical, fmts);
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(any(feature = "zip", feature = "sevenz", feature = "rar", feature = "script"))]
+            if node.kind == "unpack" {
+                use std::fmt::Write as _;
+                let hash_pw_file = |out: &mut String, raw: &str| {
+                    let resolved = anymount_archive::resolve_password_file_path(raw.trim(), home_dir);
+                    if let Ok((_, hash)) = anymount_archive::load_password_file(&resolved) {
+                        let _ = write!(out, "|pw_file_hash={hash:016x}");
+                    }
+                };
+                if let Some(pf) = node.params.get("password_file").and_then(|v| v.as_str())
+                    && !pf.trim().is_empty()
                 {
-                    for f in fmts {
-                        if let Some(fid) = f.as_str()
-                            && let Some(pr) = presets.get(fid)
+                    hash_pw_file(&mut canonical, pf);
+                }
+                if let Some(rules) = node.params.get("rules").and_then(|v| v.as_array()) {
+                    for rule in rules {
+                        if let Some(pf) = rule.get("password_file").and_then(|v| v.as_str())
+                            && !pf.trim().is_empty()
                         {
-                            let _ = write!(
-                                &mut canonical,
-                                "|fmt_hash:{fid}={:016x}",
-                                pr.script_hash
-                            );
+                            hash_pw_file(&mut canonical, pf);
                         }
                     }
                 }

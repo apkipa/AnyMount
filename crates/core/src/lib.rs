@@ -7,6 +7,8 @@ pub mod kernel;
 pub mod meta;
 pub mod node;
 pub mod path;
+#[cfg(feature = "rules")]
+pub mod rules;
 
 pub use bytes::{Bytes, BytesMut};
 pub use async_util::{
@@ -26,3 +28,9 @@ pub use node::{
     BasicAttrPatch, CreateDisposition, DeleteKind, FsNode, MutableBlobHandle, WriteOffset,
 };
 pub use path::{VfsPath, VfsPathRef};
+#[cfg(feature = "rules")]
+pub use rules::{
+    MergePolicy, PathMatcher, PathMatcherSpec, PathRule, PathRuleSet, ResolvedPolicy,
+};
+#[cfg(all(feature = "rules", feature = "serde"))]
+pub use rules::StringOrVec;

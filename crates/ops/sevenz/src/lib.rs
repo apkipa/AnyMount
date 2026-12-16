@@ -12,8 +12,8 @@ use std::time::Duration;
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc,
     ArchiveTree, ArchiveTreeBuilder, BlobPlanReadSeek, ChannelStreamReader, DecodedEntryCache,
-    DecodedEntryKey, DuplicateEntryPolicy, SolidStreamPool, SolidStreamSegment, hash_password_tag,
-    read_plan_blocking, slice_bytes,
+    DecodedEntryKey, DuplicateEntryPolicy, PasswordList, PasswordProbeCache, SolidStreamPool,
+    SolidStreamSegment, probe_password_pool, read_plan_blocking, slice_bytes,
 };
 use anymount_core::{
     BlobFingerprint, BlobPlan, BlobReader, Bytes, IoCtx, LogicalRange, MaybeAsync, NodeKey,
@@ -153,13 +153,73 @@ struct SevenzToc {
     /// Block-level live decompression streams keyed by `block_index` (shared across entries in
     /// the same solid block so sequential traversal decodes the block in a single O(B) pass).
     block_streams: SolidStreamPool<ChannelStreamReader>,
-    password: Option<Arc<str>>,
+    passwords: PasswordList,
+    password_cache: Arc<PasswordProbeCache>,
+    /// Cached data-phase password resolution (`None` = not yet probed, `Some(Some(pw))` = winner,
+    /// `Some(None)` = exhausted). Pre-populated when header encryption already resolved a password.
+    resolved_password: Mutex<Option<Option<Arc<str>>>>,
     memory_limit_bytes: u64,
     decode_pool: Arc<DecodedEntryCache>,
     approx_bytes: usize,
 }
 
 impl SevenzToc {
+    fn is_block_encrypted(&self, block_index: usize) -> bool {
+        self.archive.blocks.get(block_index).is_some_and(|block| {
+            block
+                .coders
+                .iter()
+                .any(|c| c.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
+        })
+    }
+
+    fn resolve_block_password(
+        &self,
+        archive_plan: &BlobPlan,
+        archive_size: u64,
+        block_index: usize,
+        ctx: &IoCtx,
+    ) -> VfsResult<Option<Arc<str>>> {
+        if !self.is_block_encrypted(block_index) {
+            return Ok(None);
+        }
+        let mut guard = self.resolved_password.lock();
+        if let Some(ref resolved) = *guard {
+            return match resolved {
+                Some(pw) => Ok(Some(Arc::clone(pw))),
+                None => Err(VfsError::new(
+                    VfsErrorKind::PermissionDenied,
+                    "no matching password in configured password pool (cached)",
+                )),
+            };
+        }
+        let (_, matched) = probe_password_pool(
+            self.fingerprint,
+            &self.passwords,
+            &self.password_cache,
+            ctx,
+            false,
+            |cand| {
+                verify_7z_block_password(
+                    archive_plan,
+                    archive_size,
+                    &self.archive,
+                    block_index,
+                    self.memory_limit_bytes,
+                    cand,
+                    ctx,
+                )
+            },
+        )
+        .inspect_err(|e| {
+            if e.kind() == VfsErrorKind::PermissionDenied {
+                *guard = Some(None);
+            }
+        })?;
+        *guard = Some(matched.clone());
+        Ok(matched)
+    }
+
     /// Resolves an independently seekable LZMA2 Reset-Chunk `(runs, start_idx)` for `req_start`
     /// when jumping saves work over continuing an existing near cursor.
     fn resolve_lzma2_seek(
@@ -275,6 +335,58 @@ struct SevenzEntryReader {
     file_size: u64,
 }
 
+fn verify_7z_block_password(
+    archive_plan: &BlobPlan,
+    archive_size: u64,
+    archive: &Archive,
+    block_index: usize,
+    memory_limit_bytes: u64,
+    password: Option<&str>,
+    ctx: &IoCtx,
+) -> VfsResult<()> {
+    ctx.cancel.check()?;
+    let pw = make_password(password);
+    let mut src = BlobPlanReadSeek::new(archive_plan.clone(), ctx.clone(), archive_size);
+    let limits = ArchiveLimits::memory(memory_limit_bytes);
+    let mut dec = BlockDecoder::with_limits(1, block_index, archive, &pw, &mut src, limits);
+    dec.set_input_complete(true);
+    const MAX_PROBE_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
+    let res = dec.for_each_entries_direct(&mut |entry, reader| {
+        if !entry.has_stream || entry.size == 0 {
+            return Ok(true);
+        }
+        let mut buf = [0u8; 8192];
+        let mut total = 0u64;
+        loop {
+            if ctx.cancel.is_cancelled() {
+                return Err(sevenz_turbo::Error::Cancelled);
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| sevenz_turbo::Error::Io(e, "7z password probe".into()))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total >= MAX_PROBE_ENTRY_BYTES {
+                break;
+            }
+        }
+        Ok(false)
+    });
+    match res {
+        Ok(_) => Ok(()),
+        Err(sevenz_turbo::Error::Cancelled) => Err(VfsError::cancelled()),
+        Err(sevenz_turbo::Error::Io(ref e, _)) if e.kind() == io::ErrorKind::Interrupted => {
+            Err(VfsError::cancelled())
+        }
+        Err(e) => Err(VfsError::new(
+            VfsErrorKind::PermissionDenied,
+            format!("7z password candidate failed: {e}"),
+        )),
+    }
+}
+
 fn open_sevenz_block_stream(
     archive_plan: BlobPlan,
     archive_size: u64,
@@ -282,13 +394,14 @@ fn open_sevenz_block_stream(
     block_index: usize,
     ctx: &IoCtx,
 ) -> VfsResult<ChannelStreamReader> {
+    let resolved_pw = toc.resolve_block_password(&archive_plan, archive_size, block_index, ctx)?;
     ChannelStreamReader::spawn(
         "anymount-7z-block",
         ctx.cancel.clone(),
         move |mut writer, stream_cancel| {
             let stream_ctx = IoCtx::new(stream_cancel);
             let mut src = BlobPlanReadSeek::new(archive_plan, stream_ctx, archive_size);
-            let pw = make_password(toc.password.as_deref());
+            let pw = make_password(resolved_pw.as_deref());
 
             let limits = ArchiveLimits::memory(toc.memory_limit_bytes);
             let threads = std::thread::available_parallelism()
@@ -577,7 +690,8 @@ fn parse_7z_toc(
     ctx: IoCtx,
     archive_size: u64,
     fp: BlobFingerprint,
-    password: Option<Arc<str>>,
+    passwords: PasswordList,
+    password_cache: Arc<PasswordProbeCache>,
     dup_policy: DuplicateEntryPolicy,
     memory_limit_bytes: u64,
     solid_order_grace: Duration,
@@ -589,10 +703,13 @@ fn parse_7z_toc(
     }
     ctx.cancel.check()?;
 
-    let mut src = BlobPlanReadSeek::new(plan.clone(), ctx.clone(), archive_size);
-    let pw = make_password(password.as_deref());
     let limits = ArchiveLimits::memory(memory_limit_bytes);
-    let archive = Archive::read_with_limits(&mut src, &pw, &limits).map_err(map_sevenz_err)?;
+    let (archive, matched_header_pw) =
+        probe_password_pool(fp, &passwords, &password_cache, &ctx, true, |cand| {
+            let mut src = BlobPlanReadSeek::new(plan.clone(), ctx.clone(), archive_size);
+            let pw = make_password(cand);
+            Archive::read_with_limits(&mut src, &pw, &limits).map_err(map_sevenz_err)
+        })?;
 
     let mut block_stream_counts = vec![0usize; archive.blocks.len()];
     for (file_index, entry) in archive.files.iter().enumerate() {
@@ -712,6 +829,7 @@ fn parse_7z_toc(
 
     let approx_bytes = tree.approx_bytes() + archive.files.len() * 96 + records.len() * 56;
 
+    let initial_resolved = matched_header_pw.map(Some);
     Ok(SevenzToc {
         fingerprint: fp,
         archive,
@@ -723,7 +841,9 @@ fn parse_7z_toc(
             MAX_LIVE_BLOCK_STREAMS,
             solid_order_grace,
         ),
-        password,
+        passwords,
+        password_cache,
+        resolved_password: Mutex::new(initial_resolved),
         memory_limit_bytes,
         decode_pool,
         approx_bytes,
@@ -794,7 +914,7 @@ impl ArchiveFormat for SevenzFormat {
         NodeKey::ROOT_SEED
             .derive_bytes(b"7z")
             .derive(opts.duplicate_policy.as_u64())
-            .derive(hash_password_tag(opts.password.as_deref()))
+            .derive(opts.passwords.pool_hash())
             .as_u64()
     }
 
@@ -804,7 +924,8 @@ impl ArchiveFormat for SevenzFormat {
         opts: &ArchiveParseOpts,
         ctx: &IoCtx,
     ) -> MaybeAsync<VfsResult<Arc<dyn ArchiveToc>>> {
-        let password = opts.password.clone();
+        let passwords = opts.passwords.clone();
+        let password_cache = Arc::clone(&opts.password_cache);
         let dup_policy = opts.duplicate_policy;
         let memory_limit_bytes = opts.memory_limit_bytes.max(1024 * 1024);
         let solid_order_grace = opts.solid_order_grace;
@@ -818,7 +939,8 @@ impl ArchiveFormat for SevenzFormat {
                     ctx,
                     input.size,
                     input.fingerprint,
-                    password,
+                    passwords,
+                    password_cache,
                     dup_policy,
                     memory_limit_bytes,
                     solid_order_grace,
