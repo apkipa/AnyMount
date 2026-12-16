@@ -308,7 +308,7 @@ fn unity_nested_unityfs_and_stripped_serialized_file_with_companion_ress() {
                 )
             );
 
-            // 3. AudioClip metadata `.meta.json` + lazy zero-copy companion `.resource` slice!
+            // 3. AudioClip metadata `.meta.json` + lazy zero-copy companion `.fsb` slice!
             let (_, meta_plan) = node
                 .open_read(&ctx, p(&format!("{prefix}/AudioClip/se_click.meta.json")))
                 .await
@@ -321,7 +321,7 @@ fn unity_nested_unityfs_and_stripped_serialized_file_with_companion_ress() {
             assert_eq!(meta_json["fields"]["m_Channels"], 2);
 
             let (_, aud_plan) = node
-                .open_read(&ctx, p(&format!("{prefix}/AudioClip/se_click.resource")))
+                .open_read(&ctx, p(&format!("{prefix}/AudioClip/se_click.fsb")))
                 .await
                 .unwrap();
             let aud = BlobExecutor::read_owned(&aud_plan, &ctx, 0, 4096)

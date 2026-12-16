@@ -770,10 +770,55 @@ fn is_rich_media_class(cid: ClassId) -> bool {
     )
 }
 
-fn raw_ext_for_class(cid: ClassId) -> &'static str {
+fn match_allowed_ext(path: &str, allowed: &[&'static str]) -> Option<&'static str> {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let dot = base.rfind('.')?;
+    let ext = &base[dot..];
+    allowed
+        .iter()
+        .copied()
+        .find(|cand| ext.eq_ignore_ascii_case(cand))
+}
+
+fn resolve_rich_media_ext(
+    cid: ClassId,
+    meta: &serde_json::Map<String, serde_json::Value>,
+    asset_path: Option<&str>,
+    unity_major: Option<u16>,
+) -> &'static str {
     match cid {
-        ClassId::AudioClip => ".resource",
-        ClassId::Font => ".font.bin",
+        ClassId::VideoClip => {
+            const VIDEO_EXTS: &[&str] = &[
+                ".mp4", ".webm", ".ogv", ".mov", ".m4v", ".avi", ".mkv", ".wmv", ".mpg", ".mpeg",
+                ".asf", ".dv", ".vp8",
+            ];
+            if let Some(orig) = meta.get("m_OriginalPath").and_then(|v| v.as_str())
+                && let Some(ext) = match_allowed_ext(orig, VIDEO_EXTS)
+            {
+                return ext;
+            }
+            if let Some(ap) = asset_path
+                && let Some(ext) = match_allowed_ext(ap, VIDEO_EXTS)
+            {
+                return ext;
+            }
+            ".raw"
+        }
+        ClassId::Font => {
+            const FONT_EXTS: &[&str] = &[".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2"];
+            if let Some(ap) = asset_path
+                && let Some(ext) = match_allowed_ext(ap, FONT_EXTS)
+            {
+                return ext;
+            }
+            ".font.bin"
+        }
+        ClassId::AudioClip => {
+            // Unity 5+ (2017..6000) uniformly packages AudioClip payloads in FMOD FSB5 containers.
+            let is_unity5_plus = unity_major.is_some_and(|m| m >= 5)
+                || meta.contains_key("m_CompressionFormat");
+            if is_unity5_plus { ".fsb" } else { ".resource" }
+        }
         _ => ".raw",
     }
 }
@@ -1122,7 +1167,15 @@ impl ArchiveFormat for UnityAssetsFormat {
                                 };
                                 let (ext, out_size) = match &bmp_spec {
                                     Some(spec) => (".bmp", spec.bmp_file_size()),
-                                    None => (raw_ext_for_class(obj.m_ClassID), sref.size),
+                                    None => (
+                                        resolve_rich_media_ext(
+                                            obj.m_ClassID,
+                                            &inspected.meta,
+                                            container_paths.get(&obj.m_PathID).map(String::as_str),
+                                            file.m_UnityVersion.as_ref().map(|v| v.major),
+                                        ),
+                                        sref.size,
+                                    ),
                                 };
                                 let vpath = alloc_unique(&class_name, &stem, ext, obj.m_PathID);
                                 let eid = entries.len();
@@ -1152,7 +1205,15 @@ impl ArchiveFormat for UnityAssetsFormat {
                             };
                             let (ext, out_size) = match &bmp_spec {
                                 Some(spec) => (".bmp", spec.bmp_file_size()),
-                                None => (raw_ext_for_class(obj.m_ClassID), blob_len),
+                                None => (
+                                    resolve_rich_media_ext(
+                                        obj.m_ClassID,
+                                        &inspected.meta,
+                                        container_paths.get(&obj.m_PathID).map(String::as_str),
+                                        file.m_UnityVersion.as_ref().map(|v| v.major),
+                                    ),
+                                    blob_len,
+                                ),
                             };
                             let vpath = alloc_unique(&class_name, &stem, ext, obj.m_PathID);
                             let eid = entries.len();
@@ -1305,5 +1366,44 @@ mod tests {
                 .unwrap_or_else(|e| panic!("rabex rejected normalized '{norm_str}': {e}"));
             assert_eq!(parsed.version_tuple(), expected_tuple);
         }
+    }
+
+    #[test]
+    fn resolves_rich_media_extensions_from_metadata_without_io() {
+        let mut vid_meta = serde_json::Map::new();
+        vid_meta.insert(
+            "m_OriginalPath".into(),
+            serde_json::Value::String("Assets/Addressables/Movies/intro.MP4".into()),
+        );
+        assert_eq!(
+            resolve_rich_media_ext(ClassId::VideoClip, &vid_meta, None, Some(2022)),
+            ".mp4"
+        );
+        assert_eq!(
+            resolve_rich_media_ext(
+                ClassId::VideoClip,
+                &serde_json::Map::new(),
+                Some("Assets/Movies/intro.webm"),
+                Some(2022)
+            ),
+            ".webm"
+        );
+        assert_eq!(
+            resolve_rich_media_ext(
+                ClassId::Font,
+                &serde_json::Map::new(),
+                Some("Assets/Fonts/NotoSans.otf"),
+                Some(2022)
+            ),
+            ".otf"
+        );
+        assert_eq!(
+            resolve_rich_media_ext(ClassId::AudioClip, &serde_json::Map::new(), None, Some(2022)),
+            ".fsb"
+        );
+        assert_eq!(
+            resolve_rich_media_ext(ClassId::AudioClip, &serde_json::Map::new(), None, Some(4)),
+            ".resource"
+        );
     }
 }
