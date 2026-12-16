@@ -234,6 +234,41 @@ impl NodeKind {
     }
 }
 
+/// Compact, read-only internal metadata attributes propagated along VFS pipelines
+/// (e.g., `cri.subkey`, `video.fps`). Never exposed as OS extended attributes or NTFS ADS.
+///
+/// Stored as a sorted slice behind an `Arc` so absent attributes cost 8 bytes (zero heap
+/// allocations) and archive siblings sharing identical container metadata reuse one `Arc`.
+pub type NodeAttrs = Arc<[(Arc<str>, Arc<str>)]>;
+
+/// Constructs a canonical sorted [`NodeAttrs`] from key/value pairs (`None` when empty).
+pub fn node_attrs_from_pairs<K, V>(
+    pairs: impl IntoIterator<Item = (K, V)>,
+) -> Option<NodeAttrs>
+where
+    K: Into<Arc<str>>,
+    V: Into<Arc<str>>,
+{
+    let mut entries: Vec<(Arc<str>, Arc<str>)> = pairs
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|later, earlier| {
+        if later.0 == earlier.0 {
+            earlier.1 = Arc::clone(&later.1);
+            true
+        } else {
+            false
+        }
+    });
+    Some(Arc::from(entries))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeMeta {
     pub key: NodeKey,
@@ -242,6 +277,8 @@ pub struct NodeMeta {
     pub kind: NodeKind,
     pub timestamps: Timestamps,
     pub readonly_attr: bool,
+    /// Optional internal pipeline attributes propagated between VFS operators.
+    pub attrs: Option<NodeAttrs>,
 }
 
 impl NodeMeta {
@@ -255,6 +292,39 @@ impl NodeMeta {
 
     pub fn blob_size(&self) -> Option<u64> {
         self.kind.blob_size()
+    }
+
+    /// Looks up an internal read-only pipeline attribute by exact key.
+    #[inline]
+    pub fn attr(&self, key: &str) -> Option<&str> {
+        let attrs = self.attrs.as_deref()?;
+        attrs
+            .binary_search_by(|(k, _)| k.as_ref().cmp(key))
+            .ok()
+            .map(|idx| attrs[idx].1.as_ref())
+    }
+
+    /// Stable 64-bit hash of `self.attrs` (`0` when absent or empty).
+    #[inline]
+    pub fn attrs_hash(&self) -> u64 {
+        let Some(attrs) = self.attrs.as_deref() else {
+            return 0;
+        };
+        if attrs.is_empty() {
+            return 0;
+        }
+        let mut h = NodeKey::ROOT_SEED.derive(0x4E41_5454_5253_3031); // "NATTRS01"
+        for (k, v) in attrs {
+            h = h.derive_bytes(k.as_bytes()).derive_bytes(b"=").derive_bytes(v.as_bytes());
+        }
+        h.0.max(1)
+    }
+
+    /// Returns a copy with updated `attrs`.
+    #[inline]
+    pub fn with_attrs(mut self, attrs: Option<NodeAttrs>) -> Self {
+        self.attrs = attrs;
+        self
     }
 
     /// Computes a compact `BlobFingerprint` directly from `NodeMeta`'s single source of truth.
@@ -407,7 +477,11 @@ mod tests {
                 ..Timestamps::default()
             },
             readonly_attr: false,
+            attrs: node_attrs_from_pairs([("cri.subkey", "0x35ef")]),
         };
+        assert_eq!(meta.attr("cri.subkey"), Some("0x35ef"));
+        assert_eq!(meta.attr("missing"), None);
+        assert_ne!(meta.attrs_hash(), 0);
         assert_eq!(meta.blob_size(), Some(1024));
         let ft = ts.to_windows_filetime();
         assert_eq!(

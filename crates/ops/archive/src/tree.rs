@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use anymount_core::{Timestamps, VfsError, VfsPath, VfsPathRef, VfsResult};
+use anymount_core::{NodeAttrs, Timestamps, VfsError, VfsPath, VfsPathRef, VfsResult};
 
 /// Policy for handling duplicate normalized paths inside an archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -53,6 +53,8 @@ pub struct ArchiveEntryMeta {
     pub path: VfsPath,
     pub size: u64,
     pub timestamps: Timestamps,
+    /// Optional internal read-only pipeline attributes (e.g. `cri.subkey`, `video.fps`).
+    pub attrs: Option<NodeAttrs>,
 }
 
 /// Lazily populated lowercase path index for `CaseInsensitive` lookups.
@@ -208,6 +210,18 @@ impl ArchiveTreeBuilder {
         size: u64,
         timestamps: Timestamps,
     ) -> VfsResult<Option<VfsPath>> {
+        self.insert_file_with_attrs(raw_name, entry_id, size, timestamps, None)
+    }
+
+    /// Inserts a file entry with optional internal read-only [`NodeAttrs`].
+    pub fn insert_file_with_attrs(
+        &mut self,
+        raw_name: &str,
+        entry_id: usize,
+        size: u64,
+        timestamps: Timestamps,
+        attrs: Option<NodeAttrs>,
+    ) -> VfsResult<Option<VfsPath>> {
         let clean_path = Self::parse_safe_path(raw_name)?;
         if clean_path.is_root() {
             return Ok(None);
@@ -243,6 +257,7 @@ impl ArchiveTreeBuilder {
                 path: clean_path.clone(),
                 size,
                 timestamps,
+                attrs,
             },
         );
         Ok(Some(clean_path))

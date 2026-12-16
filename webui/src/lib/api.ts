@@ -61,6 +61,15 @@ export interface ArchiveFormatInfo {
   params?: ParamDescriptor[];
 }
 
+export interface WasmPluginInfo {
+  id: string;
+  name: string;
+  description?: string;
+  input_exts: string[];
+  output_ext: string;
+  params?: ParamDescriptor[];
+}
+
 export interface ScriptPresetDto {
   id: string;
   name: string;
@@ -82,6 +91,7 @@ export interface SchemaResponse {
   platform: "windows" | "linux" | "macos" | "other";
   features: string[];
   archive_formats: ArchiveFormatInfo[];
+  wasm_plugins?: WasmPluginInfo[];
   nodes: NodeDescriptor[];
   sinks: SinkDescriptor[];
 }

@@ -367,12 +367,29 @@ pub struct ArchiveFormatInfo {
     pub params: Vec<ParamDescriptor>,
 }
 
+/// Metadata for one discovered external WASM plugin exposed by the `"wasm"` node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmPluginInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_exts: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_ext: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ParamDescriptor>,
+}
+
 /// Complete schema snapshot of a [`crate::GraphRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistrySchema {
     pub nodes: Vec<NodeDescriptor>,
     pub sinks: Vec<SinkDescriptor>,
     pub archive_formats: Vec<ArchiveFormatInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wasm_plugins: Vec<WasmPluginInfo>,
 }
 
 // ---------------------------------------------------------------------------

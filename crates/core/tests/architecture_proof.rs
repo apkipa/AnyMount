@@ -349,6 +349,7 @@ impl MutableBlobHandle for MockMutableHandle {
             }),
             timestamps: Timestamps::default(),
             readonly_attr: false,
+            attrs: None,
         }))
     }
 

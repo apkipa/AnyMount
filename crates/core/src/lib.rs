@@ -21,8 +21,8 @@ pub use blob::{
 pub use error::{VfsError, VfsErrorKind, VfsResult};
 pub use kernel::{InPlaceKernel, KERNEL_L1_TILE_BYTES, KernelChain, XorRepeatingKeyKernel};
 pub use meta::{
-    BlobFingerprint, BlobMeta, Capabilities, CaseSemantics, Mutability, NodeKey, NodeKind,
-    NodeMeta, Timestamp, Timestamps, VolumeSpace,
+    BlobFingerprint, BlobMeta, Capabilities, CaseSemantics, Mutability, NodeAttrs, NodeKey,
+    NodeKind, NodeMeta, Timestamp, Timestamps, VolumeSpace, node_attrs_from_pairs,
 };
 pub use node::{
     BasicAttrPatch, CreateDisposition, DeleteKind, FsNode, MutableBlobHandle, WriteOffset,

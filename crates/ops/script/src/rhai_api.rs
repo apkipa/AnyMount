@@ -9,7 +9,7 @@ use anymount_archive::{
 use anymount_core::{InPlaceKernel, IoCtx, XorRepeatingKeyKernel};
 use path_charset::{Charset, CharsetDetector, CrossEntropyDetector};
 use parking_lot::Mutex;
-use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult};
+use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, Map};
 
 use crate::MAX_COLD_READ_BYTES;
 use crate::plan::{PlanKind, ScriptPlanSpec, TocCollector};
@@ -480,7 +480,12 @@ pub(crate) fn build_runtime_engine(
 
     // ---- Entry emission functions (QuickBMS `log` / `clog` / `append` equivalents) ----
     reg_emit!(engine, collector, "emit", |c, path: &str, plan: ScriptPlanSpec| {
-        c.lock().emit_file(path, plan.kind)
+        c.lock().emit_file(path, plan.kind, None)
+    });
+    reg_emit!(engine, collector, "emit", |c, path: &str, plan: ScriptPlanSpec, attrs: Map| {
+        let mut guard = c.lock();
+        let attrs = guard.intern_attrs(&attrs);
+        guard.emit_file(path, plan.kind, attrs)
     });
     reg_emit!(engine, collector, "emit_dir", |c, path: &str| {
         c.lock().emit_dir(path)
@@ -491,7 +496,17 @@ pub(crate) fn build_runtime_engine(
             offset: check_non_neg_u64(offset, "offset")?,
             len: check_non_neg_u64(len, "len")?,
         };
-        c.lock().emit_file(path, kind)
+        c.lock().emit_file(path, kind, None)
+    });
+    reg_emit!(engine, collector, "emit_slice", |c, path: &str, offset: i64, len: i64, attrs: Map| {
+        let kind = PlanKind::Slice {
+            source: None,
+            offset: check_non_neg_u64(offset, "offset")?,
+            len: check_non_neg_u64(len, "len")?,
+        };
+        let mut guard = c.lock();
+        let attrs = guard.intern_attrs(&attrs);
+        guard.emit_file(path, kind, attrs)
     });
     reg_emit!(engine, collector, "emit_xor_slice", |c, path: &str, offset: i64, len: i64, key_hex: &str| {
         let kind = PlanKind::Xor {
@@ -502,23 +517,23 @@ pub(crate) fn build_runtime_engine(
             }),
             key: Arc::from(decode_hex_key(key_hex)?),
         };
-        c.lock().emit_file(path, kind)
+        c.lock().emit_file(path, kind, None)
     });
     reg_emit!(engine, collector, "emit_deflate", |c, path: &str, off: i64, z: i64, s: i64| {
         let kind = PlanKind::flate_slice(FlateKind::RawDeflate, off, z, s)?;
-        c.lock().emit_file(path, kind)
+        c.lock().emit_file(path, kind, None)
     });
     reg_emit!(engine, collector, "emit_zlib", |c, path: &str, off: i64, z: i64, s: i64| {
         let kind = PlanKind::flate_slice(FlateKind::Zlib, off, z, s)?;
-        c.lock().emit_file(path, kind)
+        c.lock().emit_file(path, kind, None)
     });
     reg_emit!(engine, collector, "emit_memory", |c, path: &str, blob: Blob| {
         c.lock()
-            .emit_file(path, PlanKind::Memory(anymount_core::Bytes::from(blob)))
+            .emit_file(path, PlanKind::Memory(anymount_core::Bytes::from(blob)), None)
     });
     reg_emit!(engine, collector, "emit_extents", |c, path: &str, items: Array| {
         let kind = PlanKind::from_extents_array(items, "emit_extents")?;
-        c.lock().emit_file(path, kind)
+        c.lock().emit_file(path, kind, None)
     });
 
     engine

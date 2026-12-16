@@ -368,6 +368,7 @@ impl LocalSource {
                     kind,
                     timestamps: entry.timestamps,
                     readonly_attr: entry.readonly_attr,
+                    attrs: None,
                 });
             }
             Ok(out)
@@ -587,6 +588,7 @@ fn nt_query_node_meta(
             changed: Timestamp::from_windows_filetime_i64(basic.ChangeTime),
         },
         readonly_attr: (basic.FileAttributes & NT_ATTR_READONLY) != 0,
+        attrs: None,
     })
 }
 

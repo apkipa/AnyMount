@@ -242,6 +242,7 @@ fn block_cache_detaches_shared_parent_slices_and_shrinks_oversized_tails_while_k
                 }),
                 timestamps: Timestamps::default(),
                 readonly_attr: true,
+                attrs: None,
             }))
         }
         fn list(

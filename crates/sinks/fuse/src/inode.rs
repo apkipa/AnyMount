@@ -281,6 +281,7 @@ mod tests {
             kind: NodeKind::Tree,
             timestamps: Timestamps::default(),
             readonly_attr: false,
+            attrs: None,
         }
     }
 
@@ -294,6 +295,7 @@ mod tests {
             }),
             timestamps: Timestamps::default(),
             readonly_attr: false,
+            attrs: None,
         }
     }
 

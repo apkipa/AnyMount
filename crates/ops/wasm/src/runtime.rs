@@ -16,14 +16,16 @@
 //! - Affinity-pooled warm instances reuse per-file decoder state (e.g. HCA IMDCT overlap) across
 //!   sequential reads while staying strictly bounded in memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anymount_core::{
-    BlobExecutor, BlobFingerprint, BlobPlan, Bytes, FsNode, IoCtx, NodeKey, VfsError,
+    BlobExecutor, BlobFingerprint, BlobPlan, Bytes, FsNode, IoCtx, NodeAttrs, NodeKey, VfsError,
     VfsErrorKind, VfsPath, VfsPathRef, VfsResult,
 };
+use parking_lot::RwLock;
 
 #[cfg(not(any(feature = "backend-wasmtime", feature = "backend-wasmi")))]
 compile_error!(
@@ -45,11 +47,17 @@ pub const ACTIVE_WASM_BACKEND: &str = "wasmtime";
 pub const ACTIVE_WASM_BACKEND: &str = "wasmi";
 
 pub const SUPPORTED_ABI_VERSION: i32 = 1;
+/// Name of the mandatory WASM Custom Section carrying plugin JSON metadata.
+pub const WASM_DESCRIPTOR_SECTION: &str = "anymount.descriptor";
 pub(crate) const MAX_GUEST_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_POOL_INSTANCES: usize = 8;
 pub(crate) const MAX_PROBE_META_BYTES: usize = 4096;
 pub(crate) const MAX_PROBE_SIBLINGS: usize = 32;
 pub(crate) const MAX_SIBLING_READ_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_KV_ENTRIES: usize = 1024;
+pub(crate) const MAX_KV_KEY_BYTES: usize = 128;
+pub(crate) const MAX_KV_VAL_BYTES: usize = 4096;
 pub(crate) const DOMAIN_WASM_MODULE: u64 = 0x5741_534D_4D4F_4421; // "WASMMOD!"
 pub(crate) const DOMAIN_WASM_SIBLINGS: u64 = 0x5741_534D_5349_4253; // "WASMSIBS"
 pub(crate) const DOMAIN_WASM_STATE: u64 = 0x5741_534D_5354_4154; // "WASMSTAT"
@@ -82,18 +90,106 @@ pub(crate) fn wasm_io_err(msg: impl Into<Box<str>>) -> VfsError {
     VfsError::new(VfsErrorKind::Io, msg)
 }
 
-/// Self-describing metadata exported by a `.wasm` plugin via `anymount_describe`.
+/// Enumerated option declared by a WASM plugin parameter.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct WasmParamOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// Scalar default value for a WASM plugin parameter.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(untagged)]
+pub enum WasmParamDefault {
+    Bool(bool),
+    Int(i64),
+    String(String),
+}
+
+/// Parameter value type declared in a plugin's `anymount.descriptor` custom section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WasmParamKind {
+    String,
+    Integer,
+    Boolean,
+    Enum,
+    StringList,
+}
+
+/// Self-describing configuration parameter declared by a `.wasm` plugin.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct WasmParamSpec {
+    pub key: String,
+    pub label: String,
+    pub kind: WasmParamKind,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub advanced: bool,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub default: Option<WasmParamDefault>,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub options: Vec<WasmParamOption>,
+}
+
+#[cfg(feature = "graph")]
+impl WasmParamSpec {
+    pub fn to_param_descriptor(&self) -> anymount_graph::ParamDescriptor {
+        let kind = match self.kind {
+            WasmParamKind::String => anymount_graph::ParamKind::String,
+            WasmParamKind::Integer => anymount_graph::ParamKind::Integer,
+            WasmParamKind::Boolean => anymount_graph::ParamKind::Boolean,
+            WasmParamKind::Enum => anymount_graph::ParamKind::Enum,
+            WasmParamKind::StringList => anymount_graph::ParamKind::StringList,
+        };
+        let default = self.default.as_ref().map(|d| match d {
+            WasmParamDefault::Bool(b) => anymount_graph::ParamDefault::Bool(*b),
+            WasmParamDefault::Int(n) => anymount_graph::ParamDefault::Int(*n),
+            WasmParamDefault::String(s) => anymount_graph::ParamDefault::String(s.clone()),
+        });
+        anymount_graph::ParamDescriptor {
+            key: self.key.clone(),
+            label: self.label.clone(),
+            kind,
+            required: self.required,
+            advanced: self.advanced,
+            secret: self.secret,
+            default,
+            placeholder: self.placeholder.clone(),
+            description: self.description.clone(),
+            options: self
+                .options
+                .iter()
+                .map(|o| anymount_graph::ParamOption::new(o.value.clone(), o.label.clone()))
+                .collect(),
+        }
+    }
+}
+
+/// Self-describing metadata parsed directly from the `"anymount.descriptor"` WASM Custom Section
+/// without JIT-compiling or instantiating the module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmPluginDescriptor {
+    pub abi_version: i32,
     pub id: String,
     pub name: String,
     pub description: String,
     pub input_exts: Vec<String>,
     pub output_ext: String,
+    pub params: Vec<WasmParamSpec>,
 }
 
 #[derive(serde::Deserialize)]
 struct RawDescriptor {
+    #[serde(default)]
+    abi_version: i32,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -104,25 +200,89 @@ struct RawDescriptor {
     input_exts: Vec<String>,
     #[serde(default)]
     output_ext: String,
+    #[serde(default)]
+    params: Vec<WasmParamSpec>,
 }
 
-pub(crate) fn fallback_descriptor(fallback_id: &str) -> WasmPluginDescriptor {
-    WasmPluginDescriptor {
-        id: fallback_id.to_string(),
-        name: fallback_id.to_string(),
-        description: String::new(),
-        input_exts: Vec::new(),
-        output_ext: String::new(),
+fn read_uleb128(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        let Some(&b) = bytes.get(*pos) else {
+            return Err("unexpected EOF while reading WASM LEB128".to_string());
+        };
+        *pos += 1;
+        result |= ((b & 0x7F) as u32) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
     }
+    Err("invalid WASM LEB128 integer".to_string())
 }
 
-pub(crate) fn parse_descriptor(
+/// Parses the mandatory `"anymount.descriptor"` WASM Custom Section in O(sections) without
+/// compiling or instantiating the module.
+pub fn parse_custom_section_descriptor(
+    fallback_id: &str,
+    wasm_bytes: &[u8],
+) -> Result<WasmPluginDescriptor, String> {
+    if wasm_bytes.len() < 8 || &wasm_bytes[..8] != b"\0asm\x01\x00\x00\x00" {
+        return Err("invalid WASM binary header (expected \\0asm v1)".to_string());
+    }
+    let mut pos = 8usize;
+    while pos < wasm_bytes.len() {
+        let section_id = wasm_bytes[pos];
+        pos += 1;
+        let section_len = read_uleb128(wasm_bytes, &mut pos)? as usize;
+        let section_end = pos
+            .checked_add(section_len)
+            .ok_or_else(|| "WASM section length overflow".to_string())?;
+        if section_end > wasm_bytes.len() {
+            return Err("truncated WASM section".to_string());
+        }
+        if section_id == 0 {
+            let mut inner = pos;
+            let name_len = read_uleb128(wasm_bytes, &mut inner)? as usize;
+            let name_end = inner
+                .checked_add(name_len)
+                .ok_or_else(|| "WASM custom section name overflow".to_string())?;
+            if name_end > section_end {
+                return Err("truncated WASM custom section name".to_string());
+            }
+            if let Ok(name) = std::str::from_utf8(&wasm_bytes[inner..name_end])
+                && name == WASM_DESCRIPTOR_SECTION
+            {
+                let payload = &wasm_bytes[name_end..section_end];
+                if payload.len() > MAX_DESCRIPTOR_BYTES {
+                    return Err(format!(
+                        "WASM custom section '{WASM_DESCRIPTOR_SECTION}' exceeds {MAX_DESCRIPTOR_BYTES} bytes"
+                    ));
+                }
+                return parse_descriptor_json(fallback_id, payload);
+            }
+        }
+        pos = section_end;
+    }
+    Err(format!(
+        "WASM plugin missing required custom section '{WASM_DESCRIPTOR_SECTION}'"
+    ))
+}
+
+fn parse_descriptor_json(
     fallback_id: &str,
     raw: &[u8],
 ) -> Result<WasmPluginDescriptor, String> {
     let parsed: RawDescriptor = serde_json::from_slice(raw)
-        .map_err(|e| format!("invalid JSON from anymount_describe: {e}"))?;
+        .map_err(|e| format!("invalid JSON in '{WASM_DESCRIPTOR_SECTION}': {e}"))?;
+    if parsed.abi_version != SUPPORTED_ABI_VERSION {
+        return Err(format!(
+            "unsupported WASM plugin ABI version {} in '{WASM_DESCRIPTOR_SECTION}' (expected {SUPPORTED_ABI_VERSION})",
+            parsed.abi_version
+        ));
+    }
     Ok(WasmPluginDescriptor {
+        abi_version: parsed.abi_version,
         id: if parsed.id.is_empty() {
             fallback_id.to_string()
         } else {
@@ -140,7 +300,80 @@ pub(crate) fn parse_descriptor(
             .filter(|s| !s.is_empty())
             .collect(),
         output_ext: parsed.output_ext,
+        params: parsed.params,
     })
+}
+
+#[derive(Clone)]
+struct KvEntry {
+    version: u64,
+    value: Vec<u8>,
+}
+
+/// Plugin-scoped bounded concurrent opaque KV cache shared across all pooled WASM instances.
+///
+/// The host treats keys and values purely as bounded opaque byte slices and never interprets
+/// plugin-specific semantics.
+#[derive(Default)]
+pub(crate) struct PluginKvCache {
+    next_ver: AtomicU64,
+    entries: RwLock<HashMap<Vec<u8>, KvEntry>>,
+}
+
+impl PluginKvCache {
+    pub fn new() -> Self {
+        Self {
+            next_ver: AtomicU64::new(1),
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn get(&self, key: &[u8]) -> Option<(u64, Vec<u8>)> {
+        if key.is_empty() || key.len() > MAX_KV_KEY_BYTES {
+            return None;
+        }
+        let guard = self.entries.read();
+        guard.get(key).map(|e| (e.version, e.value.clone()))
+    }
+
+    /// Compare-and-swap (or unconditional upsert when `expected_ver < 0`).
+    ///
+    /// - `expected_ver < 0`: unconditional upsert.
+    /// - `expected_ver == 0`: insert only if absent.
+    /// - `expected_ver > 0`: update only if existing version equals `expected_ver`.
+    ///
+    /// Returns the new positive version on success, `0` on CAS mismatch, or `< 0` on invalid args.
+    pub fn cas(&self, key: &[u8], expected_ver: i64, value: &[u8]) -> i64 {
+        if key.is_empty() || key.len() > MAX_KV_KEY_BYTES || value.len() > MAX_KV_VAL_BYTES {
+            return -2;
+        }
+        let mut guard = self.entries.write();
+        if expected_ver >= 0 {
+            let cur_ver = guard.get(key).map(|e| e.version).unwrap_or(0);
+            if cur_ver != expected_ver as u64 {
+                return 0;
+            }
+        }
+        if !guard.contains_key(key) && guard.len() >= MAX_KV_ENTRIES {
+            // Evict the oldest-version entry to keep memory strictly bounded.
+            if let Some(oldest_k) = guard
+                .iter()
+                .min_by_key(|(_, e)| e.version)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_k);
+            }
+        }
+        let new_ver = self.next_ver.fetch_add(1, Ordering::Relaxed).max(1);
+        guard.insert(
+            key.to_vec(),
+            KvEntry {
+                version: new_ver,
+                value: value.to_vec(),
+            },
+        );
+        new_ver as i64
+    }
 }
 
 pub(crate) fn compute_module_hash(wasm_bytes: &[u8]) -> u64 {
@@ -244,6 +477,8 @@ pub(crate) struct HostCallState {
     sibling_cache: BTreeMap<String, CachedSiblingEntry>,
     pub sibling_deps: Vec<WasmSiblingDep>,
     pub params: BTreeMap<String, String>,
+    pub attrs: Option<NodeAttrs>,
+    pub kv: Option<Arc<PluginKvCache>>,
     pub ctx: IoCtx,
     pub cancelled: bool,
     pub timed_out: bool,
@@ -259,9 +494,19 @@ impl HostCallState {
         self.sibling_cache.clear();
         self.sibling_deps.clear();
         self.params.clear();
+        self.attrs = None;
+        self.kv = None;
         self.ctx = IoCtx::default();
         self.cancelled = false;
         self.timed_out = false;
+    }
+
+    pub fn get_attr(&self, key: &str) -> Option<&str> {
+        let attrs = self.attrs.as_deref()?;
+        attrs
+            .binary_search_by(|(k, _)| k.as_ref().cmp(key))
+            .ok()
+            .map(|idx| attrs[idx].1.as_ref())
     }
 
     pub fn open_or_get_sibling(&mut self, raw_name: &str) -> Option<(u64, BlobPlan)> {

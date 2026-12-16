@@ -1174,6 +1174,19 @@ fn print_schema_overview(factories: &GraphRegistry) {
         }
     }
 
+    if !schema.wasm_plugins.is_empty() {
+        println!("\n=== WASM Plugins ({}) ===", schema.wasm_plugins.len());
+        for p in &schema.wasm_plugins {
+            println!(
+                "  {:<16} {:<22} {} -> {}",
+                p.id,
+                p.name,
+                p.input_exts.join(", "),
+                p.output_ext
+            );
+        }
+    }
+
     println!("\nRun `anymount schema <kind>` for detailed parameter docs.");
 }
 
@@ -1210,6 +1223,27 @@ fn print_kind_schema(factories: &GraphRegistry, kind: &str) -> Result<(), String
                             choices,
                             p.description.as_deref().unwrap_or("")
                         );
+                    }
+                }
+            }
+        }
+        if kind == "wasm" {
+            let plugins = factories.wasm_plugins();
+            if !plugins.is_empty() {
+                println!("\n=== WASM Plugins & Plugin Options ([nodes.<id>.params]) ===");
+                for plug in plugins {
+                    println!(
+                        "  plugin={} ({}) [{} -> {}]",
+                        plug.id,
+                        plug.name,
+                        plug.input_exts.join(", "),
+                        plug.output_ext
+                    );
+                    if !plug.description.is_empty() {
+                        println!("    {}", plug.description);
+                    }
+                    if !plug.params.is_empty() {
+                        print_param_table(&plug.params);
                     }
                 }
             }

@@ -7,15 +7,15 @@ use std::sync::Arc;
 use anymount_core::{PathMatcherSpec, PathRule, StringOrVec};
 use anymount_graph::{
     GraphError, GraphRegistry, NodeCategory, NodeDescriptor, NodeMetric, NodeMetrics, NodeWiring,
-    ParamDescriptor, ParamOption, PortModel, hit_rate_percent, scope_tag_for,
+    ParamDescriptor, ParamOption, PortModel, WasmPluginInfo, hit_rate_percent, scope_tag_for,
 };
 use serde::Deserialize;
 
 use crate::node::{
     OutputNaming, WasmNode, WasmNodeOptions, WasmPolicy, WasmPolicyPatch, WasmProbePool,
 };
-use crate::plugin::{WasmPluginRegistry, load_key_file, load_wasm_file, resolve_home_relative_path};
-use crate::runtime::WasmModule;
+use crate::plugin::{WasmPluginRegistry, load_wasm_file, resolve_home_relative_path};
+use crate::runtime::{WasmModule, WasmParamKind, WasmPluginDescriptor};
 
 impl NodeMetrics for WasmProbePool {
     fn snapshot_metrics(&self) -> Vec<NodeMetric> {
@@ -73,12 +73,6 @@ struct WasmRuleParams {
     #[serde(default)]
     output_ext: Option<String>,
     #[serde(default)]
-    key: Option<String>,
-    #[serde(default)]
-    keys: Option<Vec<String>>,
-    #[serde(default)]
-    key_file: Option<String>,
-    #[serde(default)]
     params: BTreeMap<String, anymount_graph::toml::Value>,
 }
 
@@ -102,12 +96,6 @@ struct WasmNodeParams {
     keep_original: bool,
     #[serde(default)]
     match_case: bool,
-    #[serde(default)]
-    key: Option<String>,
-    #[serde(default)]
-    keys: Vec<String>,
-    #[serde(default)]
-    key_file: Option<String>,
     #[serde(default)]
     params: BTreeMap<String, anymount_graph::toml::Value>,
     #[serde(default)]
@@ -151,7 +139,10 @@ fn resolve_plugin(
             };
             GraphError::invalid_param(id, detail)
         })?;
-        return Ok(Some(Arc::clone(&entry.module)));
+        let module = entry
+            .get_or_compile()
+            .map_err(|e| GraphError::invalid_param(id, e))?;
+        return Ok(Some(module));
     }
     if let Some(pf) = plugin_file {
         let resolved = resolve_home_relative_path(pf.trim(), home_dir);
@@ -166,48 +157,66 @@ fn resolve_plugin(
     Ok(None)
 }
 
-fn build_params_map(
-    id: &str,
+fn validate_plugin_params(
+    node_id: &str,
+    scope: &str,
+    desc: Option<&WasmPluginDescriptor>,
     raw_params: &BTreeMap<String, anymount_graph::toml::Value>,
-    key: Option<&str>,
-    keys: &[String],
-    key_file: Option<&str>,
-    home_dir: Option<&Path>,
 ) -> Result<BTreeMap<String, String>, GraphError> {
-    let mut map: BTreeMap<String, String> = raw_params
+    if let Some(desc) = desc
+        && !desc.params.is_empty()
+    {
+        for (k, v) in raw_params {
+            let Some(spec) = desc.params.iter().find(|s| s.key == *k) else {
+                let valid: Vec<&str> = desc.params.iter().map(|s| s.key.as_str()).collect();
+                return Err(GraphError::invalid_param(
+                    node_id,
+                    format!(
+                        "{scope}: unknown parameter '{k}' for WASM plugin '{}' (expected one of: {})",
+                        desc.id,
+                        valid.join(", ")
+                    ),
+                ));
+            };
+            match spec.kind {
+                WasmParamKind::Boolean => {
+                    if !matches!(v, anymount_graph::toml::Value::Boolean(_)) {
+                        return Err(GraphError::invalid_param(
+                            node_id,
+                            format!("{scope}.params.{k}: expected boolean"),
+                        ));
+                    }
+                }
+                WasmParamKind::Integer => {
+                    if !matches!(v, anymount_graph::toml::Value::Integer(_)) {
+                        return Err(GraphError::invalid_param(
+                            node_id,
+                            format!("{scope}.params.{k}: expected integer"),
+                        ));
+                    }
+                }
+                WasmParamKind::Enum => {
+                    let s = toml_value_to_param_string(v);
+                    if !spec.options.is_empty() && !spec.options.iter().any(|o| o.value == s) {
+                        let choices: Vec<&str> =
+                            spec.options.iter().map(|o| o.value.as_str()).collect();
+                        return Err(GraphError::invalid_param(
+                            node_id,
+                            format!(
+                                "{scope}.params.{k}: invalid value '{s}' (expected one of: {})",
+                                choices.join(", ")
+                            ),
+                        ));
+                    }
+                }
+                WasmParamKind::String | WasmParamKind::StringList => {}
+            }
+        }
+    }
+    Ok(raw_params
         .iter()
         .map(|(k, v)| (k.clone(), toml_value_to_param_string(v)))
-        .collect();
-    if let Some(k) = key
-        && !k.trim().is_empty()
-    {
-        map.insert("key".to_string(), k.trim().to_string());
-    }
-    let mut key_lines: Vec<String> = Vec::new();
-    if let Some(existing) = map.get("keys")
-        && !existing.trim().is_empty()
-    {
-        key_lines.push(existing.clone());
-    }
-    for k in keys {
-        if !k.trim().is_empty() {
-            key_lines.push(k.trim().to_string());
-        }
-    }
-    if let Some(kf) = key_file
-        && !kf.trim().is_empty()
-    {
-        let resolved = resolve_home_relative_path(kf.trim(), home_dir);
-        let (content, _hash) =
-            load_key_file(&resolved).map_err(|e| GraphError::invalid_param(id, e))?;
-        if !content.trim().is_empty() {
-            key_lines.push(content);
-        }
-    }
-    if !key_lines.is_empty() {
-        map.insert("keys".to_string(), key_lines.join("\n"));
-    }
-    Ok(map)
+        .collect())
 }
 
 /// Registers the `"wasm"` operator with an empty plugin registry (supports `plugin_file`
@@ -222,25 +231,32 @@ pub fn register_with_plugins_and_home(
     plugins: Arc<WasmPluginRegistry>,
     home_dir: Option<PathBuf>,
 ) {
-    let plugin_options: Vec<ParamOption> = plugins
-        .list()
-        .into_iter()
-        .map(|entry| {
-            let d = entry.descriptor();
-            let ext_hint = if !d.input_exts.is_empty() && !d.output_ext.is_empty() {
-                format!(" ({} -> {})", d.input_exts.join(", "), d.output_ext)
-            } else {
-                String::new()
-            };
-            ParamOption::new(
-                &entry.id,
-                format!("{} [{}{}]", d.name, entry.origin.as_str(), ext_hint),
-            )
-        })
-        .collect();
+    let mut plugin_options: Vec<ParamOption> = Vec::new();
+    let mut plugin_infos: Vec<WasmPluginInfo> = Vec::new();
+    for entry in plugins.list() {
+        let d = entry.descriptor();
+        let ext_hint = if !d.input_exts.is_empty() && !d.output_ext.is_empty() {
+            format!(" ({} -> {})", d.input_exts.join(", "), d.output_ext)
+        } else {
+            String::new()
+        };
+        plugin_options.push(ParamOption::new(
+            &entry.id,
+            format!("{} [{}{}]", d.name, entry.origin.as_str(), ext_hint),
+        ));
+        plugin_infos.push(WasmPluginInfo {
+            id: entry.id.clone(),
+            name: d.name.clone(),
+            description: d.description.clone(),
+            input_exts: d.input_exts.clone(),
+            output_ext: d.output_ext.clone(),
+            params: d.params.iter().map(|p| p.to_param_descriptor()).collect(),
+        });
+    }
 
     let plugins_for_parse = Arc::clone(&plugins);
     registry
+        .register_wasm_plugins(plugin_infos)
         .register_parsed_node(
             "wasm",
             move |id, p: WasmNodeParams| {
@@ -257,13 +273,11 @@ pub fn register_with_plugins_and_home(
                         "wasm requires 'plugin', 'plugin_file', or at least one rule in [[nodes.<id>.rules]]",
                     ));
                 }
-                let base_params = build_params_map(
+                let base_params = validate_plugin_params(
                     id,
+                    "node",
+                    base_plugin.as_deref().map(WasmModule::descriptor),
                     &p.params,
-                    p.key.as_deref(),
-                    &p.keys,
-                    p.key_file.as_deref(),
-                    home_dir.as_deref(),
                 )?;
                 let base_policy = WasmPolicy::new(
                     p.enabled,
@@ -290,13 +304,15 @@ pub fn register_with_plugins_and_home(
                         &plugins_for_parse,
                         home_dir.as_deref(),
                     )?;
-                    let r_params = build_params_map(
+                    let effective_desc = r_plugin
+                        .as_deref()
+                        .or(base_policy.plugin.as_deref())
+                        .map(WasmModule::descriptor);
+                    let r_params = validate_plugin_params(
                         id,
+                        &format!("rules[{idx}]"),
+                        effective_desc,
                         &r.params,
-                        r.key.as_deref(),
-                        r.keys.as_deref().unwrap_or(&[]),
-                        r.key_file.as_deref(),
-                        home_dir.as_deref(),
                     )?;
                     parsed_rules.push(PathRule {
                         matcher,
@@ -351,7 +367,7 @@ pub fn register_with_plugins_and_home(
                 "WASM Transcode",
                 NodeCategory::Operator,
                 PortModel::Single,
-                "Sandboxed WebAssembly File->File virtual transcoder (e.g. CRIWARE .hca -> .wav).",
+                "Sandboxed WebAssembly File->File virtual transcoder (e.g. CRIWARE .hca/.adx -> .wav).",
             )
             .params(vec![
                 ParamDescriptor::string("plugin", "WASM plugin")
@@ -373,18 +389,6 @@ pub fn register_with_plugins_and_home(
                 ),
                 ParamDescriptor::boolean("keep_original", "Keep original files alongside", false)
                     .description("Expose both the original source file and transcoded output side by side."),
-                ParamDescriptor::string("key", "Decryption key")
-                    .secret()
-                    .placeholder("0x... or ${env:HCA_KEY}")
-                    .description("Optional primary key passed to the plugin (e.g. 64-bit HCA key)."),
-                ParamDescriptor::string_list("keys", "Candidate key pool")
-                    .advanced()
-                    .placeholder("0x1234..., 0x5678...")
-                    .description("Candidate keys probed on demand by plugins supporting key testing."),
-                ParamDescriptor::string("key_file", "Key pool file")
-                    .advanced()
-                    .placeholder("keys/hca_keys.txt")
-                    .description("Newline-delimited key file anchored under <home> (also supports sidecar .hcakey)."),
                 ParamDescriptor::string_list("input_exts", "Override input extensions")
                     .advanced()
                     .placeholder(".hca"),

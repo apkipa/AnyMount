@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anymount_core::{BlobPlan, Bytes, FsNode, IoCtx, VfsError, VfsErrorKind, VfsPath, VfsResult};
+use anymount_core::{
+    BlobPlan, Bytes, FsNode, IoCtx, NodeAttrs, VfsError, VfsErrorKind, VfsPath, VfsResult,
+};
 use parking_lot::{Condvar, Mutex};
 use wasmtime::{
     Caller, Config, Engine, Instance, Linker, Memory, Module, OptLevel, Store, StoreLimits,
@@ -19,10 +21,11 @@ use wasmtime::{
 };
 
 use crate::runtime::{
-    HostCallState, MAX_GUEST_MEMORY_BYTES, MAX_POOL_INSTANCES, MAX_PROBE_META_BYTES,
-    MAX_SIBLING_READ_BYTES, ProbeOutcome, ProbeOutput, SUPPORTED_ABI_VERSION, WasmPluginDescriptor,
-    WasmSandboxLimits, WasmSiblingDep, compute_module_hash, compute_probe_state_hash,
-    compute_sibling_deps_tag, fallback_descriptor, parse_descriptor, read_plan_sync, wasm_io_err,
+    HostCallState, MAX_GUEST_MEMORY_BYTES, MAX_KV_KEY_BYTES, MAX_KV_VAL_BYTES, MAX_POOL_INSTANCES,
+    MAX_PROBE_META_BYTES, MAX_SIBLING_READ_BYTES, PluginKvCache, ProbeOutcome, ProbeOutput,
+    SUPPORTED_ABI_VERSION, WasmPluginDescriptor, WasmSandboxLimits, WasmSiblingDep,
+    compute_module_hash, compute_probe_state_hash, compute_sibling_deps_tag,
+    parse_custom_section_descriptor, read_plan_sync, wasm_io_err,
 };
 
 const EPOCH_TICK_MS: u64 = 25;
@@ -142,17 +145,30 @@ impl SharedEngine {
     }
 }
 
-fn read_guest_str(
+fn read_guest_bytes(
     caller: &mut Caller<'_, WasmtimeHostState>,
     ptr: i32,
     len: i32,
-) -> Option<String> {
-    if ptr <= 0 || !(0..=16 * 1024).contains(&len) {
+    max_len: usize,
+) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if ptr <= 0 || len < 0 || (len as usize) > max_len {
         return None;
     }
     let mem = caller.get_export("memory")?.into_memory()?;
     let mut buf = vec![0u8; len as usize];
     mem.read(&*caller, ptr as usize, &mut buf).ok()?;
+    Some(buf)
+}
+
+fn read_guest_str(
+    caller: &mut Caller<'_, WasmtimeHostState>,
+    ptr: i32,
+    len: i32,
+) -> Option<String> {
+    let buf = read_guest_bytes(caller, ptr, len, 16 * 1024)?;
     String::from_utf8(buf).ok()
 }
 
@@ -317,6 +333,103 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmtimeHostState>, String> {
         )
         .map_err(|e| format!("link get_param: {e}"))?;
 
+    linker
+        .func_wrap(
+            "anymount",
+            "get_attr",
+            |mut caller: Caller<'_, WasmtimeHostState>,
+             key_ptr: i32,
+             key_len: i32,
+             dst_ptr: i32,
+             dst_cap: i32|
+             -> i32 {
+                let Some(key) = read_guest_str(&mut caller, key_ptr, key_len) else {
+                    return -1;
+                };
+                let Some(val) = caller.data().call.get_attr(&key).map(str::to_owned) else {
+                    return -1;
+                };
+                let bytes = val.as_bytes();
+                if dst_ptr > 0 && dst_cap > 0 {
+                    let n = bytes.len().min(dst_cap as usize);
+                    if !write_guest_bytes(&mut caller, dst_ptr, &bytes[..n]) {
+                        return -3;
+                    }
+                }
+                bytes.len() as i32
+            },
+        )
+        .map_err(|e| format!("link get_attr: {e}"))?;
+
+    linker
+        .func_wrap(
+            "anymount",
+            "kv_get",
+            |mut caller: Caller<'_, WasmtimeHostState>,
+             key_ptr: i32,
+             key_len: i32,
+             dst_ptr: i32,
+             dst_cap: i32,
+             ver_out_ptr: i32|
+             -> i32 {
+                let Some(key) = read_guest_bytes(&mut caller, key_ptr, key_len, MAX_KV_KEY_BYTES)
+                else {
+                    return -2;
+                };
+                let Some(kv) = caller.data().call.kv.clone() else {
+                    return -1;
+                };
+                match kv.get(&key) {
+                    None => {
+                        if ver_out_ptr > 0 && !write_guest_bytes(&mut caller, ver_out_ptr, &0u64.to_le_bytes()) {
+                            return -3;
+                        }
+                        -1
+                    }
+                    Some((ver, val)) => {
+                        if ver_out_ptr > 0 && !write_guest_bytes(&mut caller, ver_out_ptr, &ver.to_le_bytes()) {
+                            return -3;
+                        }
+                        if dst_ptr > 0 && dst_cap > 0 {
+                            let n = val.len().min(dst_cap as usize);
+                            if !write_guest_bytes(&mut caller, dst_ptr, &val[..n]) {
+                                return -3;
+                            }
+                        }
+                        val.len() as i32
+                    }
+                }
+            },
+        )
+        .map_err(|e| format!("link kv_get: {e}"))?;
+
+    linker
+        .func_wrap(
+            "anymount",
+            "kv_cas",
+            |mut caller: Caller<'_, WasmtimeHostState>,
+             key_ptr: i32,
+             key_len: i32,
+             expected_ver: i64,
+             val_ptr: i32,
+             val_len: i32|
+             -> i64 {
+                let Some(key) = read_guest_bytes(&mut caller, key_ptr, key_len, MAX_KV_KEY_BYTES)
+                else {
+                    return -2;
+                };
+                let Some(val) = read_guest_bytes(&mut caller, val_ptr, val_len, MAX_KV_VAL_BYTES)
+                else {
+                    return -2;
+                };
+                let Some(kv) = caller.data().call.kv.clone() else {
+                    return -1;
+                };
+                kv.cas(&key, expected_ver, &val)
+            },
+        )
+        .map_err(|e| format!("link kv_cas: {e}"))?;
+
     Ok(linker)
 }
 
@@ -460,6 +573,7 @@ pub struct WasmModule {
     descriptor: WasmPluginDescriptor,
     plugin_hash: u64,
     limits: WasmSandboxLimits,
+    kv: Arc<PluginKvCache>,
     pool: Mutex<Vec<PooledInstance>>,
 }
 
@@ -487,6 +601,7 @@ impl WasmModule {
         wasm_bytes: &[u8],
         limits: WasmSandboxLimits,
     ) -> Result<Arc<Self>, String> {
+        let descriptor = parse_custom_section_descriptor(fallback_id, wasm_bytes)?;
         let shared = SharedEngine::global()?;
         let module = Module::new(&shared.engine, wasm_bytes)
             .map_err(|e| format!("invalid WASM module: {e}"))?;
@@ -499,7 +614,7 @@ impl WasmModule {
             .instantiate(&mut store, &module)
             .map_err(|e| format!("failed to instantiate WASM plugin: {e}"))?;
 
-        let memory = instance
+        let _ = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| "WASM plugin missing required export 'memory'".to_string())?;
         let abi = instance
@@ -512,10 +627,10 @@ impl WasmModule {
                 "unsupported WASM plugin ABI version {abi} (expected {SUPPORTED_ABI_VERSION})"
             ));
         }
-        let alloc = instance
+        let _ = instance
             .get_typed_func::<i32, i32>(&mut store, "anymount_alloc")
             .map_err(|e| format!("WASM plugin missing 'anymount_alloc': {e}"))?;
-        let dealloc = instance
+        let _ = instance
             .get_typed_func::<(i32, i32), ()>(&mut store, "anymount_dealloc")
             .map_err(|e| format!("WASM plugin missing 'anymount_dealloc': {e}"))?;
         let _ = instance
@@ -525,38 +640,13 @@ impl WasmModule {
             .get_typed_func::<(i64, i32, i32, i32, i32), i32>(&mut store, "anymount_read_range")
             .map_err(|e| format!("WASM plugin missing 'anymount_read_range': {e}"))?;
 
-        let descriptor = if let Ok(desc_fn) =
-            instance.get_typed_func::<(i32, i32), i32>(&mut store, "anymount_describe")
-        {
-            let needed = desc_fn
-                .call(&mut store, (0, 0))
-                .map_err(|e| format!("anymount_describe(0,0) trapped: {e}"))?;
-            if needed > 0 && needed <= 64 * 1024 {
-                let ptr = alloc
-                    .call(&mut store, needed)
-                    .map_err(|e| format!("anymount_alloc for describe trapped: {e}"))?;
-                let written = desc_fn
-                    .call(&mut store, (ptr, needed))
-                    .map_err(|e| format!("anymount_describe trapped: {e}"))?;
-                let mut raw = vec![0u8; (written.min(needed)) as usize];
-                memory
-                    .read(&store, ptr as usize, &mut raw)
-                    .map_err(|e| format!("read describe bytes: {e}"))?;
-                let _ = dealloc.call(&mut store, (ptr, needed));
-                parse_descriptor(fallback_id, &raw)?
-            } else {
-                fallback_descriptor(fallback_id)
-            }
-        } else {
-            fallback_descriptor(fallback_id)
-        };
-
         Ok(Arc::new(Self {
             shared,
             module,
             descriptor,
             plugin_hash: compute_module_hash(wasm_bytes),
             limits,
+            kv: Arc::new(PluginKvCache::new()),
             pool: Mutex::new(Vec::new()),
         }))
     }
@@ -607,6 +697,7 @@ impl WasmModule {
         upstream: Arc<dyn FsNode>,
         parent_dir: VfsPath,
         params: BTreeMap<String, String>,
+        attrs: Option<NodeAttrs>,
         ctx: &IoCtx,
     ) -> VfsResult<ProbeOutcome> {
         ctx.cancel.check()?;
@@ -630,6 +721,8 @@ impl WasmModule {
             data.call.upstream = Some(upstream);
             data.call.parent_dir = Some(parent_dir);
             data.call.params = params;
+            data.call.attrs = attrs;
+            data.call.kv = Some(Arc::clone(&self.kv));
             data.call.ctx = ctx.clone();
         }
         inst.store.set_epoch_deadline(1);
@@ -713,8 +806,11 @@ impl WasmModule {
         source_plan: BlobPlan,
         source_size: u64,
         source_cookie: u64,
+        upstream: Arc<dyn FsNode>,
+        parent_dir: VfsPath,
         probe_state: &Bytes,
         params: &BTreeMap<String, String>,
+        attrs: Option<NodeAttrs>,
         offset: u64,
         dst: &mut [u8],
         ctx: &IoCtx,
@@ -748,7 +844,11 @@ impl WasmModule {
             data.call.source_plan = Some(source_plan);
             data.call.source_size = source_size;
             data.call.source_cookie = source_cookie;
+            data.call.upstream = Some(upstream);
+            data.call.parent_dir = Some(parent_dir);
             data.call.params = params.clone();
+            data.call.attrs = attrs;
+            data.call.kv = Some(Arc::clone(&self.kv));
             data.call.ctx = ctx.clone();
         }
 

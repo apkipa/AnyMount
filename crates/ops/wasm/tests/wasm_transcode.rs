@@ -6,12 +6,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anymount_core::{
-    BlobExecutor, CancelToken, FsNode, IoCtx, SinkExecModel, VfsErrorKind, VfsPath, VfsPathRef,
+    BlobExecutor, BlobPlan, CancelToken, FsNode, IoCtx, NodeMeta, SinkExecModel, VfsErrorKind,
+    VfsPath, VfsPathRef, node_attrs_from_pairs,
 };
 use anymount_graph::{GraphRegistry, LogicalGraph, StatefulRegistry};
 use anymount_op_wasm::{
     OutputNaming, WasmModule, WasmNode, WasmNodeOptions, WasmPluginEntry, WasmPluginOrigin,
-    WasmPluginRegistry, WasmPolicy, WasmProbePool, WasmSandboxLimits, load_wasm_file,
+    WasmPluginRegistry, WasmPolicy, WasmProbePool, WasmSandboxLimits, inspect_wasm_file,
+    load_wasm_file,
 };
 use anymount_source_memfs::{MemFs, MemFsState};
 use cridecoder::hca::{HcaDecoder, HcaEncoder, HcaEncoderConfig};
@@ -73,15 +75,46 @@ fn compiled_hca_wav_plugin() -> &'static (PathBuf, Arc<WasmModule>) {
 fn registry_with_hca_wav() -> GraphRegistry {
     let (wasm_path, module) = compiled_hca_wav_plugin();
     let mut plugins = WasmPluginRegistry::new();
-    plugins.insert(WasmPluginEntry {
-        id: "hca_wav".to_string(),
-        module: Arc::clone(module),
-        origin: WasmPluginOrigin::File(wasm_path.clone()),
-    });
+    plugins.insert(WasmPluginEntry::from_compiled(
+        "hca_wav",
+        Arc::clone(module),
+        WasmPluginOrigin::File(wasm_path.clone()),
+    ));
     let mut reg = GraphRegistry::new();
     anymount_source_memfs::register(&mut reg);
     anymount_op_wasm::register_with_plugins_and_home(&mut reg, plugins.into_arc(), None);
     reg
+}
+
+fn append_custom_section(wasm: &mut Vec<u8>, name: &str, payload: &[u8]) {
+    fn push_uleb(dst: &mut Vec<u8>, mut val: usize) {
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            dst.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+    let mut body = Vec::new();
+    push_uleb(&mut body, name.len());
+    body.extend_from_slice(name.as_bytes());
+    body.extend_from_slice(payload);
+    wasm.push(0x00); // custom section ID
+    push_uleb(wasm, body.len());
+    wasm.extend_from_slice(&body);
+}
+
+fn combine_cri_subkey(master_key: u64, subkey: u16) -> u64 {
+    if subkey == 0 {
+        return master_key;
+    }
+    let mult = ((subkey as u64) << 16) | ((!subkey).wrapping_add(2) as u64);
+    master_key.wrapping_mul(mult)
 }
 
 fn p(s: &str) -> VfsPathRef<'_> {
@@ -356,7 +389,12 @@ fn wasm_sandbox_enforces_execution_limit_and_cancellation() {
                 i32.const 0
             )
         )"#;
-        let wasm_bytes = wat::parse_str(loop_wat).expect("compile WAT");
+        let mut wasm_bytes = wat::parse_str(loop_wat).expect("compile WAT");
+        append_custom_section(
+            &mut wasm_bytes,
+            "anymount.descriptor",
+            br#"{"abi_version":1,"id":"inf_loop","name":"Inf Loop Test","input_exts":[".bin"],"output_ext":".out"}"#,
+        );
         let limits = WasmSandboxLimits {
             probe_timeout: Duration::from_millis(120),
             read_timeout: Duration::from_millis(120),
@@ -474,6 +512,7 @@ type = "memfs"
 type = "wasm"
 input = "mem"
 plugin_file = '{}'
+[nodes.wav.params]
 keys = [
   "0xDEADBEEFCAFEBABE",
   "0x0011223344556677",
@@ -503,5 +542,279 @@ keys = [
             .await
             .unwrap();
         assert_eq!(&got[..], &ref_wav[..], "KeyTest candidate pool must select the right key");
+    });
+}
+
+#[test]
+fn wasm_custom_section_descriptor_discovery_is_zero_jit_and_exposes_plugin_params() {
+    let (wasm_path, _) = compiled_hca_wav_plugin();
+
+    // 1. Pure custom-section inspection without compiling/executing WASM
+    let desc = inspect_wasm_file("hca_wav", wasm_path).expect("inspect custom section descriptor");
+    assert_eq!(desc.id, "hca_wav");
+    assert_eq!(desc.input_exts, vec![".hca"]);
+    assert_eq!(desc.output_ext, ".wav");
+    let param_keys: Vec<&str> = desc.params.iter().map(|p| p.key.as_str()).collect();
+    assert_eq!(
+        param_keys,
+        vec!["auto_recover", "emit_smpl", "key", "keys", "subkey"]
+    );
+
+    // 2. Lazy plugin registration exposes WasmPluginInfo in GraphRegistry::schema()
+    let mut plugins = WasmPluginRegistry::new();
+    plugins.insert(WasmPluginEntry::from_file_descriptor(
+        "hca_wav",
+        desc,
+        wasm_path.clone(),
+    ));
+    let mut reg = GraphRegistry::new();
+    anymount_source_memfs::register(&mut reg);
+    anymount_op_wasm::register_with_plugins_and_home(&mut reg, plugins.into_arc(), None);
+
+    let schema = reg.schema();
+    let info = schema
+        .wasm_plugins
+        .iter()
+        .find(|p| p.id == "hca_wav")
+        .expect("hca_wav must appear in RegistrySchema.wasm_plugins");
+    assert_eq!(info.params.len(), 5);
+
+    // 3. Invalid param type is rejected during graph validation before execution
+    let bad_toml = r#"
+[nodes.mem]
+type = "memfs"
+
+[nodes.wav]
+type = "wasm"
+input = "mem"
+plugin = "hca_wav"
+[nodes.wav.params]
+auto_recover = "not-a-boolean"
+"#;
+    let err = LogicalGraph::from_toml_str(bad_toml, &reg)
+        .expect_err("non-boolean auto_recover must fail validation");
+    assert!(
+        err.to_string().contains("auto_recover"),
+        "unexpected error message: {err}"
+    );
+}
+
+/// Lightweight test decorator injecting per-file `NodeMeta::attrs` (simulating `cri_afs2`/`cri_acb`).
+struct AttrInjectNode {
+    inner: Arc<dyn FsNode>,
+    file_attrs: BTreeMap<String, Vec<(String, String)>>,
+}
+
+impl AttrInjectNode {
+    fn decorate(&self, mut meta: NodeMeta) -> NodeMeta {
+        if let Some(pairs) = self.file_attrs.get(meta.canonical_name.as_ref()) {
+            let borrowed: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            meta = meta.with_attrs(node_attrs_from_pairs(borrowed));
+        }
+        meta
+    }
+}
+
+impl FsNode for AttrInjectNode {
+    fn capabilities(&self) -> anymount_core::Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn lookup(
+        &self,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+    ) -> anymount_core::MaybeAsync<anymount_core::VfsResult<NodeMeta>> {
+        let inner = Arc::clone(&self.inner);
+        let file_attrs = self.file_attrs.clone();
+        let path_owned = path.to_owned_path();
+        let ctx = ctx.clone();
+        anymount_core::MaybeAsync::pending(async move {
+            let meta = inner.lookup(&ctx, path_owned.as_ref()).await?;
+            let node = AttrInjectNode { inner, file_attrs };
+            Ok(node.decorate(meta))
+        })
+    }
+
+    fn list(
+        &self,
+        ctx: &IoCtx,
+        dir: VfsPathRef<'_>,
+        limit: Option<usize>,
+    ) -> anymount_core::MaybeAsync<anymount_core::VfsResult<Vec<NodeMeta>>> {
+        let inner = Arc::clone(&self.inner);
+        let file_attrs = self.file_attrs.clone();
+        let dir_owned = dir.to_owned_path();
+        let ctx = ctx.clone();
+        anymount_core::MaybeAsync::pending(async move {
+            let entries = inner.list(&ctx, dir_owned.as_ref(), limit).await?;
+            let node = AttrInjectNode { inner, file_attrs };
+            Ok(entries.into_iter().map(|m| node.decorate(m)).collect())
+        })
+    }
+
+    fn open_read(
+        &self,
+        ctx: &IoCtx,
+        path: VfsPathRef<'_>,
+    ) -> anymount_core::MaybeAsync<anymount_core::VfsResult<(NodeMeta, BlobPlan)>> {
+        let inner = Arc::clone(&self.inner);
+        let file_attrs = self.file_attrs.clone();
+        let path_owned = path.to_owned_path();
+        let ctx = ctx.clone();
+        anymount_core::MaybeAsync::pending(async move {
+            let (meta, plan) = inner.open_read(&ctx, path_owned.as_ref()).await?;
+            let node = AttrInjectNode { inner, file_attrs };
+            Ok((node.decorate(meta), plan))
+        })
+    }
+}
+
+/// Generates broadband musical stereo PCM (time-varying harmonic chords + FM melody + percussive
+/// noise bursts) so `HcaEncoder` produces realistic spectral/scale-factor entropy across frames.
+fn build_test_music_hca(sample_count: usize, key: Option<u64>) -> Vec<u8> {
+    let sample_rate = 48_000u32;
+    let channels = 2u32;
+    let mut pcm = Vec::with_capacity(sample_count * channels as usize);
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut lp_l = 0.0f32;
+    let mut lp_r = 0.0f32;
+    for i in 0..sample_count {
+        let t = i as f32 / sample_rate as f32;
+        let beat = ((t * 4.0) as usize) % 4;
+        let base_f = [220.0f32, 261.63, 293.66, 329.63][beat];
+        let env = (-(t * 4.0 % 1.0) * 3.0).exp();
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let n1 = ((rng >> 33) as i32 as f32) / (i32::MAX as f32) * 0.25;
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let n2 = ((rng >> 33) as i32 as f32) / (i32::MAX as f32) * 0.25;
+        lp_l = lp_l * 0.72 + n1 * 0.28;
+        lp_r = lp_r * 0.68 + n2 * 0.32;
+        let mut l = lp_l * (0.4 + 0.6 * env);
+        let mut r = lp_r * (0.4 + 0.6 * env);
+        for h in 1..=7 {
+            let hf = base_f * h as f32;
+            let amp = 0.22 / (h as f32).sqrt();
+            l += (t * hf * std::f32::consts::TAU + (t * 3.0).sin()).sin() * amp * (0.5 + 0.5 * env);
+            r += (t * hf * 1.25 * std::f32::consts::TAU + (t * 2.5).cos()).sin() * amp * (0.5 + 0.5 * env);
+        }
+        pcm.push(l.clamp(-0.95, 0.95));
+        pcm.push(r.clamp(-0.95, 0.95));
+    }
+    let mut cfg = HcaEncoderConfig::new(sample_rate, channels);
+    if let Some(k) = key {
+        cfg = cfg.with_encryption(k);
+    }
+    let mut enc = HcaEncoder::new(cfg).expect("create HCA encoder");
+    let mut out = Cursor::new(Vec::new());
+    enc.encode(&pcm, &mut out).expect("encode test music HCA");
+    out.into_inner()
+}
+
+#[test]
+fn hca_wav_auto_recovers_type56_with_subkey_attr_and_caches_master_key_across_tracks() {
+    futures_lite::future::block_on(async {
+        let master_key: u64 = 0x004A_91B3_C7D2_E5F1; // arbitrary 56-bit game master key
+        let subkey_a: u16 = 0x35EF; // odd subkey (trailing_zeros == 1 -> 2 master key candidates)
+        let subkey_b: u16 = 0x1235; // different subkey on a second track!
+
+        let eff_a = combine_cri_subkey(master_key, subkey_a);
+        let eff_b = combine_cri_subkey(master_key, subkey_b);
+
+        // Long BGM track (~140 frames) for ciphertext-only auto-recovery
+        let bgm_hca = build_test_music_hca(140 * 1024, Some(eff_a));
+        // Tiny 6-frame SE track using a DIFFERENT subkey (same master key!)
+        let se_hca = build_test_music_hca(6 * 1024, Some(eff_b));
+
+        let mut ref_bgm_dec = HcaDecoder::from_reader(Cursor::new(bgm_hca.clone())).unwrap();
+        ref_bgm_dec.set_encryption_key(master_key, u64::from(subkey_a));
+        let mut ref_bgm_wav = Vec::new();
+        ref_bgm_dec.decode_to_wav(&mut ref_bgm_wav).unwrap();
+
+        let mut ref_se_dec = HcaDecoder::from_reader(Cursor::new(se_hca.clone())).unwrap();
+        ref_se_dec.set_encryption_key(master_key, u64::from(subkey_b));
+        let mut ref_se_wav = Vec::new();
+        ref_se_dec.decode_to_wav(&mut ref_se_wav).unwrap();
+
+        let mem = Arc::new(MemFs::new(0x5601));
+        mem.state().insert_file(p("bgm_a.hca"), bgm_hca).unwrap();
+        mem.state().insert_file(p("se_short.hca"), se_hca).unwrap();
+
+        let mut file_attrs = BTreeMap::new();
+        file_attrs.insert(
+            "bgm_a.hca".to_string(),
+            vec![("cri.subkey".to_string(), format!("0x{subkey_a:04x}"))],
+        );
+        file_attrs.insert(
+            "se_short.hca".to_string(),
+            vec![("cri.subkey".to_string(), format!("0x{subkey_b:04x}"))],
+        );
+        let upstream: Arc<dyn FsNode> = Arc::new(AttrInjectNode {
+            inner: mem,
+            file_attrs,
+        });
+
+        // Compile a fresh dedicated WasmModule instance so its PluginKvCache starts completely empty!
+        let (wasm_path, _) = compiled_hca_wav_plugin();
+        let fresh_mod = load_wasm_file("hca_wav", wasm_path).unwrap();
+
+        let ctx = IoCtx::default();
+
+        // 1. With `auto_recover = false` and no key: probe succeeds (instant `ls`),
+        //    first read returns clean I/O error instead of corrupt noise!
+        let mut no_rec_params = BTreeMap::new();
+        no_rec_params.insert("auto_recover".to_string(), "false".to_string());
+        let no_rec_node = WasmNode::try_new(
+            Arc::clone(&upstream),
+            WasmPolicy::new(true, Some(Arc::clone(&fresh_mod)), None, None, no_rec_params),
+            Vec::new(),
+            WasmNodeOptions::default(),
+            WasmProbePool::new(),
+            0x5602,
+        )
+        .unwrap();
+        let (meta_nr, plan_nr) = no_rec_node.open_read(&ctx, p("bgm_a.wav")).await.unwrap();
+        assert_eq!(meta_nr.blob_size(), Some(ref_bgm_wav.len() as u64));
+        let err_nr = BlobExecutor::read_owned(&plan_nr, &ctx, 0, 4096)
+            .await
+            .expect_err("missing key with auto_recover=false must fail cleanly");
+        assert_eq!(err_nr.kind(), VfsErrorKind::Io);
+
+        // 2. With default `auto_recover = true` and ZERO keys configured:
+        //    - Reading `bgm_a.wav` recovers `eff_a` from ciphertext, decodes bit-exact PCM,
+        //      and derives + caches `master_key` candidates in the plugin KV cache!
+        let auto_node = WasmNode::try_new(
+            Arc::clone(&upstream),
+            WasmPolicy::new(true, Some(fresh_mod), None, None, BTreeMap::new()),
+            Vec::new(),
+            WasmNodeOptions::default(),
+            WasmProbePool::new(),
+            0x5603,
+        )
+        .unwrap();
+        let (_, bgm_plan) = auto_node.open_read(&ctx, p("bgm_a.wav")).await.unwrap();
+        let got_bgm = BlobExecutor::read_owned(&bgm_plan, &ctx, 0, ref_bgm_wav.len())
+            .await
+            .expect("auto_recover must recover Type 56 key on bgm_a.wav");
+        assert_eq!(
+            &got_bgm[..],
+            &ref_bgm_wav[..],
+            "auto-recovered bgm_a.wav PCM must be bit-exact"
+        );
+
+        // 3. Reading `se_short.wav` (only 6 frames, different `cri.subkey = 0x1235`!) immediately
+        //    decrypts via cached `master_keys` × `cri.subkey` without failing!
+        let (_, se_plan) = auto_node.open_read(&ctx, p("se_short.wav")).await.unwrap();
+        let got_se = BlobExecutor::read_owned(&se_plan, &ctx, 0, ref_se_wav.len())
+            .await
+            .expect("se_short.wav must decrypt immediately via cached master_keys × cri.subkey");
+        assert_eq!(
+            &got_se[..],
+            &ref_se_wav[..],
+            "cached-master-key se_short.wav PCM must be bit-exact"
+        );
     });
 }

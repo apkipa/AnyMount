@@ -26,7 +26,7 @@ pub mod schema;
 pub use schema::{
     ArchiveFormatInfo, MetricUnit, MetricValue, NodeCategory, NodeDescriptor, NodeMetric,
     NodeMetrics, ParamDefault, ParamDescriptor, ParamKind, ParamOption, PortModel, RegistrySchema,
-    SinkDescriptor, fmt_exec_model, format_bytes, hit_rate_percent,
+    SinkDescriptor, WasmPluginInfo, fmt_exec_model, format_bytes, hit_rate_percent,
 };
 pub use toml;
 
@@ -551,6 +551,7 @@ pub struct GraphRegistry {
     node_descriptors: BTreeMap<String, NodeDescriptor>,
     sink_descriptors: BTreeMap<String, SinkDescriptor>,
     archive_formats: Vec<ArchiveFormatInfo>,
+    wasm_plugins: Vec<WasmPluginInfo>,
 }
 
 impl GraphRegistry {
@@ -656,6 +657,12 @@ impl GraphRegistry {
         self
     }
 
+    /// Record the discovered WASM transcoding plugins exposed by the `"wasm"` operator.
+    pub fn register_wasm_plugins(&mut self, plugins: Vec<WasmPluginInfo>) -> &mut Self {
+        self.wasm_plugins = plugins;
+        self
+    }
+
     pub fn node_factory(&self, kind: &str) -> Option<&Arc<dyn NodeFactory>> {
         self.nodes.get(kind)
     }
@@ -738,12 +745,18 @@ impl GraphRegistry {
         &self.archive_formats
     }
 
-    /// Complete schema snapshot of all registered nodes, sinks, and archive formats.
+    /// Discovered external WASM plugins exposed by the `"wasm"` node.
+    pub fn wasm_plugins(&self) -> &[WasmPluginInfo] {
+        &self.wasm_plugins
+    }
+
+    /// Complete schema snapshot of all registered nodes, sinks, archive formats, and WASM plugins.
     pub fn schema(&self) -> RegistrySchema {
         RegistrySchema {
             nodes: self.node_descriptors(),
             sinks: self.sink_descriptors(),
             archive_formats: self.archive_formats.clone(),
+            wasm_plugins: self.wasm_plugins.clone(),
         }
     }
 }
@@ -1496,6 +1509,7 @@ mod tests {
                 }),
                 timestamps: Timestamps::default(),
                 readonly_attr: true,
+                attrs: None,
             }
         }
     }
@@ -1516,6 +1530,7 @@ mod tests {
                     kind: NodeKind::Tree,
                     timestamps: Timestamps::default(),
                     readonly_attr: true,
+                    attrs: None,
                 }))
             } else if path.as_str() == "msg.txt" {
                 MaybeAsync::ready(Ok(self.file_meta()))

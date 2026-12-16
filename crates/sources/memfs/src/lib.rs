@@ -168,6 +168,7 @@ impl MemFile {
             }),
             timestamps: g.timestamps,
             readonly_attr: g.readonly_attr,
+            attrs: None,
         }
     }
 }
@@ -247,6 +248,7 @@ impl MemEntry {
                     kind: NodeKind::Tree,
                     timestamps: g.timestamps,
                     readonly_attr: g.readonly_attr,
+                    attrs: None,
                 }
             }
         }
@@ -766,6 +768,7 @@ impl FsNode for MemFs {
                 kind: NodeKind::Tree,
                 timestamps: ts,
                 readonly_attr: false,
+                attrs: None,
             })
         })
     }

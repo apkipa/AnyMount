@@ -38,6 +38,7 @@
     type GraphNodeSummary,
     type GraphStatsResponse,
     type NodeMetric,
+    type ParamDescriptor,
     type ScriptsResponseDto,
     type SinkRuntime,
   } from "$lib/api";
@@ -50,6 +51,7 @@
     getNodeInputs,
     getNodeMeta,
     getSchemaRevision,
+    getWasmPlugins,
     renameNodeInScope,
     renameSinkInDoc,
     type FieldSpec,
@@ -188,6 +190,7 @@
   let listDrafts = $state<Record<string, string>>({});
   let promotedDrafts = $state<Record<string, string>>({});
   let advancedOpen = $state(false);
+  let pluginAdvancedOpen = $state(false);
   let revealedSecrets = $state<Record<string, boolean>>({});
   let customInputFields = $state<Record<string, boolean>>({});
   let scriptsInfo = $state<ScriptsResponseDto | null>(null);
@@ -224,6 +227,7 @@
     listDrafts = {};
     promotedDrafts = {};
     advancedOpen = false;
+    pluginAdvancedOpen = false;
     revealedSecrets = {};
     customInputFields = {};
   });
@@ -483,6 +487,7 @@
 
   const targetParams = $derived(isSink ? (sinkSpec?.params ?? {}) : (nodeSpec?.params ?? {}));
   const archiveFormats = $derived(getArchiveFormats());
+  const wasmPlugins = $derived(getWasmPlugins());
 
   type ScriptSourceMode = "preset" | "inline" | "file";
   const scriptSourceMode = $derived.by<ScriptSourceMode>(() => {
@@ -595,6 +600,60 @@
     return archiveFormats
       .filter((f) => f.default_enabled !== false)
       .map((f) => f.id);
+  }
+
+  const activeWasmPlugin = $derived.by(() => {
+    if (isSink || nodeSpec?.kind !== "wasm") return null;
+    const plugId = typeof targetParams.plugin === "string" ? targetParams.plugin : "";
+    if (!plugId) return null;
+    const found = wasmPlugins.find((p) => p.id === plugId) ?? null;
+    return found && (found.params?.length ?? 0) > 0 ? found : null;
+  });
+
+  const activeWasmBasicParams = $derived(
+    (activeWasmPlugin?.params ?? []).filter((p) => !p.advanced),
+  );
+  const activeWasmAdvancedParams = $derived(
+    (activeWasmPlugin?.params ?? []).filter((p) => p.advanced),
+  );
+
+  function getPluginParamValue(p: ParamDescriptor): unknown {
+    const bag = targetParams.params;
+    if (bag && typeof bag === "object" && p.key in (bag as Record<string, unknown>)) {
+      return (bag as Record<string, unknown>)[p.key];
+    }
+    return p.default;
+  }
+
+  function setPluginParamValue(p: ParamDescriptor, value: unknown) {
+    mutateTargetParams((params) => {
+      const bag =
+        params.params && typeof params.params === "object"
+          ? { ...(params.params as Record<string, unknown>) }
+          : {};
+      const isEmpty =
+        value === undefined ||
+        value === null ||
+        value === "" ||
+        (Array.isArray(value) && value.length === 0);
+      const matchesDefault =
+        p.default !== undefined &&
+        ((Array.isArray(p.default) &&
+          Array.isArray(value) &&
+          p.default.length === value.length &&
+          p.default.every((v, i) => v === value[i])) ||
+          (!Array.isArray(p.default) && value === p.default));
+      if (isEmpty || matchesDefault) {
+        delete bag[p.key];
+      } else {
+        bag[p.key] = value;
+      }
+      if (Object.keys(bag).length === 0) {
+        delete params.params;
+      } else {
+        params.params = bag;
+      }
+    });
   }
 
   const activeFormatsWithOptions = $derived.by(() => {
@@ -1645,21 +1704,147 @@
         </div>
       {/if}
 
+      <!-- WASM Plugin Options (dynamically rendered from the plugin's "anymount.descriptor" custom section) -->
+      {#if activeWasmPlugin}
+        <div class="space-y-2.5 rounded-lg border border-border/80 bg-muted/20 p-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-mono text-[10.5px] font-semibold text-foreground">
+              {activeWasmPlugin.id}
+            </span>
+            <span class="text-[10px] text-muted-foreground">Plugin options</span>
+          </div>
+          {#snippet renderPluginParam(p: ParamDescriptor)}
+            {@const val = getPluginParamValue(p)}
+            <div class="space-y-1">
+              {#if p.kind === "boolean"}
+                <div class="flex items-center justify-between gap-2 py-0.5">
+                  <label for={`wp-${p.key}`} class="text-[11px] font-medium text-muted-foreground">
+                    {p.label}
+                  </label>
+                  <Switch
+                    checked={Boolean(val)}
+                    onCheckedChange={(checked) => setPluginParamValue(p, checked)}
+                  />
+                </div>
+              {:else}
+                <label for={`wp-${p.key}`} class="text-[11px] font-medium text-muted-foreground">
+                  {p.label}
+                </label>
+                {#if p.kind === "enum" && p.options && p.options.length > 0}
+                  <Select
+                    value={typeof val === "string" ? val : ""}
+                    options={p.options}
+                    onValueChange={(next) => setPluginParamValue(p, next)}
+                  />
+                {:else if p.kind === "string_list"}
+                  <Input
+                    id={`wp-${p.key}`}
+                    value={Array.isArray(val) ? val.join(", ") : typeof val === "string" ? val : ""}
+                    placeholder={p.placeholder}
+                    class="font-mono"
+                    oninput={(e) => {
+                      const items = e.currentTarget.value
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      setPluginParamValue(p, items);
+                    }}
+                  />
+                {:else if p.secret}
+                  {@const secretKey = `wp:${p.key}`}
+                  {@const revealed = Boolean(revealedSecrets[secretKey])}
+                  <div class="relative flex items-center">
+                    <Input
+                      id={`wp-${p.key}`}
+                      type={revealed ? "text" : "password"}
+                      value={val !== undefined && val !== null ? String(val) : ""}
+                      placeholder={p.placeholder}
+                      class="pr-8 font-mono"
+                      oninput={(e) => setPluginParamValue(p, e.currentTarget.value.trim())}
+                    />
+                    <button
+                      type="button"
+                      onclick={() =>
+                        (revealedSecrets = { ...revealedSecrets, [secretKey]: !revealed })}
+                      class="absolute right-2 text-muted-foreground hover:text-foreground cursor-pointer"
+                      title={revealed ? "Hide value" : "Show value"}
+                    >
+                      {#if revealed}
+                        <EyeOff class="h-3.5 w-3.5" />
+                      {:else}
+                        <Eye class="h-3.5 w-3.5" />
+                      {/if}
+                    </button>
+                  </div>
+                {:else}
+                  <Input
+                    id={`wp-${p.key}`}
+                    type={p.kind === "integer" ? "number" : "text"}
+                    value={val !== undefined && val !== null ? String(val) : ""}
+                    placeholder={p.placeholder}
+                    class="font-mono"
+                    oninput={(e) => {
+                      const raw = e.currentTarget.value.trim();
+                      if (!raw) {
+                        setPluginParamValue(p, undefined);
+                      } else if (p.kind === "integer") {
+                        const n = Number(raw);
+                        setPluginParamValue(p, Number.isFinite(n) ? Math.trunc(n) : raw);
+                      } else {
+                        setPluginParamValue(p, raw);
+                      }
+                    }}
+                  />
+                {/if}
+              {/if}
+              {#if p.description}
+                <p class="text-[10px] text-muted-foreground">{p.description}</p>
+              {/if}
+            </div>
+          {/snippet}
+
+          {#each activeWasmBasicParams as p (p.key)}
+            {@render renderPluginParam(p)}
+          {/each}
+
+          {#if activeWasmAdvancedParams.length > 0}
+            <div class="border-t border-border/60 pt-1.5">
+              <button
+                type="button"
+                onclick={() => (pluginAdvancedOpen = !pluginAdvancedOpen)}
+                class="flex w-full items-center gap-1 text-left text-[10.5px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+              >
+                {#if pluginAdvancedOpen}
+                  <ChevronDown class="h-3 w-3" />
+                {:else}
+                  <ChevronRight class="h-3 w-3" />
+                {/if}
+                More plugin options ({activeWasmAdvancedParams.length})
+              </button>
+              {#if pluginAdvancedOpen}
+                <div class="mt-2 space-y-2">
+                  {#each activeWasmAdvancedParams as p (p.key)}
+                    {@render renderPluginParam(p)}
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
       <!-- Path Rules Editor (unpack / xor / wasm) -->
       {#if !isSink && (nodeSpec?.kind === "unpack" || nodeSpec?.kind === "xor" || nodeSpec?.kind === "wasm")}
         {#key `${graphName}::${subgraphId ?? ""}::${selectedFlowId}`}
           {@const currentRules = Array.isArray(targetParams.rules)
             ? (targetParams.rules as Record<string, unknown>[])
             : []}
-          {@const wasmPluginOpts =
-            nodeSpec.kind === "wasm"
-              ? (meta.fields.find((f) => f.key === "plugin")?.options ?? [])
-              : []}
           <PathRulesEditor
             kind={nodeSpec.kind}
             rules={currentRules}
             {archiveFormats}
-            wasmPlugins={wasmPluginOpts}
+            {wasmPlugins}
+            defaultWasmPluginId={typeof targetParams.plugin === "string" ? targetParams.plugin : ""}
             onChange={(nextRules) => setParam("rules", nextRules)}
           />
         {/key}

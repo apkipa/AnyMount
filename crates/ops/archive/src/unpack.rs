@@ -440,6 +440,7 @@ impl UnpackNode {
         if m.is_blob() {
             m.kind = NodeKind::Tree;
             m.readonly_attr = true;
+            m.attrs = None;
         }
         m.key = self.entry_key(m.key, VfsPathRef::ROOT);
         m
@@ -913,6 +914,7 @@ async fn resolve_archive_chain(
             )),
             timestamps: rec.timestamps,
             readonly_attr: true,
+            attrs: rec.attrs.clone(),
         };
         let nested_parent = nested_entry_path
             .as_ref()
@@ -1089,6 +1091,11 @@ fn entry_meta_to_node_meta(
         kind,
         timestamps: rec.timestamps,
         readonly_attr: true,
+        attrs: if project_as_nested_tree {
+            None
+        } else {
+            rec.attrs.clone()
+        },
     }
 }
 
@@ -1104,6 +1111,7 @@ fn dir_node_meta(
         kind: NodeKind::Tree,
         timestamps: resolved.archive_meta.timestamps,
         readonly_attr: true,
+        attrs: None,
     }
 }
 

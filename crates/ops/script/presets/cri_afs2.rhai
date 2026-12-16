@@ -11,13 +11,24 @@ let id_size = r.u8();
 let _pad = r.u8();
 let count = r.u32_le();
 
+fn hex_u16(v) {
+    let digits = "0123456789abcdef";
+    let d3 = (v >> 12) & 0xF;
+    let d2 = (v >> 8) & 0xF;
+    let d1 = (v >> 4) & 0xF;
+    let d0 = v & 0xF;
+    "0x" + digits[d3..d3 + 1] + digits[d2..d2 + 1] + digits[d1..d1 + 1] + digits[d0..d0 + 1]
+}
+
+let subkey = 0;
 let align = if version >= 2 {
     let a = r.u16_le();
-    let _subkey = r.u16_le();
+    subkey = r.u16_le();
     a
 } else {
     r.u32_le()
 };
+let entry_attrs = if subkey != 0 { #{ "cri.subkey": hex_u16(subkey) } } else { #{} };
 
 let ids = [];
 for i in 0..count {
@@ -73,5 +84,5 @@ for i in 0..count {
     while id_str.len() < 4 {
         id_str = "0" + id_str;
     }
-    emit_slice(`${id_str}${ext}`, start, len);
+    emit_slice(`${id_str}${ext}`, start, len, entry_attrs);
 }

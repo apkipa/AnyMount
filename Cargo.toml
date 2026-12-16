@@ -102,3 +102,10 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Keep debug artifacts small on Windows (avoids multi-GB PDBs for heavy deps like wasmtime/wasmi/rabex).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

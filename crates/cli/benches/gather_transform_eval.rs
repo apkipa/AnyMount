@@ -186,6 +186,7 @@ impl SingleBlobNode {
             }),
             timestamps: Timestamps::default(),
             readonly_attr: true,
+            attrs: None,
         }
     }
 }

@@ -1,18 +1,18 @@
-//! External `<home>/plugins/*.wasm` (and adjacent `plugins/*.wasm`) discovery and registry
-//! for `anymount-op-wasm`.
+//! External `<home>/plugins/*.wasm` (and adjacent `plugins/*.wasm`) discovery and lazy-compiled
+//! registry for `anymount-op-wasm`.
+//!
+//! Discovery reads ONLY the `"anymount.descriptor"` WASM Custom Section (microseconds, zero JIT).
+//! Full `WasmModule` compilation happens lazily on first graph build that actually references
+//! the plugin.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use anymount_core::NodeKey;
-
-use crate::runtime::{WasmModule, WasmPluginDescriptor};
+use crate::runtime::{WasmModule, WasmPluginDescriptor, parse_custom_section_descriptor};
 
 const MAX_PLUGIN_WASM_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_KEY_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const DOMAIN_KEY_FILE: u64 = 0x5741_534D_4B45_5946; // "WASMKEYF"
 
 /// Origin of a registered [`WasmPluginEntry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,17 +32,69 @@ impl WasmPluginOrigin {
     }
 }
 
-/// One loaded and validated WASM plugin entry.
+#[derive(Debug, Clone)]
+enum LazyModuleSource {
+    File(PathBuf),
+    Compiled(Arc<WasmModule>),
+}
+
+/// One discovered external WASM plugin entry with eager metadata and lazy JIT compilation.
 #[derive(Debug, Clone)]
 pub struct WasmPluginEntry {
     pub id: String,
-    pub module: Arc<WasmModule>,
+    descriptor: WasmPluginDescriptor,
     pub origin: WasmPluginOrigin,
+    source: LazyModuleSource,
+    compiled: Arc<OnceLock<Result<Arc<WasmModule>, String>>>,
 }
 
 impl WasmPluginEntry {
+    /// Constructs an entry from an already-compiled [`WasmModule`].
+    pub fn from_compiled(
+        id: impl Into<String>,
+        module: Arc<WasmModule>,
+        origin: WasmPluginOrigin,
+    ) -> Self {
+        let descriptor = module.descriptor().clone();
+        let compiled = Arc::new(OnceLock::new());
+        let _ = compiled.set(Ok(Arc::clone(&module)));
+        Self {
+            id: id.into(),
+            descriptor,
+            origin,
+            source: LazyModuleSource::Compiled(module),
+            compiled,
+        }
+    }
+
+    /// Constructs a lazily-compiled entry backed by a `.wasm` file whose descriptor was
+    /// already parsed from its `"anymount.descriptor"` Custom Section.
+    pub fn from_file_descriptor(
+        id: impl Into<String>,
+        descriptor: WasmPluginDescriptor,
+        path: PathBuf,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            descriptor,
+            origin: WasmPluginOrigin::File(path.clone()),
+            source: LazyModuleSource::File(path),
+            compiled: Arc::new(OnceLock::new()),
+        }
+    }
+
     pub fn descriptor(&self) -> &WasmPluginDescriptor {
-        self.module.descriptor()
+        &self.descriptor
+    }
+
+    /// Returns the compiled [`WasmModule`], compiling and caching it lazily on first use.
+    pub fn get_or_compile(&self) -> Result<Arc<WasmModule>, String> {
+        self.compiled
+            .get_or_init(|| match &self.source {
+                LazyModuleSource::Compiled(m) => Ok(Arc::clone(m)),
+                LazyModuleSource::File(path) => load_wasm_file(&self.id, path),
+            })
+            .clone()
     }
 }
 
@@ -75,7 +127,7 @@ impl WasmPluginRegistry {
         Self::default()
     }
 
-    /// Scans a single directory (e.g. `<home>/plugins/`) for `*.wasm` plugins.
+    /// Scans a single directory (e.g. `<home>/plugins/`) for `*.wasm` plugins without JIT-compiling.
     /// Invalid `.wasm` files are collected as non-fatal error strings.
     pub fn load_from_dir(dir: &Path) -> (Self, Vec<String>) {
         Self::load_from_dirs([dir])
@@ -83,6 +135,8 @@ impl WasmPluginRegistry {
 
     /// Scans multiple plugin directories in order; later directories override earlier ones
     /// (for example `[<exe_dir>/plugins, <home>/plugins]` so user plugins override release bundles).
+    ///
+    /// Reads only the `"anymount.descriptor"` WASM Custom Section — zero JIT compilation at startup.
     pub fn load_from_dirs<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> (Self, Vec<String>) {
         let mut reg = Self::new();
         let mut errors = Vec::new();
@@ -113,13 +167,9 @@ impl WasmPluginRegistry {
                         continue;
                     }
                 };
-                match load_wasm_file(&id, &path) {
-                    Ok(module) => {
-                        reg.insert(WasmPluginEntry {
-                            id,
-                            module,
-                            origin: WasmPluginOrigin::File(path),
-                        });
+                match inspect_wasm_file(&id, &path) {
+                    Ok(descriptor) => {
+                        reg.insert(WasmPluginEntry::from_file_descriptor(id, descriptor, path));
                     }
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
                 }
@@ -149,8 +199,7 @@ impl WasmPluginRegistry {
     }
 }
 
-/// Loads and compiles a `.wasm` file from disk (bounded to 32 MiB).
-pub fn load_wasm_file(fallback_id: &str, path: &Path) -> Result<Arc<WasmModule>, String> {
+fn read_bounded_wasm_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let meta = fs::metadata(path)
         .map_err(|e| format!("failed to stat wasm plugin '{}': {e}", path.display()))?;
     if !meta.is_file() {
@@ -166,12 +215,22 @@ pub fn load_wasm_file(fallback_id: &str, path: &Path) -> Result<Arc<WasmModule>,
             MAX_PLUGIN_WASM_BYTES / (1024 * 1024)
         ));
     }
-    let bytes = fs::read(path)
-        .map_err(|e| format!("failed to read wasm plugin '{}': {e}", path.display()))?;
+    fs::read(path).map_err(|e| format!("failed to read wasm plugin '{}': {e}", path.display()))
+}
+
+/// Reads and parses ONLY the `"anymount.descriptor"` Custom Section from a `.wasm` file (zero JIT).
+pub fn inspect_wasm_file(fallback_id: &str, path: &Path) -> Result<WasmPluginDescriptor, String> {
+    let bytes = read_bounded_wasm_bytes(path)?;
+    parse_custom_section_descriptor(fallback_id, &bytes)
+}
+
+/// Loads and compiles a `.wasm` file from disk (bounded to 32 MiB).
+pub fn load_wasm_file(fallback_id: &str, path: &Path) -> Result<Arc<WasmModule>, String> {
+    let bytes = read_bounded_wasm_bytes(path)?;
     WasmModule::compile(fallback_id, &bytes)
 }
 
-/// Resolves a relative file path (`plugin_file` / `key_file`) against `<home>` when available.
+/// Resolves a relative file path (`plugin_file`) against `<home>` when available.
 pub fn resolve_home_relative_path(raw: &str, home_dir: Option<&Path>) -> PathBuf {
     let p = PathBuf::from(raw);
     if p.is_absolute() {
@@ -181,30 +240,4 @@ pub fn resolve_home_relative_path(raw: &str, home_dir: Option<&Path>) -> PathBuf
     } else {
         p
     }
-}
-
-/// Loads a UTF-8 newline-delimited key file (bounded to 4 MiB) returning `(contents, hash)`.
-pub fn load_key_file(path: &Path) -> Result<(String, u64), String> {
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("failed to stat key_file '{}': {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "key_file '{}' is not a regular file",
-            path.display()
-        ));
-    }
-    if meta.len() > MAX_KEY_FILE_BYTES {
-        return Err(format!(
-            "key_file '{}' exceeds {} MiB limit",
-            path.display(),
-            MAX_KEY_FILE_BYTES / (1024 * 1024)
-        ));
-    }
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read key_file '{}': {e}", path.display()))?;
-    let hash = NodeKey::ROOT_SEED
-        .derive(DOMAIN_KEY_FILE)
-        .derive_bytes(text.as_bytes())
-        .as_u64();
-    Ok((text, hash))
 }

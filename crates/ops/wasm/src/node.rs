@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anymount_core::{
     BlobFingerprint, BlobMeta, BlobPlan, BlobReader, Bytes, Capabilities, CaseSemantics, FsNode,
-    IoCtx, LogicalRange, MaybeAsync, MergePolicy, Mutability, NodeKey, NodeKind, NodeMeta,
-    PathRule, PathRuleSet, ReadIntoOut, VfsError, VfsErrorKind, VfsPathRef, VfsResult,
-    VolumeSpace,
+    IoCtx, LogicalRange, MaybeAsync, MergePolicy, Mutability, NodeAttrs, NodeKey, NodeKind,
+    NodeMeta, PathRule, PathRuleSet, ReadIntoOut, VfsError, VfsErrorKind, VfsPath, VfsPathRef,
+    VfsResult, VolumeSpace,
 };
 use moka::sync::Cache;
 
@@ -44,6 +44,7 @@ pub enum OutputNaming {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ProbeCacheKey {
     fingerprint: BlobFingerprint,
+    attrs_hash: u64,
     plugin_hash: u64,
     policy_hash: u64,
 }
@@ -430,6 +431,10 @@ impl WasmNode {
         }
         .with_transform_tag(plugin_hash)
         .with_transform_tag(policy_hash);
+        let attrs_hash = src_meta.attrs_hash();
+        if attrs_hash != 0 {
+            bm = bm.with_transform_tag(attrs_hash);
+        }
         if probe.probe_state_hash != 0 {
             bm = bm.with_transform_tag(probe.probe_state_hash);
         }
@@ -442,6 +447,7 @@ impl WasmNode {
             kind: NodeKind::Blob(bm),
             timestamps: src_meta.timestamps,
             readonly_attr: true,
+            attrs: None,
         }
     }
 
@@ -465,12 +471,13 @@ impl WasmNode {
         map
     }
 
-    fn source_cookie(fp: BlobFingerprint, plugin_hash: u64, policy_hash: u64) -> u64 {
+    fn source_cookie(fp: BlobFingerprint, attrs_hash: u64, plugin_hash: u64, policy_hash: u64) -> u64 {
         NodeKey::ROOT_SEED
             .derive(DOMAIN_WASM_COOKIE)
             .derive(fp.key.as_u64())
             .derive(fp.size.unwrap_or(0))
             .derive(fp.transform_hash)
+            .derive(attrs_hash)
             .derive(plugin_hash)
             .derive(policy_hash)
             .as_u64()
@@ -511,8 +518,10 @@ impl WasmNode {
         };
 
         let parent_dir = parent_dir_of(src_path);
+        let attrs_hash = src_meta.attrs_hash();
         let cache_key = ProbeCacheKey {
             fingerprint: fp,
+            attrs_hash,
             plugin_hash: plugin.plugin_hash(),
             policy_hash: policy.policy_hash,
         };
@@ -540,10 +549,16 @@ impl WasmNode {
         let plugin_arc = Arc::clone(plugin);
         let policy_owned = policy.clone();
         let call_params = Self::build_call_params(&policy_owned, src_path, &src_meta.canonical_name);
-        let cookie = Self::source_cookie(fp, plugin_arc.plugin_hash(), policy_owned.policy_hash);
+        let cookie = Self::source_cookie(
+            fp,
+            attrs_hash,
+            plugin_arc.plugin_hash(),
+            policy_owned.policy_hash,
+        );
         let upstream_arc = Arc::clone(&self.upstream);
         let parent_clone = parent_dir.clone();
         let plan_for_probe = src_plan.clone();
+        let attrs_for_probe = src_meta.attrs.clone();
         let ctx_clone = ctx.clone();
 
         let probe_res = blocking::unblock(move || {
@@ -554,6 +569,7 @@ impl WasmNode {
                 upstream_arc,
                 parent_clone,
                 call_params,
+                attrs_for_probe,
                 &ctx_clone,
             )
         })
@@ -780,7 +796,13 @@ impl WasmNode {
             changed: src_meta.timestamps.changed,
             transform_hash: 0,
         });
-        let cookie = Self::source_cookie(fp, plugin.plugin_hash(), policy.policy_hash);
+        let attrs_hash = src_meta.attrs_hash();
+        let cookie = Self::source_cookie(
+            fp,
+            attrs_hash ^ probe.sibling_deps_tag,
+            plugin.plugin_hash(),
+            policy.policy_hash,
+        );
         let call_params = Self::build_call_params(&policy, src_path, &src_meta.canonical_name);
         let out_size = probe.out_size;
         let reader = Arc::new(WasmBlobReader {
@@ -788,8 +810,11 @@ impl WasmNode {
             src_plan,
             src_size,
             cookie,
+            upstream: Arc::clone(&self.upstream),
+            parent_dir: parent_dir_of(src_path),
             probe_state: probe.probe_state,
             params: Arc::new(call_params),
+            attrs: src_meta.attrs.clone(),
             out_size,
             pool: Arc::clone(&self.pool),
         });
@@ -802,8 +827,11 @@ struct WasmBlobReader {
     src_plan: BlobPlan,
     src_size: u64,
     cookie: u64,
+    upstream: Arc<dyn FsNode>,
+    parent_dir: VfsPath,
     probe_state: Bytes,
     params: Arc<BTreeMap<String, String>>,
+    attrs: Option<NodeAttrs>,
     out_size: u64,
     pool: Arc<WasmProbePool>,
 }
@@ -820,8 +848,11 @@ impl BlobReader for WasmBlobReader {
             self.src_plan.clone(),
             self.src_size,
             self.cookie,
+            Arc::clone(&self.upstream),
+            self.parent_dir.clone(),
             &self.probe_state,
             &self.params,
+            self.attrs.clone(),
             offset,
             &mut dst[..want],
             ctx,
@@ -842,8 +873,11 @@ impl BlobReader for WasmBlobReader {
         let src_plan = self.src_plan.clone();
         let src_size = self.src_size;
         let cookie = self.cookie;
+        let upstream = Arc::clone(&self.upstream);
+        let parent_dir = self.parent_dir.clone();
         let probe_state = self.probe_state.clone();
         let params = Arc::clone(&self.params);
+        let attrs = self.attrs.clone();
         let ctx = ctx.clone();
 
         MaybeAsync::pending(async move {
@@ -853,8 +887,11 @@ impl BlobReader for WasmBlobReader {
                     src_plan,
                     src_size,
                     cookie,
+                    upstream,
+                    parent_dir,
                     &probe_state,
                     &params,
+                    attrs,
                     offset,
                     &mut buf,
                     &ctx,

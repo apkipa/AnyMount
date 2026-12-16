@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use anymount_core::{CaseSemantics, Mutability};
 use anymount_graph::{
-    ArchiveFormatInfo, ExplainReport, NodeDescriptor, NodeMetric, SinkDescriptor, fmt_exec_model,
+    ArchiveFormatInfo, ExplainReport, NodeDescriptor, NodeMetric, SinkDescriptor, WasmPluginInfo,
+    fmt_exec_model,
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +32,8 @@ pub struct SchemaResponse {
     pub platform: String,
     pub features: Vec<String>,
     pub archive_formats: Vec<ArchiveFormatInfo>,
+    #[serde(default)]
+    pub wasm_plugins: Vec<WasmPluginInfo>,
     pub nodes: Vec<NodeDescriptor>,
     pub sinks: Vec<SinkDescriptor>,
 }

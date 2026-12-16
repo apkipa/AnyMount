@@ -14,6 +14,7 @@ import type {
   SinkDescriptor,
   SinkRuntime,
   SubgraphDef,
+  WasmPluginInfo,
 } from "./api";
 
 type NodeCategory = "source" | "operator" | "sink" | "subgraph";
@@ -159,6 +160,7 @@ function fromSinkDescriptor(desc: SinkDescriptor): NodeTypeMeta {
 /** Reactive registry hydrated directly from Rust's `GET /api/v1/schema` (single source of truth). */
 const NODE_META_MAP = new SvelteMap<string, NodeTypeMeta>();
 const ARCHIVE_FORMAT_MAP = new SvelteMap<string, ArchiveFormatInfo>();
+const WASM_PLUGIN_MAP = new SvelteMap<string, WasmPluginInfo>();
 const SCHEMA_META = new SvelteMap<string, number>();
 let lastSchemaJson = "";
 
@@ -182,11 +184,19 @@ export function applyBackendSchema(schema: SchemaResponse): void {
   for (const f of schema.archive_formats) {
     ARCHIVE_FORMAT_MAP.set(f.id, f);
   }
+  WASM_PLUGIN_MAP.clear();
+  for (const p of schema.wasm_plugins ?? []) {
+    WASM_PLUGIN_MAP.set(p.id, p);
+  }
   SCHEMA_META.set("rev", (SCHEMA_META.get("rev") ?? 0) + 1);
 }
 
 export function getArchiveFormats(): ArchiveFormatInfo[] {
   return Array.from(ARCHIVE_FORMAT_MAP.values());
+}
+
+export function getWasmPlugins(): WasmPluginInfo[] {
+  return Array.from(WASM_PLUGIN_MAP.values());
 }
 
 export function getNodeCatalog(): NodeTypeMeta[] {

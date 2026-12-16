@@ -705,6 +705,7 @@ impl DaemonState {
             platform: current_platform().to_string(),
             features: compiled_features().into_iter().map(str::to_string).collect(),
             archive_formats: reg.archive_formats,
+            wasm_plugins: reg.wasm_plugins,
             nodes: reg.nodes,
             sinks: reg.sinks,
         }

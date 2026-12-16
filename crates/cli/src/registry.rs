@@ -564,12 +564,6 @@ pub fn sink_subgraph_fingerprint(
             #[cfg(any(feature = "wasm", feature = "wasm-wasmi"))]
             if node.kind == "wasm" {
                 use std::fmt::Write as _;
-                let hash_key_file = |out: &mut String, raw: &str| {
-                    let resolved = anymount_op_wasm::resolve_home_relative_path(raw.trim(), home_dir);
-                    if let Ok((_, hash)) = anymount_op_wasm::load_key_file(&resolved) {
-                        let _ = write!(out, "|key_file_hash={hash:016x}");
-                    }
-                };
                 let hash_plugin_file = |out: &mut String, raw: &str| {
                     let resolved = anymount_op_wasm::resolve_home_relative_path(raw.trim(), home_dir);
                     if std::fs::metadata(&resolved)
@@ -612,11 +606,6 @@ pub fn sink_subgraph_fingerprint(
                 {
                     hash_user_plugin_id(&mut canonical, pid);
                 }
-                if let Some(kf) = node.params.get("key_file").and_then(|v| v.as_str())
-                    && !kf.trim().is_empty()
-                {
-                    hash_key_file(&mut canonical, kf);
-                }
                 if let Some(pf) = node.params.get("plugin_file").and_then(|v| v.as_str())
                     && !pf.trim().is_empty()
                 {
@@ -628,11 +617,6 @@ pub fn sink_subgraph_fingerprint(
                             && !pid.trim().is_empty()
                         {
                             hash_user_plugin_id(&mut canonical, pid);
-                        }
-                        if let Some(kf) = rule.get("key_file").and_then(|v| v.as_str())
-                            && !kf.trim().is_empty()
-                        {
-                            hash_key_file(&mut canonical, kf);
                         }
                         if let Some(pf) = rule.get("plugin_file").and_then(|v| v.as_str())
                             && !pf.trim().is_empty()

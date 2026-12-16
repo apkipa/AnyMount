@@ -11,7 +11,7 @@
   import Input from "$lib/components/ui/Input.svelte";
   import Select from "$lib/components/ui/Select.svelte";
   import Badge from "$lib/components/ui/Badge.svelte";
-  import type { ArchiveFormatInfo } from "$lib/api";
+  import type { ArchiveFormatInfo, ParamDescriptor, WasmPluginInfo } from "$lib/api";
   import { cn } from "$lib/utils";
 
   type RuleKind = "unpack" | "xor" | "wasm";
@@ -21,7 +21,8 @@
     kind: RuleKind;
     rules: RawRule[];
     archiveFormats?: ArchiveFormatInfo[];
-    wasmPlugins?: { value: string; label: string }[];
+    wasmPlugins?: WasmPluginInfo[];
+    defaultWasmPluginId?: string;
     onChange: (next: RawRule[]) => void;
   }
 
@@ -30,6 +31,7 @@
     rules,
     archiveFormats = [],
     wasmPlugins = [],
+    defaultWasmPluginId = "",
     onChange,
   }: Props = $props();
 
@@ -126,6 +128,44 @@
       else cur.push(fmtId);
       if (cur.length === 0) delete rule.formats;
       else rule.formats = cur;
+    });
+  }
+
+  function resolveRuleWasmPlugin(rule: RawRule): WasmPluginInfo | null {
+    const id = typeof rule.plugin === "string" && rule.plugin ? rule.plugin : defaultWasmPluginId;
+    if (!id) return null;
+    return wasmPlugins.find((p) => p.id === id) ?? null;
+  }
+
+  function getRulePluginParam(rule: RawRule, key: string): unknown {
+    if (rule.params && typeof rule.params === "object") {
+      return (rule.params as Record<string, unknown>)[key];
+    }
+    return undefined;
+  }
+
+  function setRulePluginParam(idx: number, p: ParamDescriptor, rawValue: unknown) {
+    patchRule(idx, (rule) => {
+      const prev =
+        rule.params && typeof rule.params === "object"
+          ? { ...(rule.params as Record<string, unknown>) }
+          : {};
+      if (
+        rawValue === undefined ||
+        rawValue === null ||
+        rawValue === "" ||
+        rawValue === "__inherit__" ||
+        (Array.isArray(rawValue) && rawValue.length === 0)
+      ) {
+        delete prev[p.key];
+      } else {
+        prev[p.key] = rawValue;
+      }
+      if (Object.keys(prev).length === 0) {
+        delete rule.params;
+      } else {
+        rule.params = prev;
+      }
     });
   }
 
@@ -408,12 +448,16 @@
                 />
               </div>
             {:else if kind === "wasm"}
+              {@const rulePlug = resolveRuleWasmPlugin(rule)}
               {#if wasmPlugins.length > 0}
                 <div class="space-y-1">
                   <span class="text-[10.5px] font-medium text-muted-foreground">Override plugin</span>
                   <Select
                     value={typeof rule.plugin === "string" ? rule.plugin : "__inherit__"}
-                    options={[{ value: "__inherit__", label: "Inherit default" }, ...wasmPlugins]}
+                    options={[
+                      { value: "__inherit__", label: "Inherit default" },
+                      ...wasmPlugins.map((p) => ({ value: p.id, label: `${p.id} — ${p.name}` })),
+                    ]}
                     onValueChange={(v) => {
                       patchRule(idx, (r) => {
                         if (v === "__inherit__") delete r.plugin;
@@ -423,24 +467,75 @@
                   />
                 </div>
               {/if}
-              <div class="space-y-1">
-                <label for={`rule-${idx}-wkey`} class="text-[10.5px] font-medium text-muted-foreground">
-                  Override key
-                </label>
-                <Input
-                  id={`rule-${idx}-wkey`}
-                  value={typeof rule.key === "string" ? rule.key : ""}
-                  placeholder="Inherit default key (e.g. 0x...)"
-                  class="h-7 font-mono text-[11px]"
-                  oninput={(e) => {
-                    const val = e.currentTarget.value.trim();
-                    patchRule(idx, (r) => {
-                      if (!val) delete r.key;
-                      else r.key = val;
-                    });
-                  }}
-                />
-              </div>
+              {#if rulePlug && (rulePlug.params?.length ?? 0) > 0}
+                <div class="space-y-1.5 border-t border-border/60 pt-1.5">
+                  <span class="text-[10px] font-medium text-muted-foreground">
+                    Override {rulePlug.id} params
+                  </span>
+                  {#each rulePlug.params ?? [] as p (p.key)}
+                    {@const cur = getRulePluginParam(rule, p.key)}
+                    <div class="space-y-1">
+                      <label for={`rule-${idx}-wp-${p.key}`} class="text-[10.5px] font-medium text-muted-foreground">
+                        {p.label}
+                      </label>
+                      {#if p.kind === "boolean"}
+                        <Select
+                          value={cur === true ? "true" : cur === false ? "false" : "__inherit__"}
+                          options={[
+                            { value: "__inherit__", label: "Inherit default" },
+                            { value: "true", label: "Enabled (true)" },
+                            { value: "false", label: "Disabled (false)" },
+                          ]}
+                          onValueChange={(v) =>
+                            setRulePluginParam(
+                              idx,
+                              p,
+                              v === "__inherit__" ? undefined : v === "true",
+                            )}
+                        />
+                      {:else if p.kind === "enum" && p.options && p.options.length > 0}
+                        <Select
+                          value={typeof cur === "string" ? cur : "__inherit__"}
+                          options={[{ value: "__inherit__", label: "Inherit default" }, ...p.options]}
+                          onValueChange={(v) => setRulePluginParam(idx, p, v)}
+                        />
+                      {:else if p.kind === "string_list"}
+                        <Input
+                          id={`rule-${idx}-wp-${p.key}`}
+                          value={Array.isArray(cur) ? cur.join(", ") : typeof cur === "string" ? cur : ""}
+                          placeholder={p.placeholder ?? "Inherit default (comma-separated)"}
+                          class="h-7 font-mono text-[11px]"
+                          oninput={(e) => {
+                            const items = e.currentTarget.value
+                              .split(",")
+                              .map((s) => s.trim())
+                              .filter(Boolean);
+                            setRulePluginParam(idx, p, items);
+                          }}
+                        />
+                      {:else}
+                        <Input
+                          id={`rule-${idx}-wp-${p.key}`}
+                          value={cur !== undefined && cur !== null ? String(cur) : ""}
+                          placeholder={p.placeholder ?? "Inherit default"}
+                          class="h-7 font-mono text-[11px]"
+                          oninput={(e) => {
+                            const raw = e.currentTarget.value.trim();
+                            if (!raw) {
+                              setRulePluginParam(idx, p, undefined);
+                            } else if (p.kind === "integer") {
+                              const n = Number(raw);
+                              setRulePluginParam(idx, p, Number.isFinite(n) ? Math.trunc(n) : raw);
+                            } else {
+                              setRulePluginParam(idx, p, raw);
+                            }
+                          }}
+                        />
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
             {/if}
           </div>
         {/each}

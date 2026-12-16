@@ -1,20 +1,23 @@
 //! CRIWARE HCA -> 16-bit PCM WAV (`smpl` loop-point aware) `anymount_wasm_v1` plugin.
 //!
-//! Build with (default `wasmtime` JIT + SIMD128):
-//! ```bash
-//! RUSTFLAGS="-C target-feature=+simd128,+bulk-memory" \
-//!   cargo build --release --target wasm32-unknown-unknown --manifest-path plugins/hca-wav/Cargo.toml
-//! ```
-//! Place `plugins/hca-wav/target/wasm32-unknown-unknown/release/anymount_plugin_hca_wav.wasm`
-//! into `<home>/plugins/hca_wav.wasm` (or `<exe_dir>/plugins/hca_wav.wasm`), or reference it
-//! directly with `plugin_file = "..."`.
-//! For the optional `wasmi` interpreter backend (`--features wasm-wasmi`), omit `+simd128`
-//! since software-emulated v128 is slower in an interpreter.
+//! Features:
+//! - Self-describing `"anymount.descriptor"` WASM Custom Section (zero-JIT discovery + UI params);
+//! - Zero-blocking `anymount_probe()` (parses plaintext HCA header only, never runs crypto on `ls`);
+//! - Lazy first-read key resolution with strict zero-tail HCA grammar validation (zero false positives):
+//!   explicit `key` / sidecar `.hcakey` / `keys` pool -> plugin KV cache (`eff:<cookie>`,
+//!   `master_keys` × `cri.subkey`) -> 0-KB pure-analytical Type 56 ciphertext-only recovery;
+//! - Multi-instance shared `master_keys` caching via lock-free `kv_cas`.
+
+mod recovery;
 
 use std::cell::RefCell;
-use std::io::{self, Read, Seek, SeekFrom};
 
-use cridecoder::hca::{ClHca, HcaDecoder, HcaInfo, KeyTest};
+use cridecoder::hca::{ClHca, HcaInfo};
+
+use crate::recovery::{
+    HcaHeaderMeta, MASK56, derive_master_key_candidates, parse_hca_header_meta,
+    recover_key_from_frames, validate_key_strict,
+};
 
 #[link(wasm_import_module = "anymount")]
 unsafe extern "C" {
@@ -22,19 +25,57 @@ unsafe extern "C" {
     fn source_cookie() -> i64;
     fn read_source(offset: i64, dst_ptr: i32, dst_len: i32) -> i32;
     fn sibling_size(name_ptr: i32, name_len: i32) -> i64;
-    fn read_sibling(name_ptr: i32, name_len: i32, offset: i64, dst_ptr: i32, dst_len: i32) -> i32;
+    fn read_sibling(
+        name_ptr: i32,
+        name_len: i32,
+        offset: i64,
+        dst_ptr: i32,
+        dst_len: i32,
+    ) -> i32;
     fn get_param(key_ptr: i32, key_len: i32, dst_ptr: i32, dst_cap: i32) -> i32;
+    fn get_attr(key_ptr: i32, key_len: i32, dst_ptr: i32, dst_cap: i32) -> i32;
+    fn kv_get(
+        key_ptr: i32,
+        key_len: i32,
+        dst_ptr: i32,
+        dst_cap: i32,
+        ver_out_ptr: i32,
+    ) -> i32;
+    fn kv_cas(
+        key_ptr: i32,
+        key_len: i32,
+        expected_ver: i64,
+        val_ptr: i32,
+        val_len: i32,
+    ) -> i64;
 }
 
 const ABI_VERSION: i32 = 1;
-const DESCRIPTOR_JSON: &[u8] = br#"{"id":"hca_wav","name":"CRIWARE HCA -> WAV","description":"Decode CRIWARE HCA audio to random-access 16-bit PCM WAV with optional smpl loop points and multi-key resolution.","input_exts":[".hca"],"output_ext":".wav"}"#;
+
+const DESCRIPTOR_BYTES: &[u8] = br#"{"abi_version":1,"id":"hca_wav","name":"CRIWARE HCA -> WAV","description":"Decode CRIWARE HCA audio to random-access 16-bit PCM WAV with smpl loop points, AWB subkey support, and automatic Type 56 key recovery.","input_exts":[".hca"],"output_ext":".wav","params":[{"key":"auto_recover","label":"Auto-recover Type 56 key","kind":"boolean","default":true,"description":"Automatically recover unknown HCA Type 56 keys from ciphertext on first read and cache derived master keys across tracks."},{"key":"emit_smpl","label":"Embed WAV smpl loop","kind":"boolean","default":true,"description":"Append a standard WAV smpl chunk when the HCA track contains loop points."},{"key":"key","label":"Decryption key","kind":"string","secret":true,"placeholder":"0x... or ${env:HCA_KEY}","description":"Optional explicit 64-bit HCA decryption key (overrides auto-recovery)."},{"key":"keys","label":"Candidate key pool","kind":"string_list","advanced":true,"placeholder":"0x1234..., 0x5678...","description":"Additional candidate keys tried before ciphertext recovery (also supports sidecar .hcakey)."},{"key":"subkey","label":"Override AWB subkey","kind":"string","advanced":true,"placeholder":"0x35ef","description":"Optional 16-bit AWB subkey override when cri.subkey was not propagated from upstream."}]}"#;
+
+#[used]
+#[unsafe(link_section = "anymount.descriptor")]
+static ANYMOUNT_DESCRIPTOR: [u8; DESCRIPTOR_BYTES.len()] = {
+    let mut arr = [0u8; DESCRIPTOR_BYTES.len()];
+    let mut i = 0;
+    while i < DESCRIPTOR_BYTES.len() {
+        arr[i] = DESCRIPTOR_BYTES[i];
+        i += 1;
+    }
+    arr
+};
 
 // Probe state binary layout (16 bytes):
-//   [0..8]   u64 LE: resolved effective 64-bit HCA key (0 if unencrypted/keyless)
-//   [8]      u8:     emit_smpl flag (0 or 1)
-//   [9..12]  reserved
-//   [12..16] u32 LE: header_size
+//   [0..4]  u32 LE: header_size
+//   [4]     u8:     emit_smpl (0 or 1)
+//   [5]     u8:     needs_type56_key (0 or 1)
+//   [6..8]  u16 LE: effective AWB subkey (0 if none)
+//   [8..16] reserved
 const PROBE_STATE_LEN: usize = 16;
+
+const KV_MASTER_KEYS: &[u8] = b"master_keys";
+const MAX_CACHED_MASTER_KEYS: usize = 32;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn anymount_abi_version() -> i32 {
@@ -63,18 +104,6 @@ pub extern "C" fn anymount_dealloc(ptr: i32, size: i32) {
     unsafe {
         let _ = Vec::from_raw_parts(ptr as usize as *mut u8, 0, len);
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn anymount_describe(dst_ptr: i32, dst_cap: i32) -> i32 {
-    if dst_ptr == 0 || dst_cap <= 0 {
-        return DESCRIPTOR_JSON.len() as i32;
-    }
-    let n = DESCRIPTOR_JSON.len().min(dst_cap as usize);
-    // SAFETY: Host provides a valid writable linear-memory buffer of `dst_cap` bytes.
-    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr as usize as *mut u8, n) };
-    dst.copy_from_slice(&DESCRIPTOR_JSON[..n]);
-    DESCRIPTOR_JSON.len() as i32
 }
 
 fn host_source_size() -> u64 {
@@ -129,127 +158,160 @@ fn host_get_param(key: &str) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-fn host_read_sibling_all(name: &str, max_bytes: usize) -> Option<Vec<u8>> {
-    let sz = unsafe { sibling_size(name.as_ptr() as usize as i32, name.len() as i32) };
-    if sz <= 0 || (sz as usize) > max_bytes {
+fn host_get_attr(key: &str) -> Option<String> {
+    let needed = unsafe { get_attr(key.as_ptr() as usize as i32, key.len() as i32, 0, 0) };
+    if needed < 0 {
         return None;
     }
-    let total = sz as usize;
-    let mut buf = vec![0u8; total];
-    let mut off = 0usize;
-    while off < total {
+    let len = needed as usize;
+    if len == 0 {
+        return Some(String::new());
+    }
+    let mut buf = vec![0u8; len];
+    let got = unsafe {
+        get_attr(
+            key.as_ptr() as usize as i32,
+            key.len() as i32,
+            buf.as_mut_ptr() as usize as i32,
+            len as i32,
+        )
+    };
+    if got < 0 {
+        return None;
+    }
+    buf.truncate((got as usize).min(len));
+    String::from_utf8(buf).ok()
+}
+
+fn host_sibling_size(name: &str) -> Option<u64> {
+    let sz = unsafe { sibling_size(name.as_ptr() as usize as i32, name.len() as i32) };
+    if sz < 0 { None } else { Some(sz as u64) }
+}
+
+fn host_read_sibling_all(name: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let sz = host_sibling_size(name)? as usize;
+    if sz == 0 || sz > max_bytes {
+        return None;
+    }
+    let mut buf = vec![0u8; sz];
+    let mut filled = 0usize;
+    while filled < sz {
         let n = unsafe {
             read_sibling(
                 name.as_ptr() as usize as i32,
                 name.len() as i32,
-                off as i64,
-                buf.as_mut_ptr().add(off) as usize as i32,
-                (total - off) as i32,
+                filled as i64,
+                buf.as_mut_ptr().add(filled) as usize as i32,
+                (sz - filled) as i32,
             )
         };
         if n <= 0 {
-            break;
+            return None;
         }
-        off += n as usize;
+        filled += n as usize;
     }
-    buf.truncate(off);
     Some(buf)
 }
 
-/// Minimal `Read + Seek` adapter over host `read_source` for `cridecoder::HcaDecoder::test_key`.
-struct HostSourceReader {
-    pos: u64,
-    len: u64,
+fn host_kv_get(key: &[u8]) -> Option<(u64, Vec<u8>)> {
+    let mut ver_bytes = [0u8; 8];
+    let needed = unsafe {
+        kv_get(
+            key.as_ptr() as usize as i32,
+            key.len() as i32,
+            0,
+            0,
+            ver_bytes.as_mut_ptr() as usize as i32,
+        )
+    };
+    if needed < 0 {
+        return None;
+    }
+    let len = needed as usize;
+    let mut buf = vec![0u8; len];
+    let got = unsafe {
+        kv_get(
+            key.as_ptr() as usize as i32,
+            key.len() as i32,
+            if len == 0 { 0 } else { buf.as_mut_ptr() as usize as i32 },
+            len as i32,
+            ver_bytes.as_mut_ptr() as usize as i32,
+        )
+    };
+    if got < 0 {
+        return None;
+    }
+    buf.truncate((got as usize).min(len));
+    Some((u64::from_le_bytes(ver_bytes), buf))
 }
 
-impl HostSourceReader {
-    fn new(len: u64) -> Self {
-        Self { pos: 0, len }
+fn host_kv_cas(key: &[u8], expected_ver: i64, val: &[u8]) -> i64 {
+    unsafe {
+        kv_cas(
+            key.as_ptr() as usize as i32,
+            key.len() as i32,
+            expected_ver,
+            if val.is_empty() { 0 } else { val.as_ptr() as usize as i32 },
+            val.len() as i32,
+        )
     }
 }
 
-impl Read for HostSourceReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.len || buf.is_empty() {
-            return Ok(0);
-        }
-        let want = ((self.len - self.pos) as usize).min(buf.len());
-        let n = unsafe {
-            read_source(
-                self.pos as i64,
-                buf.as_mut_ptr() as usize as i32,
-                want as i32,
-            )
-        };
-        if n < 0 {
-            return Err(io::Error::other(format!("host read_source failed ({n})")));
-        }
-        let n = n as usize;
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seek for HostSourceReader {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let next: i128 = match pos {
-            SeekFrom::Start(o) => o as i128,
-            SeekFrom::End(d) => self.len as i128 + d as i128,
-            SeekFrom::Current(d) => self.pos as i128 + d as i128,
-        };
-        if next < 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
-        }
-        self.pos = next as u64;
-        Ok(self.pos)
-    }
-}
-
-fn parse_u64_key(raw: &str) -> Option<u64> {
-    let s = raw.trim();
+fn parse_u64_single(s: &str) -> Option<u64> {
+    let s = s.trim();
     if s.is_empty() {
         return None;
     }
-    // Support "high:low" / "high,low" 32-bit split notation (ffmpeg / vgmstream style)
-    if let Some((a, b)) = s.split_once(':').or_else(|| s.split_once(',')) {
-        let hi = parse_u64_single(a)? as u32;
-        let lo = parse_u64_single(b)? as u32;
-        return Some(((hi as u64) << 32) | (lo as u64));
-    }
-    parse_u64_single(s)
-}
-
-fn parse_u64_single(raw: &str) -> Option<u64> {
-    let s = raw.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16).ok();
-    }
-    // If it contains hex letters a-f/A-F or is exactly 16 hex digits, parse as hex; otherwise decimal.
-    if s.bytes().any(|b| b.is_ascii_alphabetic()) || (s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if (s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        || s.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'))
+    {
         u64::from_str_radix(s, 16).ok()
     } else {
         s.parse::<u64>().ok()
     }
 }
 
-fn combine_subkey(keycode: u64, subkey: u64) -> u64 {
+fn parse_u64_key(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((a, b)) = s.split_once(':') {
+        let hi = parse_u64_single(a)?;
+        let lo = parse_u64_single(b)?;
+        return Some((hi << 32) | (lo & 0xFFFF_FFFF));
+    }
+    parse_u64_single(s)
+}
+
+fn combine_subkey(keycode: u64, subkey: u16) -> u64 {
     if subkey != 0 {
-        keycode.wrapping_mul((subkey << 16) | (((!subkey) as u16 as u64).wrapping_add(2)))
+        let s = subkey as u64;
+        keycode.wrapping_mul((s << 16) | ((!subkey).wrapping_add(2) as u64))
     } else {
         keycode
     }
 }
 
-fn parse_hcakey_bytes(bytes: &[u8], out: &mut Vec<(u64, u64)>) {
-    // vgmstream binary `.hcakey`: 8 bytes BE key (+ optional 2 bytes BE subkey)
-    if bytes.len() == 8 && bytes.iter().any(|&b| !b.is_ascii_graphic() && !b.is_ascii_whitespace()) {
+fn parse_hcakey_bytes(bytes: &[u8], out: &mut Vec<(u64, u16)>) {
+    if bytes.len() == 8
+        && bytes
+            .iter()
+            .any(|&b| !b.is_ascii_graphic() && !b.is_ascii_whitespace())
+    {
         let key = u64::from_be_bytes(bytes[..8].try_into().unwrap());
         out.push((key, 0));
         return;
     }
-    if bytes.len() == 10 && bytes.iter().any(|&b| !b.is_ascii_graphic() && !b.is_ascii_whitespace()) {
+    if bytes.len() == 10
+        && bytes
+            .iter()
+            .any(|&b| !b.is_ascii_graphic() && !b.is_ascii_whitespace())
+    {
         let key = u64::from_be_bytes(bytes[..8].try_into().unwrap());
-        let sub = u16::from_be_bytes(bytes[8..10].try_into().unwrap()) as u64;
+        let sub = u16::from_be_bytes(bytes[8..10].try_into().unwrap());
         out.push((key, sub));
         return;
     }
@@ -263,28 +325,39 @@ fn parse_hcakey_bytes(bytes: &[u8], out: &mut Vec<(u64, u64)>) {
             if let Some(k_str) = parts.next()
                 && let Some(k) = parse_u64_key(k_str)
             {
-                let sub = parts.next().and_then(parse_u64_single).unwrap_or(0);
+                let sub = parts
+                    .next()
+                    .and_then(parse_u64_single)
+                    .map(|v| v as u16)
+                    .unwrap_or(0);
                 out.push((k, sub));
             }
         }
     }
 }
 
-fn collect_key_candidates() -> Vec<(u64, u64)> {
-    let mut cands: Vec<(u64, u64)> = Vec::new();
-    let global_subkey = host_get_param("subkey")
+fn resolve_effective_subkey() -> u16 {
+    if let Some(v) = host_get_param("subkey").as_deref().and_then(parse_u64_single) {
+        return v as u16;
+    }
+    if let Some(v) = host_get_attr("cri.subkey")
         .as_deref()
         .and_then(parse_u64_single)
-        .unwrap_or(0);
+    {
+        return v as u16;
+    }
+    0
+}
 
-    // 1. Explicit `key` / `keycode` param
+fn collect_explicit_key_candidates(default_subkey: u16) -> Vec<(u64, u16)> {
+    let mut cands: Vec<(u64, u16)> = Vec::new();
+
     if let Some(raw) = host_get_param("key").or_else(|| host_get_param("keycode"))
         && let Some(k) = parse_u64_key(&raw)
     {
-        cands.push((k, global_subkey));
+        cands.push((k, default_subkey));
     }
 
-    // 2. Sidecar `.hcakey` / `hcakey.txt` / `<stem>.hcakey` in the same VFS directory
     for sidecar in [".hcakey", "hcakey.txt"] {
         if let Some(bytes) = host_read_sibling_all(sidecar, 256 * 1024) {
             parse_hcakey_bytes(&bytes, &mut cands);
@@ -301,21 +374,18 @@ fn collect_key_candidates() -> Vec<(u64, u64)> {
         }
     }
 
-    // 3. Candidate key pool (`keys` param merged by host from inline `keys` + `key_file`)
     if let Some(raw_pool) = host_get_param("keys") {
         parse_hcakey_bytes(raw_pool.as_bytes(), &mut cands);
     }
 
-    // Apply global subkey fallback when candidate had subkey == 0 and global_subkey != 0
-    if global_subkey != 0 {
-        let mut with_sub = Vec::with_capacity(cands.len());
-        for (k, s) in cands {
-            with_sub.push((k, if s != 0 { s } else { global_subkey }));
+    if default_subkey != 0 {
+        for pair in &mut cands {
+            if pair.1 == 0 {
+                pair.1 = default_subkey;
+            }
         }
-        cands = with_sub;
     }
 
-    // Deduplicate preserving order
     let mut dedup = Vec::with_capacity(cands.len());
     for pair in cands {
         if !dedup.contains(&pair) {
@@ -323,40 +393,6 @@ fn collect_key_candidates() -> Vec<(u64, u64)> {
         }
     }
     dedup
-}
-
-fn resolve_hca_key(src_size: u64, info: &HcaInfo) -> u64 {
-    if !info.encryption_enabled {
-        return 0;
-    }
-    let cands = collect_key_candidates();
-    if cands.is_empty() {
-        return 0;
-    }
-    if cands.len() == 1 {
-        return combine_subkey(cands[0].0, cands[0].1);
-    }
-    // Score candidates with `cridecoder::HcaDecoder::test_key` (vgmstream-grade multi-frame check)
-    let Ok(mut dec) = HcaDecoder::from_reader(HostSourceReader::new(src_size)) else {
-        return combine_subkey(cands[0].0, cands[0].1);
-    };
-    let mut kt = KeyTest::default();
-    let mut best_effective = combine_subkey(cands[0].0, cands[0].1);
-    let mut best_score = 0i32;
-    for &(keycode, subkey) in &cands {
-        kt.key = keycode;
-        kt.subkey = subkey;
-        kt.best_score = best_score;
-        dec.test_key(&mut kt);
-        if kt.best_score > 0 && (best_score <= 0 || kt.best_score < best_score) {
-            best_score = kt.best_score;
-            best_effective = combine_subkey(keycode, subkey);
-            if best_score <= 10 {
-                break;
-            }
-        }
-    }
-    best_effective
 }
 
 fn parse_bool_param(name: &str, default: bool) -> bool {
@@ -368,6 +404,209 @@ fn parse_bool_param(name: &str, default: bool) -> bool {
         },
         None => default,
     }
+}
+
+fn eff_kv_key(cookie: u64) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[0..4].copy_from_slice(b"eff:");
+    out[4..12].copy_from_slice(&cookie.to_le_bytes());
+    out
+}
+
+fn kv_get_cached_effective_key(cookie: u64) -> Option<u64> {
+    let key = eff_kv_key(cookie);
+    let (_, val) = host_kv_get(&key)?;
+    if val.len() == 8 {
+        Some(u64::from_le_bytes(val.try_into().ok()?))
+    } else {
+        None
+    }
+}
+
+fn kv_store_effective_key(cookie: u64, effective_key: u64) {
+    let key = eff_kv_key(cookie);
+    let _ = host_kv_cas(&key, -1, &effective_key.to_le_bytes());
+}
+
+fn kv_get_master_keys() -> Vec<u64> {
+    let Some((_, val)) = host_kv_get(KV_MASTER_KEYS) else {
+        return Vec::new();
+    };
+    val.as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect()
+}
+
+fn kv_insert_master_keys(new_keys: &[u64]) {
+    if new_keys.is_empty() {
+        return;
+    }
+    for _ in 0..8 {
+        let (ver, mut keys) = match host_kv_get(KV_MASTER_KEYS) {
+            Some((v, raw)) => (
+                v as i64,
+                raw.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| u64::from_le_bytes(*c))
+                    .collect::<Vec<_>>(),
+            ),
+            None => (0i64, Vec::new()),
+        };
+        let mut changed = false;
+        for &mk in new_keys {
+            let mk = mk & MASK56;
+            if mk == 0 {
+                continue;
+            }
+            if let Some(pos) = keys.iter().position(|&k| k == mk) {
+                if pos != 0 {
+                    keys.remove(pos);
+                    keys.insert(0, mk);
+                    changed = true;
+                }
+            } else {
+                keys.insert(0, mk);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        keys.truncate(MAX_CACHED_MASTER_KEYS);
+        let mut encoded = Vec::with_capacity(keys.len() * 8);
+        for k in &keys {
+            encoded.extend_from_slice(&k.to_le_bytes());
+        }
+        if host_kv_cas(KV_MASTER_KEYS, ver, &encoded) > 0 {
+            return;
+        }
+    }
+}
+
+/// Samples contiguous frame windows evenly spread across the file (minimizing host `read_source`
+/// syscalls while capturing up to `max_frames` non-empty frames for validation/recovery).
+fn sample_non_empty_frames(
+    meta: &HcaHeaderMeta,
+    src_size: u64,
+    max_frames: usize,
+) -> Result<Vec<Vec<u8>>, i32> {
+    let fsz = meta.frame_size;
+    let avail = ((src_size.saturating_sub(meta.header_size as u64)) / fsz as u64) as usize;
+    if avail == 0 {
+        return Ok(Vec::new());
+    }
+    let want = avail.min(max_frames);
+    let windows = if want <= 128 { 1 } else { 8usize.min(avail) };
+    let frames_per_win = want.div_ceil(windows).min(avail);
+    let mut out = Vec::with_capacity(want);
+    let mut chunk = Vec::new();
+    for w in 0..windows {
+        let start_frame = if windows == 1 {
+            0
+        } else {
+            w * (avail.saturating_sub(frames_per_win)) / (windows - 1)
+        };
+        let count = frames_per_win.min(avail.saturating_sub(start_frame));
+        if count == 0 {
+            continue;
+        }
+        let byte_off = meta.header_size as u64 + start_frame as u64 * fsz as u64;
+        chunk.resize(count * fsz, 0);
+        host_read_source_exact(byte_off, &mut chunk)?;
+        for i in 0..count {
+            let f = &chunk[i * fsz..(i + 1) * fsz];
+            if f.len() >= 6 && f[2..fsz - 2].iter().any(|&b| b != 0) {
+                out.push(f.to_vec());
+                if out.len() >= max_frames {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Lazily resolves and strictly validates a Type 56 effective decryption key on first read.
+fn resolve_type56_key_lazy(
+    cookie: u64,
+    src_size: u64,
+    meta: &HcaHeaderMeta,
+    subkey: u16,
+) -> Result<u64, i32> {
+    // 1. Fast path: per-file effective key already cached in host KV
+    if let Some(cached) = kv_get_cached_effective_key(cookie) {
+        return Ok(cached);
+    }
+
+    // Read a tiny validation sample (up to 16 non-empty frames) first
+    let quick_frames_owned = sample_non_empty_frames(meta, src_size, 24)?;
+    let quick_refs: Vec<&[u8]> = quick_frames_owned.iter().map(Vec::as_slice).collect();
+
+    // 2. Explicit user key / sidecar `.hcakey` / `keys` pool
+    let explicit = collect_explicit_key_candidates(subkey);
+    if !explicit.is_empty() {
+        if quick_refs.is_empty() {
+            // Pure silence file: trust the first explicit key directly
+            let eff = combine_subkey(explicit[0].0, explicit[0].1);
+            kv_store_effective_key(cookie, eff);
+            return Ok(eff);
+        }
+        for &(keycode, cand_sub) in &explicit {
+            let eff = combine_subkey(keycode, cand_sub);
+            if validate_key_strict(meta, &quick_refs, eff) {
+                kv_store_effective_key(cookie, eff);
+                kv_insert_master_keys(&[keycode]);
+                return Ok(eff);
+            }
+            // Also test raw `keycode` directly in case user already pre-multiplied the subkey
+            if cand_sub != 0 && validate_key_strict(meta, &quick_refs, keycode) {
+                kv_store_effective_key(cookie, keycode);
+                let derived = derive_master_key_candidates(keycode, cand_sub);
+                kv_insert_master_keys(&derived);
+                return Ok(keycode);
+            }
+        }
+    }
+
+    // 3. Shared cached `master_keys` × `subkey` (< 0.5 ms check)
+    if !quick_refs.is_empty() {
+        for mk in kv_get_master_keys() {
+            let eff = combine_subkey(mk, subkey);
+            if validate_key_strict(meta, &quick_refs, eff) {
+                kv_store_effective_key(cookie, eff);
+                return Ok(eff);
+            }
+            if subkey != 0 && validate_key_strict(meta, &quick_refs, mk) {
+                kv_store_effective_key(cookie, mk);
+                return Ok(mk);
+            }
+        }
+    }
+
+    // 4. 0-KB pure-analytical ciphertext-only Type 56 recovery (when `auto_recover = true`)
+    if parse_bool_param("auto_recover", true) {
+        let stat_owned = if meta.frame_count <= 24 {
+            quick_frames_owned
+        } else {
+            sample_non_empty_frames(meta, src_size, 1536)?
+        };
+        if stat_owned.is_empty() {
+            return Ok(0);
+        }
+        let stat_refs: Vec<&[u8]> = stat_owned.iter().map(Vec::as_slice).collect();
+        if let Some(eff_key) = recover_key_from_frames(meta, &stat_refs) {
+            kv_store_effective_key(cookie, eff_key);
+            let derived = derive_master_key_candidates(eff_key, subkey);
+            kv_insert_master_keys(&derived);
+            return Ok(eff_key);
+        }
+    }
+
+    // Distinct error code (-5): Type 56 key unavailable / could not be verified (never emit noise)
+    Err(-5)
 }
 
 fn total_valid_samples(info: &HcaInfo) -> u64 {
@@ -390,12 +629,12 @@ fn build_wav_header(info: &HcaInfo, total_pcm_bytes: u64, smpl_len: usize) -> [u
     h[8..12].copy_from_slice(b"WAVE");
     h[12..16].copy_from_slice(b"fmt ");
     h[16..20].copy_from_slice(&16u32.to_le_bytes());
-    h[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    h[20..22].copy_from_slice(&1u16.to_le_bytes());
     h[22..24].copy_from_slice(&channels.to_le_bytes());
     h[24..28].copy_from_slice(&sample_rate.to_le_bytes());
     h[28..32].copy_from_slice(&byte_rate.to_le_bytes());
     h[32..34].copy_from_slice(&block_align.to_le_bytes());
-    h[34..36].copy_from_slice(&16u16.to_le_bytes()); // 16-bit
+    h[34..36].copy_from_slice(&16u16.to_le_bytes());
     h[36..40].copy_from_slice(b"data");
     h[40..44].copy_from_slice(&data_size.to_le_bytes());
     h
@@ -422,17 +661,16 @@ fn build_smpl_chunk(info: &HcaInfo, emit_smpl: bool) -> Vec<u8> {
 
     let mut out = vec![0u8; 68];
     out[0..4].copy_from_slice(b"smpl");
-    out[4..8].copy_from_slice(&60u32.to_le_bytes()); // chunk payload size
+    out[4..8].copy_from_slice(&60u32.to_le_bytes());
     out[16..20].copy_from_slice(&sample_period_ns.to_le_bytes());
-    out[20..24].copy_from_slice(&60u32.to_le_bytes()); // MIDI unity note (C4)
-    out[36..40].copy_from_slice(&1u32.to_le_bytes()); // num sample loops = 1
-    // SampleLoop entry at offset 44 (24 bytes):
-    out[44..48].copy_from_slice(&0u32.to_le_bytes()); // cue point id
-    out[48..52].copy_from_slice(&0u32.to_le_bytes()); // type = forward loop
+    out[20..24].copy_from_slice(&60u32.to_le_bytes());
+    out[36..40].copy_from_slice(&1u32.to_le_bytes());
+    out[44..48].copy_from_slice(&0u32.to_le_bytes());
+    out[48..52].copy_from_slice(&0u32.to_le_bytes());
     out[52..56].copy_from_slice(&(start_sample.min(u32::MAX as u64) as u32).to_le_bytes());
     out[56..60].copy_from_slice(&(end_sample.min(u32::MAX as u64) as u32).to_le_bytes());
-    out[60..64].copy_from_slice(&0u32.to_le_bytes()); // fraction
-    out[64..68].copy_from_slice(&0u32.to_le_bytes()); // play count = 0 (infinite)
+    out[60..64].copy_from_slice(&0u32.to_le_bytes());
+    out[64..68].copy_from_slice(&0u32.to_le_bytes());
     out
 }
 
@@ -469,6 +707,24 @@ pub extern "C" fn anymount_probe(out_meta_ptr: i32, out_meta_cap: i32) -> i64 {
         return -1;
     }
 
+    let hdr_meta = parse_hca_header_meta(&full_hdr);
+    let needs_type56 = hdr_meta.as_ref().is_some_and(|m| m.ciph_type == 56);
+    let subkey = if needs_type56 {
+        // Touch sidecar names cheaply so probe cache invalidates if `.hcakey` is added/edited.
+        let _ = host_sibling_size(".hcakey");
+        let _ = host_sibling_size("hcakey.txt");
+        if let Some(fname) = host_get_param("file_name") {
+            let stem = match fname.rfind('.') {
+                Some(i) if i > 0 => &fname[..i],
+                _ => fname.as_str(),
+            };
+            let _ = host_sibling_size(&format!("{stem}.hcakey"));
+        }
+        resolve_effective_subkey()
+    } else {
+        0
+    };
+
     let emit_smpl = parse_bool_param("emit_smpl", true);
     let smpl_len = if emit_smpl && info.loop_enabled { 68 } else { 0 };
     let total_samples = total_valid_samples(&info);
@@ -479,14 +735,13 @@ pub extern "C" fn anymount_probe(out_meta_ptr: i32, out_meta_cap: i32) -> i64 {
         return -1;
     };
 
-    let effective_key = resolve_hca_key(src_size, &info);
-
     if out_meta_ptr != 0 && (out_meta_cap as usize) >= 4 + PROBE_STATE_LEN {
         let mut state = [0u8; 4 + PROBE_STATE_LEN];
         state[0..4].copy_from_slice(&(PROBE_STATE_LEN as u32).to_le_bytes());
-        state[4..12].copy_from_slice(&effective_key.to_le_bytes());
-        state[12] = u8::from(emit_smpl);
-        state[16..20].copy_from_slice(&(header_size as u32).to_le_bytes());
+        state[4..8].copy_from_slice(&(header_size as u32).to_le_bytes());
+        state[8] = u8::from(emit_smpl);
+        state[9] = u8::from(needs_type56);
+        state[10..12].copy_from_slice(&subkey.to_le_bytes());
         // SAFETY: Host provided a valid writable buffer of at least `4 + PROBE_STATE_LEN` bytes.
         let dst = unsafe {
             std::slice::from_raw_parts_mut(out_meta_ptr as usize as *mut u8, 4 + PROBE_STATE_LEN)
@@ -499,8 +754,8 @@ pub extern "C" fn anymount_probe(out_meta_ptr: i32, out_meta_cap: i32) -> i64 {
 
 struct CachedDecoder {
     cookie: u64,
-    effective_key: u64,
     emit_smpl: bool,
+    subkey: u16,
     info: HcaInfo,
     hca: Box<ClHca>,
     wav_header: [u8; 44],
@@ -508,17 +763,30 @@ struct CachedDecoder {
     total_pcm_bytes: u64,
     total_wav_bytes: u64,
     next_block: u32,
-    /// Block index whose decoded PCM currently sits in `pcm_buf` (avoids resetting & re-decoding
-    /// the boundary block across consecutive unaligned sequential read chunks).
     pcm_block: Option<u32>,
     pcm_buf: Vec<i16>,
     raw_buf: Vec<u8>,
 }
 
 impl CachedDecoder {
-    fn init(cookie: u64, effective_key: u64, emit_smpl: bool, header_size: usize) -> Result<Self, i32> {
+    fn init(
+        cookie: u64,
+        header_size: usize,
+        emit_smpl: bool,
+        needs_type56: bool,
+        subkey: u16,
+    ) -> Result<Self, i32> {
+        let src_size = host_source_size();
         let mut full_hdr = vec![0u8; header_size];
         host_read_source_exact(0, &mut full_hdr)?;
+
+        let effective_key = if needs_type56 {
+            let meta = parse_hca_header_meta(&full_hdr).ok_or(-3)?;
+            resolve_type56_key_lazy(cookie, src_size, &meta, subkey)?
+        } else {
+            0
+        };
+
         let mut hca = Box::new(ClHca::new());
         hca.decode_header(&full_hdr).map_err(|_| -3)?;
         if effective_key != 0 {
@@ -533,8 +801,8 @@ impl CachedDecoder {
         let pcm_buf = vec![0i16; info.channel_count as usize * info.samples_per_block];
         Ok(Self {
             cookie,
-            effective_key,
             emit_smpl,
+            subkey,
             info,
             hca,
             wav_header,
@@ -576,8 +844,7 @@ impl CachedDecoder {
         if copy_byte_start >= copy_byte_end {
             return;
         }
-        // WASM32 is strictly little-endian, so `&[i16]` is already wire-format 16-bit LE PCM.
-        // SAFETY: `self.pcm_buf` is a valid initialized `[i16]` slice of `len * 2` bytes.
+        // SAFETY: `self.pcm_buf` is initialized `[i16]` on strictly little-endian WASM32.
         let pcm_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(
                 self.pcm_buf.as_ptr().cast::<u8>(),
@@ -596,11 +863,12 @@ impl CachedDecoder {
         if dst.is_empty() || offset >= self.total_wav_bytes {
             return Ok(0);
         }
-        let end = offset.saturating_add(dst.len() as u64).min(self.total_wav_bytes);
+        let end = offset
+            .saturating_add(dst.len() as u64)
+            .min(self.total_wav_bytes);
         let total_out = (end - offset) as usize;
         let mut written = 0usize;
 
-        // 1. WAV Header region [0 .. 44)
         if offset < 44 {
             let h_start = offset as usize;
             let h_end = (end.min(44)) as usize;
@@ -609,7 +877,6 @@ impl CachedDecoder {
             written += n;
         }
 
-        // 2. PCM Data region [44 .. 44 + total_pcm_bytes)
         let pcm_end_abs = 44 + self.total_pcm_bytes;
         let cur_abs = offset + written as u64;
         if cur_abs < pcm_end_abs && written < total_out {
@@ -628,8 +895,6 @@ impl CachedDecoder {
             let last_block = (((last_trimmed_sample + delay) / spb) as u32)
                 .min(self.info.block_count.saturating_sub(1));
 
-            // If `first_block` is already decoded in `self.pcm_buf`, emit its remaining tail
-            // without resetting the live IMDCT state or re-reading the boundary block!
             let decode_first = if self.pcm_block == Some(first_block) {
                 self.emit_block_pcm(first_block, offset, pcm_req_start, pcm_req_end, dst);
                 first_block.saturating_add(1)
@@ -638,7 +903,6 @@ impl CachedDecoder {
             };
 
             if decode_first <= last_block {
-                // Decide if we can reuse sequential live IMDCT state or need 1-block preroll
                 let fetch_start_block = if self.next_block == decode_first {
                     decode_first
                 } else {
@@ -663,7 +927,6 @@ impl CachedDecoder {
                     self.next_block = b + 1;
 
                     if b < decode_first {
-                        // Preroll block only primes IMDCT overlap state
                         continue;
                     }
 
@@ -675,7 +938,6 @@ impl CachedDecoder {
             written += (pcm_req_end - pcm_req_start) as usize;
         }
 
-        // 3. Optional WAV `smpl` loop chunk [44 + total_pcm_bytes .. total_wav_bytes)
         let cur_abs = offset + written as u64;
         if cur_abs >= pcm_end_abs && written < total_out && !self.smpl_chunk.is_empty() {
             let s_start = (cur_abs - pcm_end_abs) as usize;
@@ -708,27 +970,26 @@ pub extern "C" fn anymount_read_range(
         return -2;
     }
     // SAFETY: Host passes valid probe_state buffer of length `state_len`.
-    let state = unsafe { std::slice::from_raw_parts(state_ptr as usize as *const u8, state_len as usize) };
-    let effective_key = u64::from_le_bytes(state[0..8].try_into().unwrap());
-    let emit_smpl = state[8] != 0;
-    let header_size = u32::from_le_bytes(state[12..16].try_into().unwrap()) as usize;
+    let state =
+        unsafe { std::slice::from_raw_parts(state_ptr as usize as *const u8, state_len as usize) };
+    let header_size = u32::from_le_bytes(state[0..4].try_into().unwrap()) as usize;
+    let emit_smpl = state[4] != 0;
+    let needs_type56 = state[5] != 0;
+    let subkey = u16::from_le_bytes(state[6..8].try_into().unwrap());
     let cookie = host_source_cookie();
 
     // SAFETY: Host provides valid writable output slice of length `dst_len`.
-    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr as usize as *mut u8, dst_len as usize) };
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(dst_ptr as usize as *mut u8, dst_len as usize) };
 
     CACHED_DECODER.with(|cell| {
         let mut guard = cell.borrow_mut();
         let need_init = match guard.as_ref() {
-            Some(c) => {
-                c.cookie != cookie
-                    || c.effective_key != effective_key
-                    || c.emit_smpl != emit_smpl
-            }
+            Some(c) => c.cookie != cookie || c.emit_smpl != emit_smpl || c.subkey != subkey,
             None => true,
         };
         if need_init {
-            match CachedDecoder::init(cookie, effective_key, emit_smpl, header_size) {
+            match CachedDecoder::init(cookie, header_size, emit_smpl, needs_type56, subkey) {
                 Ok(dec) => *guard = Some(dec),
                 Err(code) => return code,
             }

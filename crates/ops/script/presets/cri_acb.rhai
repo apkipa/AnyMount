@@ -129,6 +129,15 @@ fn parse_utf(rd, base_off, wanted_cols) {
     rows
 }
 
+fn hex_u16(v) {
+    let digits = "0123456789abcdef";
+    let d3 = (v >> 12) & 0xF;
+    let d2 = (v >> 8) & 0xF;
+    let d1 = (v >> 4) & 0xF;
+    let d0 = v & 0xF;
+    "0x" + digits[d3..d3 + 1] + digits[d2..d2 + 1] + digits[d1..d1 + 1] + digits[d0..d0 + 1]
+}
+
 fn parse_afs2_index(rd, base_off) {
     rd.seek(base_off);
     rd.assert_magic("AFS2");
@@ -137,9 +146,10 @@ fn parse_afs2_index(rd, base_off) {
     let id_size = rd.u8();
     let _pad = rd.u8();
     let count = rd.u32_le();
+    let subkey = 0;
     let align = if version >= 2 {
         let a = rd.u16_le();
-        let _subkey = rd.u16_le();
+        subkey = rd.u16_le();
         a
     } else {
         rd.u32_le()
@@ -173,7 +183,8 @@ fn parse_afs2_index(rd, base_off) {
         by_id[`${ids[i]}`] = entry;
         ordered.push(entry);
     }
-    #{ by_id: by_id, ordered: ordered }
+    let attrs = if subkey != 0 { #{ "cri.subkey": hex_u16(subkey) } } else { #{} };
+    #{ by_id: by_id, ordered: ordered, subkey: subkey, attrs: attrs }
 }
 
 fn detect_audio_ext(rd, off, len) {
@@ -414,7 +425,8 @@ for cn in cue_names {
         }
         used_paths[path] = true;
 
-        emit(path, target_rd.slice(off, len));
+        let target_attrs = if from_ext { ext_awb["attrs"] } else { mem_awb["attrs"] };
+        emit(path, target_rd.slice(off, len), target_attrs);
         if from_ext {
             used_ext[`${awb_id}`] = true;
             // For Streaming == 2 (prefetch), mark its paired embedded prefetch snippet as consumed
@@ -433,7 +445,7 @@ if ext_awb != () {
         let k = `${entry[0]}`;
         if k in used_ext { continue; }
         let ext = detect_audio_ext(ext_rd, entry[1], entry[2]);
-        emit(`stream_${pad4(entry[0])}${ext}`, ext_rd.slice(entry[1], entry[2]));
+        emit(`stream_${pad4(entry[0])}${ext}`, ext_rd.slice(entry[1], entry[2]), ext_awb["attrs"]);
     }
 }
 if mem_awb != () {
@@ -441,6 +453,6 @@ if mem_awb != () {
         let k = `${entry[0]}`;
         if k in used_mem { continue; }
         let ext = detect_audio_ext(r, entry[1], entry[2]);
-        emit(`memory_${pad4(entry[0])}${ext}`, r.slice(entry[1], entry[2]));
+        emit(`memory_${pad4(entry[0])}${ext}`, r.slice(entry[1], entry[2]), mem_awb["attrs"]);
     }
 }

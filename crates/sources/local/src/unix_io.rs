@@ -197,6 +197,7 @@ pub(crate) fn stat_to_node_meta(
         kind,
         timestamps: stat_timestamps(st),
         readonly_attr,
+        attrs: None,
     };
     (meta, id)
 }
@@ -619,6 +620,7 @@ fn query_fd_meta(fd: &OwnedFd, name: Arc<str>, key: NodeKey) -> VfsResult<NodeMe
         }),
         timestamps: stat_timestamps(&st),
         readonly_attr: (st.st_mode & 0o222) == 0,
+        attrs: None,
     })
 }
 

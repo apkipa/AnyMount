@@ -10,9 +10,10 @@ use anymount_archive::{
 };
 use anymount_core::{
     BlobFingerprint, BlobPlan, Bytes, ExtentSegment, ExtentTable, IoCtx, LogicalRange, MaybeAsync,
-    NodeKey, Timestamps, VfsError, VfsPath, VfsResult, XorRepeatingKeyKernel,
+    NodeAttrs, NodeKey, Timestamps, VfsError, VfsPath, VfsResult, XorRepeatingKeyKernel,
+    node_attrs_from_pairs,
 };
-use rhai::{Array, EvalAltResult};
+use rhai::{Array, EvalAltResult, Map};
 
 use crate::rhai_api::{check_non_neg_u64, err_rt};
 
@@ -502,6 +503,7 @@ pub(crate) struct TocCollector {
     sibling_sizes: Vec<u64>,
     sibling_by_name: HashMap<String, Option<usize>>,
     sibling_deps: Vec<SiblingDep>,
+    attrs_intern: HashMap<Vec<(String, String)>, NodeAttrs>,
 }
 
 impl TocCollector {
@@ -520,7 +522,35 @@ impl TocCollector {
             sibling_sizes: Vec::new(),
             sibling_by_name: HashMap::new(),
             sibling_deps: Vec::new(),
+            attrs_intern: HashMap::new(),
         }
+    }
+
+    pub(crate) fn intern_attrs(&mut self, map: &Map) -> Option<NodeAttrs> {
+        if map.is_empty() {
+            return None;
+        }
+        let mut pairs: Vec<(String, String)> = Vec::with_capacity(map.len());
+        for (k, v) in map {
+            if k.is_empty() || v.is_unit() {
+                continue;
+            }
+            pairs.push((k.to_string(), v.to_string()));
+        }
+        if pairs.is_empty() {
+            return None;
+        }
+        pairs.sort();
+        if let Some(existing) = self.attrs_intern.get(&pairs) {
+            return Some(Arc::clone(existing));
+        }
+        let attrs = node_attrs_from_pairs(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )?;
+        self.attrs_intern.insert(pairs, Arc::clone(&attrs));
+        Some(attrs)
     }
 
     /// Returns a cached sibling `(plan, size, index)` if `query_name` was already probed during
@@ -592,6 +622,7 @@ impl TocCollector {
         &mut self,
         raw_path: &str,
         plan: PlanKind,
+        attrs: Option<NodeAttrs>,
     ) -> Result<(), Box<EvalAltResult>> {
         if self.builder.entry_count() >= MAX_EMITTED_ENTRIES {
             return Err(err_rt(format!(
@@ -613,7 +644,7 @@ impl TocCollector {
         let size = plan.logical_size();
         if self
             .builder
-            .insert_file(raw_path, rec_idx, size, self.fallback_ts)
+            .insert_file_with_attrs(raw_path, rec_idx, size, self.fallback_ts, attrs)
             .map_err(|e| err_rt(e.to_string()))?
             .is_some()
         {

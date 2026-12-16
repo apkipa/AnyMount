@@ -138,6 +138,7 @@ impl CombineNode {
             kind: NodeKind::Tree,
             timestamps: Timestamps::default(),
             readonly_attr: false,
+            attrs: None,
         }
     }
 

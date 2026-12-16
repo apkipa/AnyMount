@@ -24,10 +24,12 @@ pub use node::{
     OutputNaming, WasmNode, WasmNodeOptions, WasmPolicy, WasmPolicyPatch, WasmProbePool,
 };
 pub use plugin::{
-    WasmPluginEntry, WasmPluginOrigin, WasmPluginRegistry, load_key_file, load_wasm_file,
+    WasmPluginEntry, WasmPluginOrigin, WasmPluginRegistry, inspect_wasm_file, load_wasm_file,
     resolve_home_relative_path, validate_plugin_id,
 };
 pub use runtime::{
-    ACTIVE_WASM_BACKEND, ProbeOutcome, ProbeOutput, SUPPORTED_ABI_VERSION, WasmModule,
-    WasmPluginDescriptor, WasmSandboxLimits, WasmSiblingDep,
+    ACTIVE_WASM_BACKEND, ProbeOutcome, ProbeOutput, SUPPORTED_ABI_VERSION,
+    WASM_DESCRIPTOR_SECTION, WasmModule, WasmParamDefault, WasmParamKind, WasmParamOption,
+    WasmParamSpec, WasmPluginDescriptor, WasmSandboxLimits, WasmSiblingDep,
+    parse_custom_section_descriptor,
 };
