@@ -864,6 +864,60 @@ fn build_info(duration_ms: u64) -> Vec<u8> {
     out
 }
 
+/// Builds a Windows `WAVEFORMATEX` (18 B for mono/stereo 16-bit PCM) or `WAVEFORMATEXTENSIBLE`
+/// (40 B for multichannel) blob for Matroska `A_MS/ACM` `CodecPrivate`.
+///
+/// Why `A_MS/ACM` instead of `A_PCM/INT/LIT`? Windows Media Foundation's built-in Matroska source
+/// (`mfmkvsrcsnk.dll`) has a bug when synthesizing `IMFMediaType` from `A_PCM/INT/LIT`: it computes
+/// `MF_MT_AUDIO_AVG_BYTES_PER_SECOND = sample_rate * (bits_per_sample / 8)` without multiplying by
+/// `channels`, so `MFCreateAudioRenderer` rejects stereo/multichannel PCM (`MF_E_INVALIDMEDIATYPE`
+/// -> `MF_E_TOPO_CODEC_NOT_FOUND` `0xC00D5212`), leaving Windows Media Player silent. Declaring
+/// standard `A_MS/ACM` (`wFormatTag = 0x0001 WAVE_FORMAT_PCM`) carries the exact `nAvgBytesPerSec`,
+/// works natively in Windows Media Foundation (`S_OK`), and decodes identically as `pcm_s16le` in
+/// FFmpeg, PotPlayer, VLC, and mpv.
+fn build_pcm_waveformatex(channels: u16, sample_rate: u32, bits_per_sample: u16) -> Vec<u8> {
+    let bytes_per_sample = (bits_per_sample / 8).max(1);
+    let block_align = channels.saturating_mul(bytes_per_sample);
+    let avg_bytes_per_sec = sample_rate.saturating_mul(u32::from(block_align));
+
+    if channels <= 2 && bits_per_sample <= 16 {
+        let mut out = Vec::with_capacity(18);
+        out.extend_from_slice(&0x0001u16.to_le_bytes()); // WAVE_FORMAT_PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&avg_bytes_per_sec.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // cbSize = 0
+        out
+    } else {
+        const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let channel_mask: u32 = match channels {
+            1 => 0x0004,
+            2 => 0x0003,
+            4 => 0x0033,
+            6 => 0x003F,
+            8 => 0x063F,
+            n => (1u32 << u32::from(n.min(18))) - 1,
+        };
+        let mut out = Vec::with_capacity(40);
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&avg_bytes_per_sec.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(&22u16.to_le_bytes()); // cbSize = 22
+        out.extend_from_slice(&bits_per_sample.to_le_bytes()); // wValidBitsPerSample
+        out.extend_from_slice(&channel_mask.to_le_bytes());
+        out.extend_from_slice(&KSDATAFORMAT_SUBTYPE_PCM);
+        out
+    }
+}
+
 fn build_tracks(video: &ParsedVideoTrack, audios: &[ParsedWavAudio]) -> Vec<u8> {
     let mut body = Vec::new();
 
@@ -891,12 +945,14 @@ fn build_tracks(video: &ParsedVideoTrack, audios: &[ParsedWavAudio]) -> Vec<u8> 
     // Audio tracks #2..N
     for (idx, aud) in audios.iter().enumerate() {
         let track_num = (idx + 2) as u64;
+        let wfx = build_pcm_waveformatex(aud.channels, aud.sample_rate, aud.bits_per_sample);
         let mut te = Vec::new();
         push_elem_uint(&mut te, ID_TRACK_NUMBER, track_num);
         push_elem_uint(&mut te, ID_TRACK_UID, track_num);
         push_elem_uint(&mut te, ID_TRACK_TYPE, 2); // audio
         push_elem_uint(&mut te, ID_FLAG_LACING, 0);
-        push_elem_str(&mut te, ID_CODEC_ID, "A_PCM/INT/LIT");
+        push_elem_str(&mut te, ID_CODEC_ID, "A_MS/ACM");
+        push_elem_bytes(&mut te, ID_CODEC_PRIVATE, &wfx);
         let mut a = Vec::new();
         push_elem_f64(&mut a, ID_SAMPLING_FREQUENCY, f64::from(aud.sample_rate));
         push_elem_uint(&mut a, ID_CHANNELS, u64::from(aud.channels));

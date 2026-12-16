@@ -207,7 +207,7 @@ layout = "collapse"
         let mkv = BlobExecutor::read_owned(&plan, &ctx, 0, size).await.unwrap();
         assert_eq!(&mkv[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
         assert!(mkv.windows(5).any(|w| w == b"V_VP9"));
-        assert!(mkv.windows(13).any(|w| w == b"A_PCM/INT/LIT"));
+        assert!(mkv.windows(8).any(|w| w == b"A_MS/ACM"));
         assert!(mkv.windows(4).any(|w| w == [0x1C, 0x53, 0xBB, 0x6B]));
     });
 }

@@ -163,11 +163,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(mkv.len(), mkv_size);
-            // Verify EBML magic, docType "matroska", Segment, SeekHead, V_VP9, A_PCM/INT/LIT, Cluster, Cues
+            // Verify EBML magic, docType "matroska", Segment, SeekHead, V_VP9, A_MS/ACM (PCM WFX), Cluster, Cues
             assert_eq!(&mkv[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
             assert!(mkv.windows(8).any(|w| w == b"matroska"));
             assert!(mkv.windows(5).any(|w| w == b"V_VP9"));
-            assert!(mkv.windows(13).any(|w| w == b"A_PCM/INT/LIT"));
+            assert!(mkv.windows(8).any(|w| w == b"A_MS/ACM"));
             assert!(mkv.windows(4).any(|w| w == [0x1C, 0x53, 0xBB, 0x6B]), "must contain Cues");
 
             // Random mid-file seeks spanning arena headers & upstream video/WAV payloads match full stream!
