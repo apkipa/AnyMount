@@ -30,6 +30,7 @@
   import Select from "$lib/components/ui/Select.svelte";
   import Badge from "$lib/components/ui/Badge.svelte";
   import NodeKindIcon from "$lib/components/NodeKindIcon.svelte";
+  import PathRulesEditor from "./PathRulesEditor.svelte";
   import ScriptEditorDialog from "./ScriptEditorDialog.svelte";
   import {
     api,
@@ -596,6 +597,62 @@
       .map((f) => f.id);
   }
 
+  const activeFormatsWithOptions = $derived.by(() => {
+    if (isSink || nodeSpec?.kind !== "unpack") return [];
+    const activeIds = Array.isArray(targetParams.formats)
+      ? (targetParams.formats as string[])
+      : getDefaultFormatIds();
+    return archiveFormats.filter(
+      (f) => activeIds.includes(f.id) && (f.params?.length ?? 0) > 0,
+    );
+  });
+
+  function getFormatOptionValue(formatId: string, key: string, defaultVal: unknown): string {
+    const all = targetParams.format_options;
+    if (all && typeof all === "object") {
+      const sub = (all as Record<string, unknown>)[formatId];
+      if (sub && typeof sub === "object" && key in (sub as Record<string, unknown>)) {
+        const v = (sub as Record<string, unknown>)[key];
+        if (v !== undefined && v !== null) return String(v);
+      }
+    }
+    return defaultVal != null ? String(defaultVal) : "";
+  }
+
+  function setFormatOptionValue(
+    formatId: string,
+    key: string,
+    value: string,
+    defaultVal: unknown,
+  ) {
+    mutateTargetParams((params) => {
+      const prevAll =
+        params.format_options && typeof params.format_options === "object"
+          ? { ...(params.format_options as Record<string, Record<string, unknown>>) }
+          : {};
+      const prevFmt =
+        prevAll[formatId] && typeof prevAll[formatId] === "object"
+          ? { ...prevAll[formatId] }
+          : {};
+      const defStr = defaultVal != null ? String(defaultVal) : "";
+      if (!value || value === defStr) {
+        delete prevFmt[key];
+      } else {
+        prevFmt[key] = value;
+      }
+      if (Object.keys(prevFmt).length === 0) {
+        delete prevAll[formatId];
+      } else {
+        prevAll[formatId] = prevFmt;
+      }
+      if (Object.keys(prevAll).length === 0) {
+        delete params.format_options;
+      } else {
+        params.format_options = prevAll;
+      }
+    });
+  }
+
   function toggleListOption(key: string, optVal: string) {
     mutateTargetParams((params) => {
       const isUnpackFormats = nodeSpec?.kind === "unpack" && key === "formats";
@@ -736,19 +793,25 @@
         </div>
       </div>
     {:else}
-      <div class="flex items-center justify-between gap-2">
+      <div class="flex min-h-4 items-center justify-between gap-2">
         <label for={`f-${field.key}`} class="text-[11px] font-medium text-muted-foreground">
           {field.label}
         </label>
         <div class="flex items-center gap-1.5">
-          {#if field.type === "string_list" && field.options && Array.isArray(currentVal) && currentVal.length > 0}
-            <button
-              type="button"
-              onclick={() => setParam(field.key, undefined)}
-              class="text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
-            >
-              Reset default
-            </button>
+          {#if field.type === "string_list" && field.options}
+            {#if Array.isArray(currentVal) && currentVal.length > 0}
+              <button
+                type="button"
+                onclick={() => setParam(field.key, undefined)}
+                class="text-[10px] leading-4 text-muted-foreground hover:text-foreground cursor-pointer"
+              >
+                Reset default
+              </button>
+            {:else if nodeSpec?.kind === "unpack" && field.key === "formats"}
+              <span class="text-[10px] leading-4 text-emerald-700/80 dark:text-emerald-400/80">
+                Built-in defaults
+              </span>
+            {/if}
           {/if}
           {#if enclosingSubgraph && !isSink}
             <button
@@ -791,7 +854,6 @@
       {:else if field.type === "string_list" && field.options}
         <!-- Multi-select toggle chips (e.g. unpack.formats built-ins + script presets) -->
         {@const isUnpackFormats = nodeSpec?.kind === "unpack" && field.key === "formats"}
-        {@const usingDefaults = isUnpackFormats && !Array.isArray(currentVal)}
         {@const selected = Array.isArray(currentVal)
           ? (currentVal as string[])
           : isUnpackFormats
@@ -807,10 +869,11 @@
             {@const isPreset = fmtInfo ? fmtInfo.default_enabled === false : opt.label.includes("[preset]")}
             <button
               type="button"
+              aria-pressed={isOn}
               onclick={() => toggleListOption(field.key, opt.value)}
               title={opt.label}
               class={cn(
-                "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+                "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer",
                 isOn
                   ? isPreset
                     ? "border-violet-500/60 bg-violet-500/15 text-violet-700 dark:text-violet-300"
@@ -818,9 +881,23 @@
                   : "border-border bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground",
               )}
             >
-              {#if isOn}
-                <Check class="h-3 w-3 shrink-0" />
-              {/if}
+              <span
+                class={cn(
+                  "inline-flex h-3 w-3 shrink-0 items-center justify-center rounded-[3px] border transition-colors",
+                  isOn
+                    ? isPreset
+                      ? "border-violet-600 bg-violet-600 text-white dark:border-violet-400 dark:bg-violet-500 dark:text-zinc-950"
+                      : "border-emerald-600 bg-emerald-600 text-white dark:border-emerald-400 dark:bg-emerald-500 dark:text-zinc-950"
+                    : "border-muted-foreground/45 bg-transparent",
+                )}
+              >
+                <Check
+                  class={cn(
+                    "h-2.5 w-2.5 stroke-[3] transition-opacity",
+                    isOn ? "opacity-100" : "opacity-0",
+                  )}
+                />
+              </span>
               <span class="font-mono">{opt.value}</span>
               {#if isPreset}
                 <span class="rounded bg-violet-500/15 px-1 text-[9px] text-violet-600 dark:text-violet-300">
@@ -830,11 +907,6 @@
             </button>
           {/each}
         </div>
-        {#if usingDefaults}
-          <p class="text-[10px] text-emerald-700/80 dark:text-emerald-400/80">
-            Using built-in defaults ({getDefaultFormatIds().join(", ") || "none"}). Click chips to toggle formats or include presets.
-          </p>
-        {/if}
       {:else if field.type === "string_list"}
         <!-- Free-form removable tag pills + add input (commits on Enter / blur so regex {2,4} & globs {a,b} stay intact) -->
         {@const tags = Array.isArray(currentVal) ? (currentVal as string[]) : []}
@@ -1525,6 +1597,73 @@
       {#each basicFields as field (field.key)}
         {@render renderField(field)}
       {/each}
+
+      <!-- Per-Format Options (shown for selected formats declaring custom params, e.g. unity_assets) -->
+      {#if activeFormatsWithOptions.length > 0}
+        <div class="space-y-2.5 rounded-lg border border-border/80 bg-muted/20 p-2.5">
+          {#each activeFormatsWithOptions as fmt (fmt.id)}
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-[10.5px] font-semibold text-foreground">
+                  {fmt.id}
+                </span>
+                <span class="text-[10px] text-muted-foreground">Format options</span>
+              </div>
+              {#each fmt.params ?? [] as p (p.key)}
+                {@const val = getFormatOptionValue(fmt.id, p.key, p.default)}
+                <div class="space-y-1">
+                  <label
+                    for={`fo-${fmt.id}-${p.key}`}
+                    class="text-[11px] font-medium text-muted-foreground"
+                  >
+                    {p.label}
+                  </label>
+                  {#if p.options && p.options.length > 0}
+                    <Select
+                      value={val}
+                      options={p.options}
+                      onValueChange={(next) =>
+                        setFormatOptionValue(fmt.id, p.key, next, p.default)}
+                    />
+                  {:else}
+                    <Input
+                      id={`fo-${fmt.id}-${p.key}`}
+                      value={val}
+                      placeholder={p.placeholder}
+                      class="font-mono"
+                      oninput={(e) =>
+                        setFormatOptionValue(fmt.id, p.key, e.currentTarget.value, p.default)}
+                    />
+                  {/if}
+                  {#if p.description}
+                    <p class="text-[10px] text-muted-foreground">{p.description}</p>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      <!-- Path Rules Editor (unpack / xor / wasm) -->
+      {#if !isSink && (nodeSpec?.kind === "unpack" || nodeSpec?.kind === "xor" || nodeSpec?.kind === "wasm")}
+        {#key `${graphName}::${subgraphId ?? ""}::${selectedFlowId}`}
+          {@const currentRules = Array.isArray(targetParams.rules)
+            ? (targetParams.rules as Record<string, unknown>[])
+            : []}
+          {@const wasmPluginOpts =
+            nodeSpec.kind === "wasm"
+              ? (meta.fields.find((f) => f.key === "plugin")?.options ?? [])
+              : []}
+          <PathRulesEditor
+            kind={nodeSpec.kind}
+            rules={currentRules}
+            {archiveFormats}
+            wasmPlugins={wasmPluginOpts}
+            onChange={(nextRules) => setParam("rules", nextRules)}
+          />
+        {/key}
+      {/if}
 
       <!-- Collapsible Advanced Parameters -->
       {#if advancedFields.length > 0}

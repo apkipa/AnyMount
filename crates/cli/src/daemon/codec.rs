@@ -278,18 +278,16 @@ pub fn render_graph_doc_to_toml(doc: &GraphDocDto) -> Result<String, String> {
             if let Some(ref dval) = p_spec.default
                 && let Some(tv) = json_to_toml(dval)?
             {
-                out.push_str(&format!("default = {tv}\n"));
+                out.push_str(&format!("default = {}\n", format_inline_toml(&tv)));
             }
         }
 
         for (nid, node) in &def.nodes {
+            let prefix = format!("subgraphs.{sg_key}.nodes.{}", format_toml_key(nid));
             out.push('\n');
-            out.push_str(&format!(
-                "[subgraphs.{sg_key}.nodes.{}]\n",
-                format_toml_key(nid)
-            ));
+            out.push_str(&format!("[{prefix}]\n"));
             out.push_str(&format!("type = {}\n", format_toml_string(&node.kind)));
-            write_params_table(&mut out, &node.params)?;
+            write_params_table(&mut out, &prefix, &node.params)?;
         }
 
         if !def.ui.is_empty() {
@@ -299,18 +297,20 @@ pub fn render_graph_doc_to_toml(doc: &GraphDocDto) -> Result<String, String> {
     }
 
     for (id, node) in &doc.nodes {
+        let prefix = format!("nodes.{}", format_toml_key(id));
         out.push('\n');
-        out.push_str(&format!("[nodes.{}]\n", format_toml_key(id)));
+        out.push_str(&format!("[{prefix}]\n"));
         out.push_str(&format!("type = {}\n", format_toml_string(&node.kind)));
-        write_params_table(&mut out, &node.params)?;
+        write_params_table(&mut out, &prefix, &node.params)?;
     }
 
     for (id, sink) in &doc.sinks {
+        let prefix = format!("sinks.{}", format_toml_key(id));
         out.push('\n');
-        out.push_str(&format!("[sinks.{}]\n", format_toml_key(id)));
+        out.push_str(&format!("[{prefix}]\n"));
         out.push_str(&format!("type = {}\n", format_toml_string(&sink.kind)));
         out.push_str(&format!("root = {}\n", format_toml_string(&sink.root)));
-        write_params_table(&mut out, &sink.params)?;
+        write_params_table(&mut out, &prefix, &sink.params)?;
     }
 
     if !doc.ui.is_empty() {
@@ -353,30 +353,76 @@ pub fn patch_toml_layout(
     render_graph_doc_to_toml(&doc)
 }
 
+fn format_inline_toml(v: &toml::Value) -> String {
+    match v {
+        toml::Value::Table(tbl) => {
+            let pairs: Vec<String> = tbl
+                .iter()
+                .map(|(k, val)| format!("{} = {}", format_toml_key(k), format_inline_toml(val)))
+                .collect();
+            format!("{{ {} }}", pairs.join(", "))
+        }
+        toml::Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(format_inline_toml).collect();
+            format!("[{}]", items.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
 fn write_params_table(
     out: &mut String,
+    table_prefix: &str,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
-    let mut nested: Vec<(&String, &serde_json::Map<String, serde_json::Value>)> = Vec::new();
+    let mut inline_maps: Vec<(&String, &serde_json::Map<String, serde_json::Value>)> = Vec::new();
+    let mut sub_tables: Vec<(&String, &serde_json::Map<String, serde_json::Value>)> = Vec::new();
+    let mut table_arrays: Vec<(&String, Vec<&serde_json::Map<String, serde_json::Value>>)> =
+        Vec::new();
+
     for (k, v) in params {
         if v.is_null() {
             continue;
         }
         if let serde_json::Value::Object(obj) = v {
             if !obj.is_empty() {
-                nested.push((k, obj));
+                if obj.values().any(serde_json::Value::is_object) {
+                    sub_tables.push((k, obj));
+                } else {
+                    inline_maps.push((k, obj));
+                }
             }
             continue;
         }
+        if let serde_json::Value::Array(arr) = v
+            && !arr.is_empty()
+            && arr.iter().all(serde_json::Value::is_object)
+        {
+            let objs: Vec<_> = arr
+                .iter()
+                .filter_map(serde_json::Value::as_object)
+                .collect();
+            table_arrays.push((k, objs));
+            continue;
+        }
         if let Some(tv) = json_to_toml(v)? {
-            out.push_str(&format!("{} = {tv}\n", format_toml_key(k)));
+            out.push_str(&format!(
+                "{} = {}\n",
+                format_toml_key(k),
+                format_inline_toml(&tv)
+            ));
         }
     }
-    for (k, obj) in nested {
+
+    for (k, obj) in inline_maps {
         let mut pairs = Vec::with_capacity(obj.len());
         for (sub_k, sub_v) in obj {
             if let Some(tv) = json_to_toml(sub_v)? {
-                pairs.push(format!("{} = {tv}", format_toml_key(sub_k)));
+                pairs.push(format!(
+                    "{} = {}",
+                    format_toml_key(sub_k),
+                    format_inline_toml(&tv)
+                ));
             }
         }
         out.push_str(&format!(
@@ -384,6 +430,43 @@ fn write_params_table(
             format_toml_key(k),
             pairs.join(", ")
         ));
+    }
+
+    for (k, obj) in sub_tables {
+        let sub_prefix = format!("{table_prefix}.{}", format_toml_key(k));
+        let mut emitted_direct = false;
+        for (sub_k, sub_v) in obj {
+            if !sub_v.is_object()
+                && let Some(tv) = json_to_toml(sub_v)?
+            {
+                if !emitted_direct {
+                    out.push_str(&format!("\n[{sub_prefix}]\n"));
+                    emitted_direct = true;
+                }
+                out.push_str(&format!(
+                    "{} = {}\n",
+                    format_toml_key(sub_k),
+                    format_inline_toml(&tv)
+                ));
+            }
+        }
+        for (sub_k, sub_v) in obj {
+            if let serde_json::Value::Object(child) = sub_v
+                && !child.is_empty()
+            {
+                let child_prefix = format!("{sub_prefix}.{}", format_toml_key(sub_k));
+                out.push_str(&format!("\n[{child_prefix}]\n"));
+                write_params_table(out, &child_prefix, child)?;
+            }
+        }
+    }
+
+    for (k, objs) in table_arrays {
+        let arr_prefix = format!("{table_prefix}.{}", format_toml_key(k));
+        for obj in objs {
+            out.push_str(&format!("\n[[{arr_prefix}]]\n"));
+            write_params_table(out, &arr_prefix, obj)?;
+        }
     }
     Ok(())
 }
@@ -426,5 +509,50 @@ pub fn extract_error_node(err: &GraphError) -> Option<String> {
         | GraphError::TomlParse(_)
         | GraphError::UnsupportedVersion(_)
         | GraphError::EnvVarMissing { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_rules_and_nested_format_options_cleanly() {
+        let input = r#"
+version = 1
+
+[nodes.src]
+type = "local"
+path = "."
+
+[nodes.unpacked]
+type = "unpack"
+input = "src"
+formats = ["unityfs", "unity_assets"]
+detect = "suffix"
+recursive = true
+
+[nodes.unpacked.format_options.unity_assets]
+texture = "raw"
+
+[[nodes.unpacked.rules]]
+match = "*.bundle/**"
+detect = "magic"
+
+[nodes.unpacked.rules.format_options.unity_assets]
+texture = "bmp"
+"#;
+        let doc1 = parse_raw_graph_doc(input).expect("parse initial");
+        let rendered = render_graph_doc_to_toml(&doc1).expect("render");
+        assert!(
+            rendered.contains("[nodes.unpacked.format_options.unity_assets]"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("[[nodes.unpacked.rules]]"),
+            "rendered:\n{rendered}"
+        );
+        let doc2 = parse_raw_graph_doc(&rendered).expect("re-parse rendered TOML");
+        assert_eq!(doc1.nodes["unpacked"].params, doc2.nodes["unpacked"].params);
     }
 }

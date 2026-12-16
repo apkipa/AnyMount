@@ -58,6 +58,7 @@ export interface ArchiveFormatInfo {
   display_name?: string;
   default_suffixes: string[];
   default_enabled?: boolean;
+  params?: ParamDescriptor[];
 }
 
 export interface ScriptPresetDto {

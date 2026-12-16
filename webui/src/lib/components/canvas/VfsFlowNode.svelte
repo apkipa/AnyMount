@@ -27,7 +27,7 @@
 
 <div
   class={cn(
-    "relative min-w-[200px] max-w-[248px] rounded-xl border bg-card text-card-foreground shadow-sm transition-shadow",
+    "relative w-[232px] rounded-xl border bg-card text-card-foreground shadow-sm transition-shadow",
     selected && "ring-2 ring-ring shadow-md",
     d.issueHighlighted && "border-destructive ring-2 ring-destructive/50",
     !selected && !d.issueHighlighted && "border-border hover:border-foreground/30",
