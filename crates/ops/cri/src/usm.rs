@@ -447,7 +447,8 @@ fn detect_audio_encrypted(
     }
 
     // 1. ADX: check top 3 bits of every 18-byte block scale in `[0x140..]` (must be 0 for valid ADX)
-    if looks_like_adx(sample_raw) {
+    let is_adx = looks_like_adx(sample_raw);
+    if is_adx {
         let data_off = u64::from(u16::from_be_bytes([sample_raw[2], sample_raw[3]])) + 4;
         let bsz = usize::from(sample_raw[5]);
         if (3..=64).contains(&bsz) {
@@ -483,7 +484,8 @@ fn detect_audio_encrypted(
     }
 
     // 2. HCA: check `0xFFFF` frame sync words inside `[0x140..]` (preserved by HCA cipher, scrambled by USM mask)
-    if looks_like_hca(sample_raw) && sample_raw.len() >= 24 {
+    let is_hca = looks_like_hca(sample_raw);
+    if is_hca && sample_raw.len() >= 24 {
         let hdr_size = u64::from(u16::from_be_bytes([sample_raw[6], sample_raw[7]]));
         let mut frame_size = 0usize;
         let mut pos = 8usize;
@@ -536,7 +538,7 @@ fn detect_audio_encrypted(
     }
 
     // Fallback when `[0x140..]` cannot be probed conclusively: avoid mangling recognized ADX/HCA
-    !looks_like_adx(sample_raw) && !looks_like_hca(sample_raw)
+    !is_adx && !is_hca
 }
 
 /// Detects whether sampled VP9 keyframes are CRI Sofdec2 USM-encrypted by comparing 1-bit excess

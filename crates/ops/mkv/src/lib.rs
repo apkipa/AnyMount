@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn mux_mkv_skips_non_video_archive_dirs_and_hides_collapsed_members_without_ancestor_walks() {
+    fn mux_mkv_suffix_mode_and_path_rules_skip_unmatched_dirs_without_ancestor_walks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use anymount_core::{Capabilities, MaybeAsync, NodeMeta, VfsResult};
 

@@ -45,16 +45,6 @@ pub enum MkvLayout {
     Inside,
 }
 
-impl MkvLayout {
-    pub const fn as_u64(self) -> u64 {
-        match self {
-            Self::Collapse => 1,
-            Self::KeepTracks => 2,
-            Self::Inside => 3,
-        }
-    }
-}
-
 /// Controls how [`MuxMkvNode`] selects candidate directories to inspect for remuxable A/V tracks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "graph", derive(serde::Deserialize))]
@@ -67,15 +57,6 @@ pub enum MkvDetectMode {
     /// Content-based detection: inspect directory contents (up to 32 entries) regardless of name.
     /// Recommended for narrow subtrees via `[[nodes.<id>.rules]]`.
     Content,
-}
-
-impl MkvDetectMode {
-    pub const fn as_u64(self) -> u64 {
-        match self {
-            Self::Suffix => 1,
-            Self::Content => 2,
-        }
-    }
 }
 
 /// Effective per-path policy for [`MuxMkvNode`], resolved via [`PathRuleSet`].
@@ -137,17 +118,6 @@ impl MuxMkvPolicy {
             }
         }
         format!("{dir_name}.mkv")
-    }
-
-    fn hash_tag(&self, fallback_fps: (u32, u32), cue_interval_ms: u64) -> u64 {
-        NodeKey::ROOT_SEED
-            .derive(DOMAIN_MKV_OPTS)
-            .derive(self.layout.as_u64())
-            .derive(self.detect.as_u64())
-            .derive(u64::from(fallback_fps.0))
-            .derive(u64::from(fallback_fps.1))
-            .derive(cue_interval_ms)
-            .as_u64()
     }
 }
 
@@ -326,17 +296,25 @@ fn ends_with_suffix(s: &str, suf: &str, match_case: bool) -> bool {
     }
 }
 
+#[inline]
+fn is_companion_ext(name: &str) -> bool {
+    const COMPANION_EXTS: &[&str] = &[
+        ".adx", ".hca", ".m2v", ".bin", ".srt", ".ass", ".txt", ".json", ".hcakey",
+    ];
+    COMPANION_EXTS
+        .iter()
+        .any(|ext| ends_with_suffix(name, ext, false))
+}
+
 /// Returns true iff `name` has a track or companion extension permitted inside a `DetectedBundle`.
 /// Any other file immediately disqualifies its parent directory from being a collapsed bundle.
 #[inline]
 fn is_bundle_member_name(name: &str) -> bool {
-    const MEMBER_EXTS: &[&str] = &[
-        ".ivf", ".h264", ".264", ".wav", ".adx", ".hca", ".m2v", ".bin", ".srt", ".ass", ".txt",
-        ".json", ".hcakey",
-    ];
-    MEMBER_EXTS
-        .iter()
-        .any(|ext| ends_with_suffix(name, ext, false))
+    ends_with_suffix(name, ".ivf", false)
+        || ends_with_suffix(name, ".h264", false)
+        || ends_with_suffix(name, ".264", false)
+        || ends_with_suffix(name, ".wav", false)
+        || is_companion_ext(name)
 }
 
 impl DetectedBundle {
@@ -477,15 +455,35 @@ impl MuxMkvNode {
         meta
     }
 
+    /// Stable hash of byte-affecting mux parameters only (`fallback_fps`, `cue_interval_ms`),
+    /// so toggling `layout` / `detect` never invalidates `MkvIndexPool` or WebDAV ETags.
+    #[inline]
+    fn index_opts_hash(&self) -> u64 {
+        NodeKey::ROOT_SEED
+            .derive(DOMAIN_MKV_OPTS)
+            .derive(u64::from(self.fallback_fps.0))
+            .derive(u64::from(self.fallback_fps.1))
+            .derive(self.cue_interval_ms)
+            .as_u64()
+    }
+
+    fn cache_probe(&self, key: BundleProbeKey, bundle: Option<&Arc<DetectedBundle>>) {
+        self.pool.probe_cache.insert(
+            key,
+            match bundle {
+                Some(b) => CachedBundleProbe::Bundle(Arc::clone(b)),
+                None => CachedBundleProbe::NotBundle,
+            },
+        );
+    }
+
     fn derive_mkv_meta(
         &self,
         bundle: &DetectedBundle,
-        policy: &MuxMkvPolicy,
         mkv_name: Arc<str>,
         total_size: u64,
     ) -> NodeMeta {
-        let opts_hash = policy.hash_tag(self.fallback_fps, self.cue_interval_ms);
-        let th = bundle.transform_hash(opts_hash);
+        let th = bundle.transform_hash(self.index_opts_hash());
         NodeMeta {
             key: bundle.dir_key.derive(self.scope_tag).derive(DOMAIN_MKV_NODE_KEY),
             canonical_name: mkv_name,
@@ -517,19 +515,22 @@ impl MuxMkvNode {
                 // Any subdirectory disqualifies this folder from being treated as a flat track bundle.
                 return None;
             }
-            let lower = m.canonical_name.to_ascii_lowercase();
-            let vid_kind = if lower.ends_with(".ivf") {
+            let name = m.canonical_name.as_ref();
+            let vid_kind = if ends_with_suffix(name, ".ivf", false) {
                 Some(VideoInputKind::Ivf)
-            } else if lower.ends_with(".h264") || lower.ends_with(".264") {
+            } else if ends_with_suffix(name, ".h264", false)
+                || ends_with_suffix(name, ".264", false)
+            {
                 Some(VideoInputKind::H264AnnexB)
             } else {
                 None
             };
             if let Some(kind) = vid_kind {
-                let is_alpha = lower.starts_with("alpha");
+                let is_alpha = name.len() >= 5 && name[..5].eq_ignore_ascii_case("alpha");
                 if !is_alpha {
                     video_count += 1;
-                    let is_preferred = lower == "video.ivf" || lower == "video.h264";
+                    let is_preferred = name.eq_ignore_ascii_case("video.ivf")
+                        || name.eq_ignore_ascii_case("video.h264");
                     let replace = match &primary_video {
                         None => true,
                         Some((_, _, _, prev_pref)) => is_preferred && !*prev_pref,
@@ -545,14 +546,14 @@ impl MuxMkvNode {
                 }
                 continue;
             }
-            if lower.ends_with(".wav") {
+            if ends_with_suffix(name, ".wav", false) {
                 audios.push((Arc::clone(&m.canonical_name), m.clone()));
                 continue;
             }
             // Allow benign companion sidecar/unconverted tracks inside a track folder
             // (e.g. `.adx`, `.hca`, `.m2v`, `.bin`, `.srt`, `.ass`, `.txt`, `.json`),
             // while rejecting unrelated user folders containing arbitrary documents/executables.
-            if !is_bundle_member_name(&m.canonical_name) {
+            if !is_companion_ext(name) {
                 return None;
             }
         }
@@ -603,9 +604,7 @@ impl MuxMkvNode {
             Err(e) if e.kind() == anymount_core::VfsErrorKind::Cancelled => return Err(e),
             Err(_) => {
                 if let Some(pk) = probe_key {
-                    self.pool
-                        .probe_cache
-                        .insert(pk, CachedBundleProbe::NotBundle);
+                    self.cache_probe(pk, None);
                 }
                 return Ok(None);
             }
@@ -624,13 +623,7 @@ impl MuxMkvNode {
 
         let bundle = Self::classify_bundle_entries(&entries, dir_key, timestamps);
         if let Some(pk) = probe_key {
-            self.pool.probe_cache.insert(
-                pk,
-                match &bundle {
-                    Some(b) => CachedBundleProbe::Bundle(Arc::clone(b)),
-                    None => CachedBundleProbe::NotBundle,
-                },
-            );
+            self.cache_probe(pk, bundle.as_ref());
         }
         Ok(bundle)
     }
@@ -641,12 +634,10 @@ impl MuxMkvNode {
         &self,
         ctx: &IoCtx,
         dir_path: VfsPathRef<'_>,
-        policy: &MuxMkvPolicy,
         bundle: &DetectedBundle,
         need_plans: bool,
     ) -> VfsResult<(MkvIndex, Option<Vec<BlobPlan>>)> {
-        let opts_hash = policy.hash_tag(self.fallback_fps, self.cue_interval_ms);
-        let cache_key = bundle.cache_key(opts_hash);
+        let cache_key = bundle.cache_key(self.index_opts_hash());
 
         if let Some(ref ck) = cache_key
             && let Some(cached) = self.pool.cache.get(ck)
@@ -801,14 +792,10 @@ impl MuxMkvNode {
                         .await?
                 {
                     let (index, plans_opt) = self
-                        .resolve_index(ctx, parent.as_ref(), parent_pol, &bundle, need_plan)
+                        .resolve_index(ctx, parent.as_ref(), &bundle, need_plan)
                         .await?;
-                    let meta = self.derive_mkv_meta(
-                        &bundle,
-                        parent_pol,
-                        Arc::from(expected),
-                        index.total_size,
-                    );
+                    let meta =
+                        self.derive_mkv_meta(&bundle, Arc::from(expected), index.total_size);
                     let plan = plans_opt.map(|p| index.to_blob_plan(p));
                     return Ok(Some((meta, plan)));
                 }
@@ -870,14 +857,9 @@ impl MuxMkvNode {
             };
 
             let (index, plans_opt) = self
-                .resolve_index(ctx, cand_path.as_ref(), cand_pol, &bundle, need_plan)
+                .resolve_index(ctx, cand_path.as_ref(), &bundle, need_plan)
                 .await?;
-            let meta = self.derive_mkv_meta(
-                &bundle,
-                cand_pol,
-                Arc::from(chosen_name),
-                index.total_size,
-            );
+            let meta = self.derive_mkv_meta(&bundle, Arc::from(chosen_name), index.total_size);
             let plan = plans_opt.map(|p| index.to_blob_plan(p));
             return Ok(Some((meta, plan)));
         }
@@ -952,16 +934,13 @@ impl MuxMkvNode {
             && dir_meta.is_dir()
         {
             let b = Self::classify_bundle_entries(&entries, dir_meta.key, dir_meta.timestamps);
-            self.pool.probe_cache.insert(
+            self.cache_probe(
                 BundleProbeKey {
                     dir_key: dir_meta.key,
                     modified: dir_meta.timestamps.modified,
                     changed: dir_meta.timestamps.changed,
                 },
-                match &b {
-                    Some(bundle) => CachedBundleProbe::Bundle(Arc::clone(bundle)),
-                    None => CachedBundleProbe::NotBundle,
-                },
+                b.as_ref(),
             );
             b
         } else {
@@ -986,16 +965,9 @@ impl MuxMkvNode {
         if inject_inside && let Some(bundle) = self_bundle {
             let mkv_name = self_pol.mkv_name_for_dir(self_name, false);
             if !existing_folded.contains(&self.fold_name(&mkv_name))
-                && let Ok((index, _)) = self
-                    .resolve_index(ctx, path, self_pol, &bundle, false)
-                    .await
+                && let Ok((index, _)) = self.resolve_index(ctx, path, &bundle, false).await
             {
-                out.push(self.derive_mkv_meta(
-                    &bundle,
-                    self_pol,
-                    Arc::from(mkv_name),
-                    index.total_size,
-                ));
+                out.push(self.derive_mkv_meta(&bundle, Arc::from(mkv_name), index.total_size));
             }
         }
 
@@ -1022,13 +994,12 @@ impl MuxMkvNode {
                         primary
                     };
                     match self
-                        .resolve_index(ctx, child_path.as_ref(), child_pol, &bundle, false)
+                        .resolve_index(ctx, child_path.as_ref(), &bundle, false)
                         .await
                     {
                         Ok((index, _)) => {
                             out.push(self.derive_mkv_meta(
                                 &bundle,
-                                child_pol,
                                 Arc::from(mkv_name),
                                 index.total_size,
                             ));
