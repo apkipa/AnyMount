@@ -20,7 +20,7 @@ zip = ["dep:anymount-archive", "dep:anymount-op-zip"]
 sevenz = ["dep:anymount-archive", "dep:anymount-op-7z"]
 rar = ["dep:anymount-archive", "dep:anymount-op-rar"]
 cache = ["dep:anymount-op-cache"]
-script = ["dep:anymount-op-script"]
+script = ["dep:anymount-archive", "dep:anymount-op-script"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]

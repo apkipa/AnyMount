@@ -703,6 +703,69 @@ listen = "127.0.0.1:0"
     let val_bad_json: serde_json::Value = serde_json::from_slice(&val_bad_bytes).unwrap();
     assert_eq!(val_bad_json["ok"], false);
 
+    // 9.5 Script preset management (`/api/v1/scripts` GET/PUT/DELETE + live `/api/v1/schema` update)
+    #[cfg(feature = "script")]
+    {
+        let (st_sc, _, sc_bytes) =
+            http_req(daemon_addr, Method::GET, "/api/v1/scripts", &[], None).await;
+        assert_eq!(st_sc, StatusCode::OK);
+        let sc_json: serde_json::Value = serde_json::from_slice(&sc_bytes).unwrap();
+        assert!(sc_json["api_reference"].as_str().unwrap().contains("open_sibling"));
+        let presets = sc_json["presets"].as_array().unwrap();
+        assert!(presets.iter().any(|p| p["id"] == "cri_afs2" && p["origin"] == "builtin"));
+        assert!(presets.iter().any(|p| p["id"] == "cri_acb" && p["origin"] == "builtin"));
+
+        // Save a custom user preset via PUT /api/v1/scripts/my_custom
+        let custom_src = r#"//! @id my_custom
+//! @name Custom Demo Pack
+//! @suffix .cpak
+//! @magic "CPAK"
+//! @description Test user preset
+r.assert_magic("CPAK");
+emit_slice("payload.bin", 4, archive_size - 4);
+"#;
+        let put_body = serde_json::json!({ "source": custom_src });
+        let (st_put, _, put_bytes) = http_req(
+            daemon_addr,
+            Method::PUT,
+            "/api/v1/scripts/my_custom",
+            &[("Content-Type", "application/json")],
+            Some(put_body.to_string().as_bytes()),
+        )
+        .await;
+        assert_eq!(
+            st_put,
+            StatusCode::OK,
+            "PUT /api/v1/scripts/my_custom failed: {}",
+            String::from_utf8_lossy(&put_bytes)
+        );
+        assert!(home.join("scripts").join("my_custom.rhai").is_file());
+
+        // Live /api/v1/schema must immediately expose `my_custom` as opt-in archive format!
+        let (st_sch, _, sch_bytes) =
+            http_req(daemon_addr, Method::GET, "/api/v1/schema", &[], None).await;
+        assert_eq!(st_sch, StatusCode::OK);
+        let sch_json: serde_json::Value = serde_json::from_slice(&sch_bytes).unwrap();
+        let afs = sch_json["archive_formats"].as_array().unwrap();
+        assert!(
+            afs.iter()
+                .any(|f| f["id"] == "my_custom" && f["default_enabled"] == false),
+            "saved user script preset must appear immediately in /api/v1/schema archive_formats"
+        );
+
+        // Delete user preset -> file removed and disappears from /api/v1/schema
+        let (st_del, _, _) = http_req(
+            daemon_addr,
+            Method::DELETE,
+            "/api/v1/scripts/my_custom",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::OK);
+        assert!(!home.join("scripts").join("my_custom.rhai").exists());
+    }
+
     // 10. Clean `kill-server` stops the daemon completely
     let kill_out = Command::new(&exe)
         .args(["--addr", &daemon_addr.to_string(), "kill-server"])

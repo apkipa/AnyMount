@@ -80,7 +80,9 @@
 
   async function refreshGraphsOnly() {
     try {
-      graphs = await api.listGraphs();
+      const [list, schema] = await Promise.all([api.listGraphs(), api.schema()]);
+      applyBackendSchema(schema);
+      graphs = list;
       disconnected = false;
     } catch {
       disconnected = true;

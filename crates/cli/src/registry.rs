@@ -44,14 +44,56 @@ use tracing::error;
 ))]
 use tracing::info;
 
+use std::path::Path;
+#[cfg(feature = "script")]
+use std::sync::Arc;
+#[cfg(feature = "script")]
+use tracing::warn;
+
+#[cfg(feature = "script")]
+pub type LoadedScriptPresets = Arc<anymount_op_script::ScriptPresetRegistry>;
+
+#[cfg(test)]
 pub fn default_registry() -> GraphRegistry {
+    build_registry(None).0
+}
+
+pub fn registry_for_home(home: &crate::home::HomeDir) -> GraphRegistry {
+    let scripts_dir = home.scripts_dir();
+    build_registry(Some(&scripts_dir)).0
+}
+
+#[cfg(feature = "script")]
+pub fn build_registry(scripts_dir: Option<&Path>) -> (GraphRegistry, LoadedScriptPresets) {
+    let presets = match scripts_dir {
+        Some(dir) => {
+            let (reg, errs) = anymount_op_script::ScriptPresetRegistry::load_with_user_dir(dir);
+            for err in errs {
+                warn!(error = %err, "Skipping invalid user script preset");
+            }
+            reg.into_arc()
+        }
+        None => anymount_op_script::ScriptPresetRegistry::builtin().into_arc(),
+    };
+    let reg = build_registry_inner(&presets);
+    (reg, presets)
+}
+
+#[cfg(not(feature = "script"))]
+pub fn build_registry(_scripts_dir: Option<&Path>) -> (GraphRegistry, ()) {
+    (build_registry_inner(), ())
+}
+
+fn build_registry_inner(
+    #[cfg(feature = "script")] presets: &LoadedScriptPresets,
+) -> GraphRegistry {
     let mut reg = GraphRegistry::new();
     anymount_source_memfs::register(&mut reg);
     anymount_source_local::register(&mut reg);
     anymount_ops::register(&mut reg);
     #[cfg(feature = "cache")]
     anymount_op_cache::register(&mut reg);
-    #[cfg(any(feature = "zip", feature = "sevenz", feature = "rar"))]
+    #[cfg(any(feature = "zip", feature = "sevenz", feature = "rar", feature = "script"))]
     {
         let mut archives = anymount_archive::ArchiveRegistry::new();
         #[cfg(feature = "zip")]
@@ -60,10 +102,12 @@ pub fn default_registry() -> GraphRegistry {
         anymount_op_7z::register_format(&mut archives);
         #[cfg(feature = "rar")]
         anymount_op_rar::register_format(&mut archives);
+        #[cfg(feature = "script")]
+        presets.register_archive_formats(&mut archives);
         anymount_archive::register(&mut reg, archives);
     }
     #[cfg(feature = "script")]
-    anymount_op_script::register(&mut reg);
+    anymount_op_script::register_with_presets(&mut reg, Arc::clone(presets));
     #[cfg(feature = "webdav")]
     anymount_sink_webdav::register(&mut reg);
     #[cfg(feature = "dokany")]
@@ -353,9 +397,14 @@ pub async fn start_sink(
 }
 
 /// Deterministic canonical fingerprint of `sink_id` and its entire transitive upstream node
-/// subgraph. Used by hot-reload to keep unchanged sinks live with zero downtime.
+/// subgraph (including referenced script preset source hashes). Used by hot-reload to keep
+/// unchanged sinks live with zero downtime.
 #[cfg(feature = "daemon")]
-pub fn sink_subgraph_fingerprint(graph: &LogicalGraph, sink_id: &str) -> Option<String> {
+pub fn sink_subgraph_fingerprint(
+    graph: &LogicalGraph,
+    sink_id: &str,
+    #[cfg(feature = "script")] presets: &LoadedScriptPresets,
+) -> Option<String> {
     let sink = graph.config().sinks.get(sink_id)?;
     let mut visited = BTreeSet::new();
     let mut stack = vec![sink.root.clone()];
@@ -388,6 +437,30 @@ pub fn sink_subgraph_fingerprint(graph: &LogicalGraph, sink_id: &str) -> Option<
             canonical.push_str(&node.kind);
             canonical.push('|');
             canonical.push_str(&toml_table_canonical(&node.params));
+            #[cfg(feature = "script")]
+            {
+                use std::fmt::Write as _;
+                if node.kind == "unpack_script"
+                    && let Some(pid) = node.params.get("preset").and_then(|v| v.as_str())
+                    && let Some(pr) = presets.get(pid)
+                {
+                    let _ = write!(&mut canonical, "|preset_hash={:016x}", pr.script_hash);
+                } else if node.kind == "unpack"
+                    && let Some(fmts) = node.params.get("formats").and_then(|v| v.as_array())
+                {
+                    for f in fmts {
+                        if let Some(fid) = f.as_str()
+                            && let Some(pr) = presets.get(fid)
+                        {
+                            let _ = write!(
+                                &mut canonical,
+                                "|fmt_hash:{fid}={:016x}",
+                                pr.script_hash
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
     Some(canonical)

@@ -15,15 +15,16 @@ use std::time::{Duration, Instant};
 
 use anymount_core::{CancelToken, Capabilities, FsNode, Mutability};
 use anymount_graph::{GRAPH_SCHEMA_VERSION, GraphRegistry, LogicalGraph, StatefulRegistry};
-use parking_lot::Mutex as SyncMutex;
+use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::daemon::api::{
     GraphDetailDto, GraphNodeSummaryDto, GraphStatsDto, GraphSummaryDto, HealthResponse,
-    NodePosDto, RunGraphRequest, SaveGraphRequest, SchemaResponse, SinkRuntimeDto,
-    ValidateResponse, fmt_case, fmt_mutability,
+    NodePosDto, RunGraphRequest, SaveGraphRequest, SaveScriptRequest, SchemaResponse,
+    ScriptPresetDto, ScriptsResponseDto, SinkRuntimeDto, ValidateResponse, fmt_case,
+    fmt_mutability,
 };
 use crate::daemon::codec::{
     extract_error_node, parse_raw_graph_doc, patch_toml_layout, render_graph_doc_to_toml,
@@ -31,7 +32,7 @@ use crate::daemon::codec::{
 use crate::daemon::log_bus::LogBus;
 use crate::home::{FileStamp, HomeDir, validate_graph_name, write_file_atomic};
 use crate::registry::{
-    RunningSink, compiled_features, default_registry, sink_subgraph_fingerprint, start_sink,
+    RunningSink, build_registry, compiled_features, sink_subgraph_fingerprint, start_sink,
 };
 
 const FILE_WATCH_INTERVAL: Duration = Duration::from_millis(1500);
@@ -362,12 +363,33 @@ fn compute_node_summaries(
     (out, exclusives)
 }
 
+#[derive(Clone)]
+struct RegistrySnapshot {
+    factories: Arc<GraphRegistry>,
+    #[cfg(feature = "script")]
+    presets: crate::registry::LoadedScriptPresets,
+}
+
+impl RegistrySnapshot {
+    fn fingerprint(&self, graph: &LogicalGraph, sink_id: &str) -> String {
+        sink_subgraph_fingerprint(
+            graph,
+            sink_id,
+            #[cfg(feature = "script")]
+            &self.presets,
+        )
+        .unwrap_or_default()
+    }
+}
+
 pub struct DaemonState {
     started_at: Instant,
     addr: SocketAddr,
     home: HomeDir,
     webui_enabled: bool,
-    pub(super) factories: GraphRegistry,
+    registry_snap: SyncRwLock<RegistrySnapshot>,
+    #[cfg(feature = "script")]
+    script_write_lock: AsyncMutex<()>,
     log_bus: Arc<LogBus>,
     events_tx: broadcast::Sender<DaemonEvent>,
     shutdown_tx: SyncMutex<Option<oneshot::Sender<()>>>,
@@ -394,12 +416,24 @@ impl DaemonState {
     ) -> (Arc<Self>, oneshot::Receiver<()>) {
         let (events_tx, _) = broadcast::channel(64);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let scripts_dir = home.scripts_dir();
+        #[cfg(feature = "script")]
+        let (reg, presets) = build_registry(Some(&scripts_dir));
+        #[cfg(not(feature = "script"))]
+        let (reg, _) = build_registry(Some(&scripts_dir));
+        let snap = RegistrySnapshot {
+            factories: Arc::new(reg),
+            #[cfg(feature = "script")]
+            presets,
+        };
         let state = Arc::new(Self {
             started_at: Instant::now(),
             addr,
             home,
             webui_enabled,
-            factories: default_registry(),
+            registry_snap: SyncRwLock::new(snap),
+            #[cfg(feature = "script")]
+            script_write_lock: AsyncMutex::new(()),
             log_bus,
             events_tx,
             shutdown_tx: SyncMutex::new(Some(shutdown_tx)),
@@ -407,6 +441,32 @@ impl DaemonState {
             graphs: AsyncMutex::new(BTreeMap::new()),
         });
         (state, shutdown_rx)
+    }
+
+    fn registry_snapshot(&self) -> RegistrySnapshot {
+        self.registry_snap.read().clone()
+    }
+
+    pub(super) fn factories(&self) -> Arc<GraphRegistry> {
+        Arc::clone(&self.registry_snap.read().factories)
+    }
+
+    #[cfg(feature = "script")]
+    async fn reload_script_registry_and_notify(&self) {
+        let scripts_dir = self.home.scripts_dir();
+        let (reg, presets) = build_registry(Some(&scripts_dir));
+        let fresh_factories = Arc::new(reg);
+        *self.registry_snap.write() = RegistrySnapshot {
+            factories: Arc::clone(&fresh_factories),
+            presets,
+        };
+        {
+            let mut map = self.graphs.lock().await;
+            for slot in map.values_mut() {
+                slot.refresh_metadata(&fresh_factories);
+            }
+        }
+        self.notify_state_changed();
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -443,6 +503,7 @@ impl DaemonState {
     /// `autostart = true`. Fast disk-only scan run before opening the HTTP accept loop so
     /// `/api/v1/graphs` is immediately populated without blocking `/api/v1/health` on slow mounts.
     pub async fn load_home_graphs(self: &Arc<Self>) -> Vec<String> {
+        let factories = self.factories();
         let files = self.home.list_graph_files();
         let mut to_autostart = Vec::new();
         let mut map = self.graphs.lock().await;
@@ -455,7 +516,7 @@ impl DaemonState {
                         GraphOrigin::Home(path),
                         raw,
                         stamp,
-                        &self.factories,
+                        &factories,
                     );
                     if slot.autostart {
                         to_autostart.push(name.clone());
@@ -469,7 +530,7 @@ impl DaemonState {
                         GraphOrigin::Home(path),
                         String::new(),
                         None,
-                        &self.factories,
+                        &factories,
                     );
                     slot.last_error = Some(format!("failed to read file: {e}"));
                     map.insert(name, slot);
@@ -526,6 +587,7 @@ impl DaemonState {
         let mut changed_names = Vec::new();
         let mut catalog_changed = false;
 
+        let factories = self.factories();
         {
             let mut map = self.graphs.lock().await;
 
@@ -541,7 +603,7 @@ impl DaemonState {
                         GraphOrigin::Home(path.clone()),
                         raw,
                         stamp,
-                        &self.factories,
+                        &factories,
                     );
                     map.insert(name.clone(), slot);
                     catalog_changed = true;
@@ -582,7 +644,7 @@ impl DaemonState {
                     } else if let Ok(raw) = fs::read_to_string(&path) {
                         slot.file_stamp = Some(new_stamp);
                         slot.raw_toml = raw;
-                        slot.refresh_metadata(&self.factories);
+                        slot.refresh_metadata(&factories);
                         catalog_changed = true;
                     }
                 }
@@ -602,6 +664,7 @@ impl DaemonState {
     }
 
     pub async fn health(&self) -> HealthResponse {
+        let factories = self.factories();
         let map = self.graphs.lock().await;
         let active_sink_count = map
             .values()
@@ -620,14 +683,12 @@ impl DaemonState {
             graph_count: map.len(),
             active_sink_count,
             features: compiled_features().into_iter().map(str::to_string).collect(),
-            node_kinds: self
-                .factories
+            node_kinds: factories
                 .node_kinds()
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
-            sink_kinds: self
-                .factories
+            sink_kinds: factories
                 .sink_kinds()
                 .into_iter()
                 .map(str::to_string)
@@ -636,7 +697,7 @@ impl DaemonState {
     }
 
     pub fn schema(&self) -> SchemaResponse {
-        let reg = self.factories.schema();
+        let reg = self.factories().schema();
         SchemaResponse {
             version: GRAPH_SCHEMA_VERSION,
             platform: current_platform().to_string(),
@@ -645,6 +706,90 @@ impl DaemonState {
             nodes: reg.nodes,
             sinks: reg.sinks,
         }
+    }
+
+    pub fn list_scripts(&self) -> ScriptsResponseDto {
+        let scripts_dir = self.home.scripts_dir().display().to_string();
+        #[cfg(feature = "script")]
+        {
+            let snap = self.registry_snapshot();
+            let items = snap.presets.list().into_iter().map(preset_to_dto).collect();
+            ScriptsResponseDto {
+                scripts_dir,
+                api_reference: anymount_op_script::SCRIPT_API_QUICK_REF.to_string(),
+                presets: items,
+            }
+        }
+        #[cfg(not(feature = "script"))]
+        {
+            ScriptsResponseDto {
+                scripts_dir,
+                api_reference: String::new(),
+                presets: Vec::new(),
+            }
+        }
+    }
+
+    #[cfg(feature = "script")]
+    pub async fn save_script(
+        &self,
+        id: &str,
+        req: SaveScriptRequest,
+    ) -> Result<ScriptPresetDto, String> {
+        let _guard = self.script_write_lock.lock().await;
+        let clean_id = anymount_op_script::validate_preset_id(id)?;
+        let path = self.home.script_path(&clean_id)?;
+        let parsed = anymount_op_script::parse_preset_source(
+            &clean_id,
+            &req.source,
+            anymount_op_script::PresetOrigin::User(path.clone()),
+        )?;
+        if parsed.id != clean_id {
+            return Err(format!(
+                "script //! @id '{}' must match target preset id '{clean_id}'",
+                parsed.id
+            ));
+        }
+        write_file_atomic(&path, &req.source)?;
+        self.reload_script_registry_and_notify().await;
+        Ok(preset_to_dto(&parsed))
+    }
+
+    #[cfg(not(feature = "script"))]
+    pub async fn save_script(
+        &self,
+        _id: &str,
+        _req: SaveScriptRequest,
+    ) -> Result<ScriptPresetDto, String> {
+        Err("script feature is not enabled in this build".to_string())
+    }
+
+    #[cfg(feature = "script")]
+    pub async fn delete_script(&self, id: &str) -> Result<(), String> {
+        let _guard = self.script_write_lock.lock().await;
+        let clean_id = anymount_op_script::validate_preset_id(id)?;
+        let target_path = {
+            let snap = self.registry_snapshot();
+            match snap.presets.get(&clean_id).map(|p| &p.origin) {
+                Some(anymount_op_script::PresetOrigin::User(p)) => p.clone(),
+                _ => self.home.script_path(&clean_id)?,
+            }
+        };
+        if !target_path.is_file() {
+            return Err(format!(
+                "user script preset '{clean_id}' not found in {} (built-in presets cannot be deleted)",
+                self.home.scripts_dir().display()
+            ));
+        }
+        fs::remove_file(&target_path)
+            .map_err(|e| format!("failed to delete {}: {e}", target_path.display()))?;
+        self.reload_script_registry_and_notify().await;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "script"))]
+    pub async fn delete_script(&self, _id: &str) -> Result<(), String> {
+        Err("script feature is not enabled in this build".to_string())
     }
 
     pub async fn graph_stats(&self, name: &str) -> Result<GraphStatsDto, String> {
@@ -656,13 +801,14 @@ impl DaemonState {
     }
 
     pub fn validate_toml(&self, raw: &str) -> ValidateResponse {
+        let factories = self.factories();
         let doc = parse_raw_graph_doc(raw).ok();
-        match LogicalGraph::from_toml_str(raw, &self.factories) {
+        match LogicalGraph::from_toml_str(raw, &factories) {
             Ok(graph) => {
                 let autostart = graph.config().autostart;
                 let exclusive_nodes = exclusive_owner_map(&graph);
                 let reg = StatefulRegistry::new();
-                match graph.explain(&self.factories, &reg) {
+                match graph.explain(&factories, &reg) {
                     Ok(_) => ValidateResponse {
                         ok: true,
                         autostart,
@@ -725,8 +871,9 @@ impl DaemonState {
             (None, None) => return Err("request must provide either 'toml' or 'doc'".to_string()),
         };
 
+        let factories = self.factories();
         if req.reload || req.start {
-            LogicalGraph::from_toml_str(&raw_toml, &self.factories).map_err(|e| e.to_string())?;
+            LogicalGraph::from_toml_str(&raw_toml, &factories).map_err(|e| e.to_string())?;
         }
 
         // Determine write target: preserve External file path rather than silently forking into home.
@@ -759,7 +906,7 @@ impl DaemonState {
                 slot.origin = origin;
                 slot.raw_toml = raw_toml.clone();
                 slot.file_stamp = stamp;
-                slot.refresh_metadata(&self.factories);
+                slot.refresh_metadata(&factories);
                 slot.has_running_sinks()
             } else {
                 let slot = GraphSlot::new(
@@ -767,7 +914,7 @@ impl DaemonState {
                     origin,
                     raw_toml.clone(),
                     stamp,
-                    &self.factories,
+                    &factories,
                 );
                 map.insert(name.to_string(), slot);
                 false
@@ -850,7 +997,8 @@ impl DaemonState {
         req: RunGraphRequest,
     ) -> Result<GraphSummaryDto, String> {
         validate_graph_name(&req.name)?;
-        let _parsed = LogicalGraph::from_toml_str(&req.toml, &self.factories)
+        let factories = self.factories();
+        let _parsed = LogicalGraph::from_toml_str(&req.toml, &factories)
             .map_err(|e| e.to_string())?;
 
         let (origin, stamp) = if req.save {
@@ -894,7 +1042,7 @@ impl DaemonState {
                 origin,
                 req.toml,
                 stamp,
-                &self.factories,
+                &factories,
             );
             map.insert(req.name.clone(), slot);
         }
@@ -908,6 +1056,7 @@ impl DaemonState {
         name: &str,
         sink_filter: &[String],
     ) -> Result<GraphSummaryDto, String> {
+        let snap = self.registry_snapshot();
         let (registry, target_sinks, parsed) = {
             let mut map = self.graphs.lock().await;
             let slot = map
@@ -919,9 +1068,9 @@ impl DaemonState {
             {
                 slot.raw_toml = fresh;
                 slot.file_stamp = FileStamp::of(&path);
-                slot.refresh_metadata(&self.factories);
+                slot.refresh_metadata(&snap.factories);
             }
-            let parsed = match LogicalGraph::from_toml_str(&slot.raw_toml, &self.factories) {
+            let parsed = match LogicalGraph::from_toml_str(&slot.raw_toml, &snap.factories) {
                 Ok(g) => {
                     slot.autostart = g.config().autostart;
                     slot.last_error = None;
@@ -962,7 +1111,7 @@ impl DaemonState {
         };
 
         let (started, errors) = self
-            .start_sinks_batch(name, &parsed, &registry, target_sinks)
+            .start_sinks_batch(name, &parsed, &snap, &registry, target_sinks)
             .await;
 
         let summary = {
@@ -1076,7 +1225,8 @@ impl DaemonState {
             }
         };
 
-        let parsed = LogicalGraph::from_toml_str(&candidate_toml, &self.factories)
+        let snap = self.registry_snapshot();
+        let parsed = LogicalGraph::from_toml_str(&candidate_toml, &snap.factories)
             .map_err(|e| e.to_string())?;
 
         let (to_stop, to_start, registry) = {
@@ -1086,7 +1236,7 @@ impl DaemonState {
                 .ok_or_else(|| format!("graph '{name}' not found"))?;
             slot.raw_toml = candidate_toml;
             slot.file_stamp = stamp;
-            slot.refresh_metadata(&self.factories);
+            slot.refresh_metadata(&snap.factories);
 
             let mut stop_handles = Vec::new();
             let mut start_ids = Vec::new();
@@ -1100,7 +1250,7 @@ impl DaemonState {
             let old_ids: Vec<String> = slot.active_sinks.keys().cloned().collect();
             for old_id in old_ids {
                 let keep = if new_ids.contains(&old_id) {
-                    let new_fp = sink_subgraph_fingerprint(&parsed, &old_id).unwrap_or_default();
+                    let new_fp = snap.fingerprint(&parsed, &old_id);
                     slot.active_sinks.get(&old_id).is_some_and(|e| {
                         e.status == SinkStatus::Running && e.fingerprint == new_fp
                     })
@@ -1126,7 +1276,7 @@ impl DaemonState {
         shutdown_detached(to_stop).await;
 
         let (started, errors) = self
-            .start_sinks_batch(name, &parsed, &registry, to_start)
+            .start_sinks_batch(name, &parsed, &snap, &registry, to_start)
             .await;
 
         let summary = {
@@ -1151,6 +1301,7 @@ impl DaemonState {
         self: &Arc<Self>,
         graph_name: &str,
         parsed: &LogicalGraph,
+        snap: &RegistrySnapshot,
         registry: &Arc<StatefulRegistry>,
         sink_ids: Vec<String>,
     ) -> (Vec<(String, ActiveSinkEntry)>, Vec<(String, String)>) {
@@ -1158,11 +1309,11 @@ impl DaemonState {
         let mut errors = Vec::new();
         for sink_id in sink_ids {
             let cancel = CancelToken::new();
-            let fp = sink_subgraph_fingerprint(parsed, &sink_id).unwrap_or_default();
+            let fp = snap.fingerprint(parsed, &sink_id);
             match start_sink(
                 parsed,
                 &sink_id,
-                &self.factories,
+                &snap.factories,
                 registry,
                 cancel.clone(),
                 &self.instance_id,
@@ -1298,5 +1449,36 @@ async fn shutdown_detached(handles: Vec<(CancelToken, Option<RunningSink>)>) {
         if let Some(r) = running {
             r.shutdown().await;
         }
+    }
+}
+
+#[cfg(feature = "script")]
+fn format_magic_display(bytes: &[u8]) -> String {
+    if !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|&b| (b.is_ascii_graphic() || b == b' ') && b != b'"' && b != b'\\')
+    {
+        format!("\"{}\"", String::from_utf8_lossy(bytes))
+    } else {
+        let mut s = String::from("0x");
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02X}");
+        }
+        s
+    }
+}
+
+#[cfg(feature = "script")]
+fn preset_to_dto(p: &anymount_op_script::ScriptPreset) -> ScriptPresetDto {
+    ScriptPresetDto {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        description: p.description.clone(),
+        suffixes: p.suffixes.clone(),
+        magics: p.magics.iter().map(|m| format_magic_display(m)).collect(),
+        origin: p.origin.as_str().to_string(),
+        source: p.source.clone(),
     }
 }

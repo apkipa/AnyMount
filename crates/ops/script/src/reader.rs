@@ -6,19 +6,22 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use anymount_archive::{BlobPlanReadSeek, READ_AHEAD_BYTES};
-use anymount_core::{BlobPlan, IoCtx};
+use anymount_core::{BlobPlan, Bytes, IoCtx};
 use parking_lot::Mutex;
 use rhai::{Blob, EvalAltResult};
 
 use crate::MAX_COLD_READ_BYTES;
+use crate::plan::PlanKind;
 use crate::rhai_api::{check_non_neg_u64, check_non_neg_usize, err_rt};
 
 enum ReaderSource {
     Archive {
         reader: BlobPlanReadSeek,
         size: u64,
+        /// `None` for the primary archive `r`; `Some(idx)` for an opened sibling reader.
+        source: Option<usize>,
     },
-    Memory(Arc<[u8]>),
+    Memory(Bytes),
 }
 
 pub(crate) struct ReaderInner {
@@ -148,11 +151,30 @@ impl fmt::Debug for BinaryReader {
 
 impl BinaryReader {
     pub(crate) fn from_archive(plan: BlobPlan, ctx: IoCtx, size: u64) -> Self {
+        Self::from_blob_source(plan, ctx, size, None)
+    }
+
+    pub(crate) fn from_sibling(
+        plan: BlobPlan,
+        ctx: IoCtx,
+        size: u64,
+        sibling_idx: usize,
+    ) -> Self {
+        Self::from_blob_source(plan, ctx, size, Some(sibling_idx))
+    }
+
+    fn from_blob_source(
+        plan: BlobPlan,
+        ctx: IoCtx,
+        size: u64,
+        source: Option<usize>,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ReaderInner {
                 source: ReaderSource::Archive {
                     reader: BlobPlanReadSeek::new(plan, ctx, size),
                     size,
+                    source,
                 },
                 pos: 0,
                 big_endian: false,
@@ -163,10 +185,41 @@ impl BinaryReader {
     pub(crate) fn from_memory(bytes: Vec<u8>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ReaderInner {
-                source: ReaderSource::Memory(Arc::from(bytes)),
+                source: ReaderSource::Memory(Bytes::from(bytes)),
                 pos: 0,
                 big_endian: false,
             })),
+        }
+    }
+
+    pub(crate) fn make_slice_plan(
+        &self,
+        offset: i64,
+        len: i64,
+    ) -> Result<PlanKind, Box<EvalAltResult>> {
+        let off = check_non_neg_u64(offset, "slice offset")?;
+        let n = check_non_neg_u64(len, "slice len")?;
+        let g = self.inner.lock();
+        let total = g.len();
+        let end = off
+            .checked_add(n)
+            .ok_or_else(|| err_rt("slice offset + len overflow"))?;
+        if end > total {
+            return Err(err_rt(format!(
+                "slice [{off}..{end}) exceeds reader length {total}"
+            )));
+        }
+        match &g.source {
+            ReaderSource::Archive { source, .. } => Ok(PlanKind::Slice {
+                source: *source,
+                offset: off,
+                len: n,
+            }),
+            ReaderSource::Memory(bytes) => {
+                let s = off as usize;
+                let e = end as usize;
+                Ok(PlanKind::Memory(bytes.slice(s..e)))
+            }
         }
     }
 

@@ -35,6 +35,30 @@ pub struct SchemaResponse {
     pub sinks: Vec<SinkDescriptor>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptPresetDto {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub suffixes: Vec<String>,
+    pub magics: Vec<String>,
+    pub origin: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptsResponseDto {
+    pub scripts_dir: String,
+    pub api_reference: String,
+    pub presets: Vec<ScriptPresetDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveScriptRequest {
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct NodePosDto {
     pub x: f64,

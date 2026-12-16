@@ -27,6 +27,8 @@ export interface ParamDescriptor {
   label: string;
   kind: ParamKind;
   required?: boolean;
+  advanced?: boolean;
+  secret?: boolean;
   default?: boolean | number | string | string[];
   placeholder?: string;
   description?: string;
@@ -53,7 +55,25 @@ export interface SinkDescriptor {
 
 export interface ArchiveFormatInfo {
   id: string;
+  display_name?: string;
   default_suffixes: string[];
+  default_enabled?: boolean;
+}
+
+export interface ScriptPresetDto {
+  id: string;
+  name: string;
+  description: string;
+  suffixes: string[];
+  magics: string[];
+  origin: "builtin" | "user" | string;
+  source: string;
+}
+
+export interface ScriptsResponseDto {
+  scripts_dir: string;
+  api_reference: string;
+  presets: ScriptPresetDto[];
 }
 
 export interface SchemaResponse {
@@ -241,6 +261,23 @@ export const api = {
 
   schema(): Promise<SchemaResponse> {
     return requestJson<SchemaResponse>("/api/v1/schema");
+  },
+
+  listScripts(): Promise<ScriptsResponseDto> {
+    return requestJson<ScriptsResponseDto>("/api/v1/scripts");
+  },
+
+  saveScript(id: string, source: string): Promise<ScriptPresetDto> {
+    return requestJson<ScriptPresetDto>(`/api/v1/scripts/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify({ source }),
+    });
+  },
+
+  deleteScript(id: string): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(`/api/v1/scripts/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
   },
 
   shutdown(): Promise<{ ok: boolean }> {

@@ -25,7 +25,8 @@ impl DaemonState {
             .get_mut(graph_name)
             .ok_or_else(|| format!("graph '{graph_name}' not found"))?;
 
-        let parsed = LogicalGraph::from_toml_str(&slot.raw_toml, &self.factories)
+        let factories = self.factories();
+        let parsed = LogicalGraph::from_toml_str(&slot.raw_toml, &factories)
             .map_err(|e| e.to_string())?;
 
         let node_id = if let Some(nid) = node.filter(|s| !s.is_empty()) {
@@ -54,7 +55,7 @@ impl DaemonState {
             .compile_node(
                 &node_id,
                 SinkExecModel::AsyncEventLoop,
-                &self.factories,
+                &factories,
                 &slot.registry,
             )
             .map_err(|e| e.to_string())?;

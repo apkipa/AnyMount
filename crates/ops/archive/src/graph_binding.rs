@@ -140,20 +140,46 @@ fn parse_opt_size(id: &str, raw: Option<&str>, default: u64) -> Result<u64, Grap
 
 /// Register the fused `"unpack"` operator factory backed by `archives` into `registry`.
 pub fn register(registry: &mut GraphRegistry, archives: ArchiveRegistry) {
-    let format_infos: Vec<ArchiveFormatInfo> = archives
+    let mut format_infos: Vec<ArchiveFormatInfo> = archives
         .all_formats()
         .into_iter()
         .map(|f| ArchiveFormatInfo {
             id: f.id().to_string(),
+            display_name: Some(f.display_name().to_string()),
             default_suffixes: f.default_suffixes(),
+            default_enabled: f.default_enabled(),
         })
         .collect();
+    // Show built-in default formats (zip/7z/rar) first, then opt-in script presets alphabetically.
+    format_infos.sort_by(|a, b| {
+        b.default_enabled
+            .cmp(&a.default_enabled)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     let format_options: Vec<ParamOption> = format_infos
         .iter()
-        .map(|f| ParamOption::new(&f.id, format!("{} ({})", f.id, f.default_suffixes.join(", "))))
+        .map(|f| {
+            let sufs = f.default_suffixes.join(", ");
+            let label = if f.default_enabled {
+                if sufs.is_empty() {
+                    f.id.clone()
+                } else {
+                    format!("{} ({sufs})", f.id)
+                }
+            } else {
+                let title = f.display_name.as_deref().unwrap_or(&f.id);
+                if sufs.is_empty() {
+                    format!("{title} [preset]")
+                } else {
+                    format!("{title} ({sufs}) [preset]")
+                }
+            };
+            ParamOption::new(&f.id, label)
+        })
         .collect();
     let format_placeholder = format_infos
         .iter()
+        .filter(|f| f.default_enabled)
         .map(|f| f.id.as_str())
         .collect::<Vec<_>>()
         .join(", ");
@@ -188,14 +214,14 @@ pub fn register(registry: &mut GraphRegistry, archives: ArchiveRegistry) {
                             .collect::<Result<Vec<_>, _>>()?
                     }
                     None => {
-                        let all = archives.all_formats();
-                        if all.is_empty() {
+                        let defaults = archives.default_formats();
+                        if defaults.is_empty() {
                             return Err(GraphError::invalid_param(
                                 id,
-                                "no archive formats are registered in ArchiveRegistry",
+                                "no default archive formats are registered in ArchiveRegistry",
                             ));
                         }
-                        all
+                        defaults
                     }
                 };
 
@@ -279,14 +305,10 @@ pub fn register(registry: &mut GraphRegistry, archives: ArchiveRegistry) {
                     } else {
                         format_placeholder
                     })
-                    .description("Leave empty for all enabled formats.")
+                    .description(
+                        "Leave empty for built-in formats (zip, 7z, rar). Select script presets explicitly to include them.",
+                    )
                     .options(format_options),
-                ParamDescriptor::string_list("suffixes", "File suffixes")
-                    .placeholder(".pak, .zip")
-                    .description("Override default archive filename suffixes."),
-                ParamDescriptor::string("password", "Password")
-                    .placeholder("${env:ARCHIVE_PASS}")
-                    .description("Optional archive decryption password."),
                 ParamDescriptor::boolean("recursive", "Unpack nested archives", true)
                     .description("Recursively expose archives stored inside other archives."),
                 ParamDescriptor::enum_param(
@@ -298,27 +320,51 @@ pub fn register(registry: &mut GraphRegistry, archives: ArchiveRegistry) {
                         ParamOption::new("magic", "By file header (magic)"),
                     ],
                 ),
+                ParamDescriptor::string("password", "Password")
+                    .secret()
+                    .placeholder("${env:ARCHIVE_PASS}")
+                    .description("Optional archive decryption password."),
                 ParamDescriptor::string("encoding", "Filename encoding")
                     .default_str("auto")
                     .placeholder("auto")
-                    .description("Legacy non-UTF-8 entry name decoding ('auto' or codepage name)."),
-                duplicate_entry_param_descriptor(),
+                    .description("Legacy non-UTF-8 entry name decoding ('auto' or codepage name).")
+                    .options(vec![
+                        ParamOption::new("auto", "Auto-detect (0x5C-safe CJK & OEM)"),
+                        ParamOption::new("utf-8", "UTF-8 (strict)"),
+                        ParamOption::new("cp932", "CP932 / Shift-JIS (Japanese)"),
+                        ParamOption::new("gbk", "GBK / GB18030 (Simplified Chinese)"),
+                        ParamOption::new("big5", "Big5 / CP950 (Traditional Chinese)"),
+                        ParamOption::new("cp949", "CP949 / EUC-KR (Korean)"),
+                        ParamOption::new("cp1252", "CP1252 / Latin-1 (Western European)"),
+                        ParamOption::new("cp1251", "CP1251 (Cyrillic)"),
+                        ParamOption::new("cp437", "CP437 (DOS OEM)"),
+                    ]),
+                ParamDescriptor::string_list("suffixes", "Override file suffixes")
+                    .advanced()
+                    .placeholder(".pak, .zip")
+                    .description("Override default archive filename suffixes (only used in suffix detection mode)."),
+                ParamDescriptor::boolean("match_case", "Case-sensitive suffix", false)
+                    .advanced(),
+                duplicate_entry_param_descriptor().advanced(),
                 ParamDescriptor::byte_size("toc_budget", "TOC budget")
+                    .advanced()
                     .default_str("64 MiB")
                     .placeholder("64 MiB"),
                 ParamDescriptor::byte_size("decode_budget", "Decode budget")
+                    .advanced()
                     .default_str("128 MiB")
                     .placeholder("128 MiB"),
                 ParamDescriptor::byte_size("memory_limit", "Memory limit")
+                    .advanced()
                     .default_str("256 MiB")
                     .placeholder("256 MiB"),
                 ParamDescriptor::integer("solid_order_grace_ms", "Solid read coalesce grace (ms)")
+                    .advanced()
                     .default_int(DEFAULT_SOLID_ORDER_GRACE_MS as i64)
                     .placeholder("3")
                     .description(
                         "Coalescing window (ms) for out-of-order overlapped reads on solid 7z/RAR streams (0 disables).",
                     ),
-                ParamDescriptor::boolean("match_case", "Case-sensitive suffix", false),
             ]),
         );
 }

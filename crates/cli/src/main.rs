@@ -36,7 +36,7 @@ use tracing::error;
 use tracing::info;
 
 use crate::home::HomeDir;
-use crate::registry::{compiled_features, default_registry};
+use crate::registry::{compiled_features, registry_for_home};
 #[cfg(any(
     feature = "webdav",
     all(windows, feature = "dokany"),
@@ -358,10 +358,10 @@ async fn main() -> ExitCode {
 async fn run_cli(cli: Cli, log_level: &str) -> Result<(), String> {
     let addr_str = effective_addr(&cli);
     let home = HomeDir::resolve(cli.home.as_deref());
-    let factories = default_registry();
 
     match cli.command {
         Commands::Info => {
+            let factories = registry_for_home(&home);
             println!("anymount {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
             println!(
                 "home     : {} (mode: {})",
@@ -388,13 +388,16 @@ async fn run_cli(cli: Cli, log_level: &str) -> Result<(), String> {
             println!("hint     : run `anymount schema [kind]` to inspect node/sink parameters.");
             Ok(())
         }
-        Commands::Schema { kind } => match kind {
-            None => {
-                print_schema_overview(&factories);
-                Ok(())
+        Commands::Schema { kind } => {
+            let factories = registry_for_home(&home);
+            match kind {
+                None => {
+                    print_schema_overview(&factories);
+                    Ok(())
+                }
+                Some(ref k) => print_kind_schema(&factories, k),
             }
-            Some(ref k) => print_kind_schema(&factories, k),
-        },
+        }
         Commands::Init {
             output,
             template,
@@ -437,6 +440,7 @@ async fn run_cli(cli: Cli, log_level: &str) -> Result<(), String> {
             Ok(())
         }
         Commands::Validate { config } => {
+            let factories = registry_for_home(&home);
             let graph = load_graph(&config, &factories)?;
             let registry = StatefulRegistry::new();
             let report = graph
@@ -450,6 +454,7 @@ async fn run_cli(cli: Cli, log_level: &str) -> Result<(), String> {
             Ok(())
         }
         Commands::Explain { config, json } => {
+            let factories = registry_for_home(&home);
             let graph = load_graph(&config, &factories)?;
             let registry = StatefulRegistry::new();
             let report = graph
@@ -503,6 +508,7 @@ async fn run_cli(cli: Cli, log_level: &str) -> Result<(), String> {
             sink,
             node,
         } => {
+            let factories = registry_for_home(&home);
             let graph = load_graph(&config, &factories)?;
             let registry = StatefulRegistry::new();
             let root = if let Some(node_id) = node {
@@ -555,6 +561,7 @@ async fn run_cli(cli: Cli, log_level: &str) -> Result<(), String> {
             sinks,
             ..
         } => {
+            let factories = registry_for_home(&home);
             let path = resolve_config_path(&config, &home);
             run_foreground(&path, &sinks, &factories).await
         }
@@ -566,6 +573,7 @@ async fn run_cli(cli: Cli, log_level: &str) -> Result<(), String> {
             #[cfg(not(feature = "daemon"))]
             {
                 if let Commands::Run { config, sinks, .. } = other {
+                    let factories = registry_for_home(&home);
                     let path = resolve_config_path(&config, &home);
                     return run_foreground(&path, &sinks, &factories).await;
                 }
@@ -1156,7 +1164,13 @@ fn print_schema_overview(factories: &GraphRegistry) {
     if !schema.archive_formats.is_empty() {
         println!("\n=== Archive Formats ({}) ===", schema.archive_formats.len());
         for f in &schema.archive_formats {
-            println!("  {:<16} suffixes: {}", f.id, f.default_suffixes.join(", "));
+            let mode = if f.default_enabled { "default" } else { "preset (opt-in)" };
+            println!(
+                "  {:<16} {:<16} suffixes: {}",
+                f.id,
+                mode,
+                f.default_suffixes.join(", ")
+            );
         }
     }
 
@@ -1166,6 +1180,11 @@ fn print_schema_overview(factories: &GraphRegistry) {
 fn print_kind_schema(factories: &GraphRegistry, kind: &str) -> Result<(), String> {
     if let Some(node) = factories.node_descriptor(kind) {
         print_node_descriptor(&node);
+        #[cfg(feature = "script")]
+        if kind == "unpack_script" {
+            println!("\n=== Rhai Script API Quick Reference ===");
+            println!("{}", anymount_op_script::SCRIPT_API_QUICK_REF);
+        }
         return Ok(());
     }
     if let Some(sink) = factories.sink_descriptor(kind) {
@@ -1213,6 +1232,12 @@ fn print_param_table(params: &[ParamDescriptor]) {
             "optional".to_string()
         };
         let mut details = Vec::new();
+        if p.advanced {
+            details.push("[advanced]".to_string());
+        }
+        if p.secret {
+            details.push("[secret]".to_string());
+        }
         if let Some(ref d) = p.description {
             details.push(d.trim_end_matches('.').to_string());
         } else {
@@ -1309,6 +1334,7 @@ fn format_metrics_inline(metrics: &[anymount_graph::NodeMetric]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::default_registry;
     use anymount_core::{IoCtx, VfsPath};
 
     #[test]

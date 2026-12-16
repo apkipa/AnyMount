@@ -2125,6 +2125,7 @@
           {#if hasInspectableSelection && activeDraft.doc && activeDraft.selectedFlowId}
             <InspectorPanel
               active={active}
+              {dark}
               graphName={activeGraphName}
               doc={activeDraft.doc}
               subgraphId={activeSubgraphId}

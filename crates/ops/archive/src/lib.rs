@@ -38,7 +38,10 @@ pub use cache::{
 pub use cache::SeekIndexKey;
 #[cfg(feature = "flate")]
 pub use flate::{DeflateSeekIndex, FlateKind, FlateStreamReader, decompress_flate_bytes};
-pub use format::{ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc};
+pub use format::{
+    ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc, SiblingBlob,
+    SiblingDep, SiblingResolver, open_sibling_blocking, validate_sibling_name,
+};
 #[cfg(feature = "graph")]
 pub use graph_binding::{duplicate_entry_param_descriptor, register};
 pub use stream::{

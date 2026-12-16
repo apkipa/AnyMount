@@ -20,8 +20,9 @@ use tracing::{error, info, warn};
 
 use crate::daemon::api::{
     ApiErrorDto, LogsResponseDto, ReloadGraphRequest, RenderTomlRequest, RenderTomlResponse,
-    RunGraphRequest, SaveGraphRequest, SaveLayoutRequest, StartGraphRequest, StopGraphRequest,
-    ValidateRequest, VfsCopyRequest, VfsDeleteRequest, VfsMkdirRequest, VfsRenameRequest,
+    RunGraphRequest, SaveGraphRequest, SaveLayoutRequest, SaveScriptRequest, StartGraphRequest,
+    StopGraphRequest, ValidateRequest, VfsCopyRequest, VfsDeleteRequest, VfsMkdirRequest,
+    VfsRenameRequest,
 };
 use crate::daemon::codec::render_graph_doc_to_toml;
 use crate::daemon::{DaemonEvent, DaemonState};
@@ -178,6 +179,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<DaemonState>) -> Resp
     match (method.clone(), path.as_str()) {
         (Method::GET, "/api/v1/health") => json_ok(&state.health().await),
         (Method::GET, "/api/v1/schema") => json_ok(&state.schema()),
+        (Method::GET, "/api/v1/scripts") => json_ok(&state.list_scripts()),
         (Method::POST, "/api/v1/shutdown") => {
             info!("Shutdown requested via control API");
             state.trigger_shutdown();
@@ -219,10 +221,32 @@ async fn handle_request(req: Request<Incoming>, state: Arc<DaemonState>) -> Resp
         _ => {
             if let Some(rest) = path.strip_prefix("/api/v1/graphs/") {
                 handle_graph_route(method, rest, &query, req, state).await
+            } else if let Some(rest) = path.strip_prefix("/api/v1/scripts/") {
+                handle_script_route(method, rest, req, state).await
             } else {
                 json_error(StatusCode::NOT_FOUND, "endpoint not found")
             }
         }
+    }
+}
+
+async fn handle_script_route(
+    method: Method,
+    rest: &str,
+    req: Request<Incoming>,
+    state: Arc<DaemonState>,
+) -> Response<RespBody> {
+    if rest.contains('/') {
+        return json_error(StatusCode::NOT_FOUND, "endpoint not found");
+    }
+    let id = percent_decode(rest, false);
+    match method {
+        Method::PUT => match read_json::<SaveScriptRequest>(req).await {
+            Ok(body) => json_result(state.save_script(&id, body).await),
+            Err(e) => json_error(StatusCode::BAD_REQUEST, &e),
+        },
+        Method::DELETE => json_ok_unit(state.delete_script(&id).await),
+        _ => json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
     }
 }
 

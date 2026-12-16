@@ -112,8 +112,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 ```
 
-Detailed design specification and benchmark measurements:
+Detailed design specification, scripting guide, and benchmark measurements:
 - Architecture & RFC Specification: [`docs/DESIGN.md`](docs/DESIGN.md)
+- `unpack_script` (Rhai) Scripting Reference: [`docs/SCRIPTING.md`](docs/SCRIPTING.md)
 - Kernel Pipeline & Live OS Mount Benchmark Report: [`bench/KERNEL_FUSION_BENCH.md`](bench/KERNEL_FUSION_BENCH.md)
 
 ---

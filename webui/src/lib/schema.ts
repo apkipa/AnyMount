@@ -1,6 +1,7 @@
 import { SvelteMap } from "svelte/reactivity";
 import { formatBytes } from "./utils";
 import type {
+  ArchiveFormatInfo,
   GraphDoc,
   NodeDescriptor,
   NodeMetric,
@@ -43,10 +44,12 @@ type FieldType =
   | "string_list"
   | "code";
 
-interface FieldSpec {
+export interface FieldSpec {
   key: string;
   label: string;
   type: FieldType;
+  advanced?: boolean;
+  secret?: boolean;
   placeholder?: string;
   hint?: string;
   defaultValue?: unknown;
@@ -72,7 +75,7 @@ export interface NodeTypeMeta {
 const STARTER_OVERRIDES: Record<string, Record<string, unknown>> = {
   local: { path: "." },
   memfs: { quota: "64 MiB" },
-  unpack_script: { suffix: ".pak", script: "// emit_file(path, offset, size)" },
+  unpack_script: { preset: "cri_afs2" },
   filter: { ignore_os_junk: true },
   xor: { key_hex: "ff" },
   sub_tree: { prefix: "/" },
@@ -104,6 +107,8 @@ function toFieldSpec(p: ParamDescriptor): FieldSpec {
     key: p.key,
     label: p.label,
     type: mapParamKind(p.kind),
+    advanced: p.advanced,
+    secret: p.secret,
     placeholder: p.placeholder,
     hint: p.description,
     defaultValue: p.default,
@@ -153,8 +158,19 @@ function fromSinkDescriptor(desc: SinkDescriptor): NodeTypeMeta {
 
 /** Reactive registry hydrated directly from Rust's `GET /api/v1/schema` (single source of truth). */
 const NODE_META_MAP = new SvelteMap<string, NodeTypeMeta>();
+const ARCHIVE_FORMAT_MAP = new SvelteMap<string, ArchiveFormatInfo>();
+const SCHEMA_META = new SvelteMap<string, number>();
+let lastSchemaJson = "";
+
+export function getSchemaRevision(): number {
+  return SCHEMA_META.get("rev") ?? 0;
+}
 
 export function applyBackendSchema(schema: SchemaResponse): void {
+  const serialized = JSON.stringify(schema);
+  if (serialized === lastSchemaJson) return;
+  lastSchemaJson = serialized;
+
   NODE_META_MAP.clear();
   for (const n of schema.nodes) {
     NODE_META_MAP.set(n.kind, fromNodeDescriptor(n));
@@ -162,6 +178,15 @@ export function applyBackendSchema(schema: SchemaResponse): void {
   for (const s of schema.sinks) {
     NODE_META_MAP.set(s.kind, fromSinkDescriptor(s));
   }
+  ARCHIVE_FORMAT_MAP.clear();
+  for (const f of schema.archive_formats) {
+    ARCHIVE_FORMAT_MAP.set(f.id, f);
+  }
+  SCHEMA_META.set("rev", (SCHEMA_META.get("rev") ?? 0) + 1);
+}
+
+export function getArchiveFormats(): ArchiveFormatInfo[] {
+  return Array.from(ARCHIVE_FORMAT_MAP.values());
 }
 
 export function getNodeCatalog(): NodeTypeMeta[] {
@@ -251,11 +276,25 @@ export function summarizeNodeParams(spec: RawNodeSpec): string {
     case "meta_cache":
       return p.ttl ? `TTL ${p.ttl}` : "TTL 5s";
     case "unpack": {
-      const fmts = Array.isArray(p.formats) ? (p.formats as string[]).join(", ") : "All formats";
-      return fmts;
+      if (Array.isArray(p.formats) && p.formats.length > 0) {
+        return (p.formats as string[]).join(", ");
+      }
+      const defaults = Array.from(ARCHIVE_FORMAT_MAP.values())
+        .filter((f) => f.default_enabled !== false)
+        .map((f) => f.id);
+      return defaults.length > 0
+        ? `Built-in (${defaults.join(", ")})`
+        : "Built-in defaults";
     }
-    case "unpack_script":
+    case "unpack_script": {
+      if (typeof p.preset === "string" && p.preset) {
+        return p.suffix ? `preset:${p.preset} (*${p.suffix})` : `preset:${p.preset}`;
+      }
+      if (typeof p.script_file === "string" && p.script_file) {
+        return p.suffix ? `*${p.suffix} (${p.script_file})` : p.script_file;
+      }
       return p.suffix ? `*${p.suffix}` : "Custom script";
+    }
     case "overlay": {
       const n = Array.isArray(p.layers) ? p.layers.length : 0;
       const up = typeof p.upper === "string" && p.upper ? " + upper" : "";

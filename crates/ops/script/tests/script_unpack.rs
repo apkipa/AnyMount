@@ -1,12 +1,12 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use anymount_archive::{ArchivePool, ArchiveRegistry, UnpackNode};
+use anymount_archive::{ArchivePool, ArchiveRegistry, DetectMode, UnpackNode};
 use anymount_core::{
     BlobExecutor, CancelToken, FsNode, IoCtx, SinkExecModel, VfsErrorKind, VfsPath, VfsPathRef,
 };
 use anymount_graph::{GraphRegistry, LogicalGraph, StatefulRegistry};
-use anymount_op_script::{DuplicateEntryPolicy, ScriptFormat};
+use anymount_op_script::{DuplicateEntryPolicy, ScriptFormat, ScriptPresetRegistry};
 use anymount_ops::XorNode;
 use anymount_source_memfs::{MemFs, MemFsState};
 use flate2::Compression;
@@ -425,4 +425,300 @@ emit_slice("hello.txt", 8, n);
     )
     .unwrap_err();
     assert_eq!(err.kind(), VfsErrorKind::Cancelled);
+}
+
+#[test]
+fn companion_sibling_slice_security_and_cache_invalidation() {
+    let ctx = IoCtx::default();
+    let mem_state = MemFsState::new(0x51B1, None);
+    let mem = Arc::new(MemFs::from_state(Arc::clone(&mem_state)));
+
+    // Create `/pair/pack.idx` (points to `/pair/pack.dat`) and `/secret.txt` (parent dir).
+    mem_state
+        .insert_file(
+            VfsPath::parse_posix("/secret.txt").unwrap().as_ref(),
+            b"TOP_SECRET".as_slice(),
+        )
+        .unwrap();
+    // Format of .idx: "IDX1" + u32_le(off) + u32_le(len)
+    let mut idx_bytes = Vec::new();
+    idx_bytes.extend_from_slice(b"IDX1");
+    idx_bytes.extend_from_slice(&4u32.to_le_bytes());
+    idx_bytes.extend_from_slice(&5u32.to_le_bytes());
+    mem_state
+        .insert_file(
+            VfsPath::parse_posix("/pair/pack.idx").unwrap().as_ref(),
+            idx_bytes,
+        )
+        .unwrap();
+
+    let script = r#"
+        r.assert_magic("IDX1");
+        let off = r.u32_le();
+        let len = r.u32_le();
+        let dat = open_ext(".dat");
+        if dat == () {
+            emit_memory("missing.txt", to_blob("NO_DAT"));
+        } else {
+            emit(`${archive_stem}.bin`, dat.slice(off, len));
+        }
+    "#;
+    let pool = ArchivePool::new(1024 * 1024, 1024 * 1024);
+    let fmt = ScriptFormat::try_new("idx", ".idx", script).unwrap();
+    let node = UnpackNode::new(
+        Arc::clone(&mem) as Arc<dyn FsNode>,
+        vec![Arc::new(fmt)],
+        Arc::clone(&pool),
+        0x51B2,
+    );
+
+    // 1. Before pack.dat exists: negative sibling dependency recorded -> emits missing.txt
+    let entries1 = futures_lite::future::block_on(
+        node.list(&ctx, VfsPath::parse_posix("/pair/pack.idx").unwrap().as_ref(), None),
+    )
+    .unwrap();
+    assert_eq!(entries1.len(), 1);
+    assert_eq!(entries1[0].canonical_name.as_ref(), "missing.txt");
+
+    // 2. Now create /pair/pack.dat -> TOC cache must invalidate automatically!
+    mem_state
+        .insert_file(
+            VfsPath::parse_posix("/pair/pack.dat").unwrap().as_ref(),
+            b"XXXXHELLO____".as_slice(),
+        )
+        .unwrap();
+    let entries2 = futures_lite::future::block_on(
+        node.list(&ctx, VfsPath::parse_posix("/pair/pack.idx").unwrap().as_ref(), None),
+    )
+    .unwrap();
+    assert_eq!(entries2.len(), 1);
+    assert_eq!(entries2[0].canonical_name.as_ref(), "pack.bin");
+    let (meta2, plan2) = futures_lite::future::block_on(
+        node.open_read(
+            &ctx,
+            VfsPath::parse_posix("/pair/pack.idx/pack.bin").unwrap().as_ref(),
+        ),
+    )
+    .unwrap();
+    let got2 = futures_lite::future::block_on(BlobExecutor::read_owned(&plan2, &ctx, 0, 16)).unwrap();
+    assert_eq!(&got2[..], b"HELLO");
+
+    // 3. Modify /pair/pack.dat in place with the SAME byte length -> TOC cache invalidates AND
+    //    `BlobMeta.transform_hash` changes (so downstream BlockCache / WebDAV ETags invalidate!).
+    mem_state
+        .insert_file(
+            VfsPath::parse_posix("/pair/pack.dat").unwrap().as_ref(),
+            b"XXXXWORLD!!!!".as_slice(),
+        )
+        .unwrap();
+    let (meta3, plan3) = futures_lite::future::block_on(
+        node.open_read(
+            &ctx,
+            VfsPath::parse_posix("/pair/pack.idx/pack.bin").unwrap().as_ref(),
+        ),
+    )
+    .unwrap();
+    let got3 = futures_lite::future::block_on(BlobExecutor::read_owned(&plan3, &ctx, 0, 16)).unwrap();
+    assert_eq!(&got3[..], b"WORLD");
+    assert_ne!(
+        meta2.blob_fingerprint().unwrap().transform_hash,
+        meta3.blob_fingerprint().unwrap().transform_hash,
+        "companion sibling mutation must perturb emitted entry transform_hash for BlockCache/ETag invalidation"
+    );
+
+    // 4. Security: path traversal in open_sibling AND bare dot in open_ext must be rejected!
+    let evil_fmt = ScriptFormat::try_new(
+        "evil_sib",
+        ".idx",
+        r#"let s = open_sibling("../secret.txt"); emit_memory("ok.txt", to_blob("no"));"#,
+    )
+    .unwrap();
+    let evil_node = UnpackNode::new(
+        Arc::clone(&mem) as Arc<dyn FsNode>,
+        vec![Arc::new(evil_fmt)],
+        ArchivePool::new(64 * 1024, 0),
+        0x51B3,
+    );
+    let err = futures_lite::future::block_on(
+        evil_node.list(&ctx, VfsPath::parse_posix("/pair/pack.idx").unwrap().as_ref(), None),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), VfsErrorKind::CorruptArchive);
+
+    let dot_fmt = ScriptFormat::try_new(
+        "dot_sib",
+        ".idx",
+        r#"let s = open_ext("."); emit_memory("ok.txt", to_blob("no"));"#,
+    )
+    .unwrap();
+    let dot_node = UnpackNode::new(
+        Arc::clone(&mem) as Arc<dyn FsNode>,
+        vec![Arc::new(dot_fmt)],
+        ArchivePool::new(64 * 1024, 0),
+        0x51B4,
+    );
+    let err = futures_lite::future::block_on(
+        dot_node.list(&ctx, VfsPath::parse_posix("/pair/pack.idx").unwrap().as_ref(), None),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), VfsErrorKind::CorruptArchive);
+
+    // 5. Nested sibling access: outer `.outer` container holds BOTH `sub/pack.idx` and `sub/pack.dat`
+    //    -> `NestedSiblingResolver` + lazy `open_entry_with_siblings` reads from nested sibling cleanly!
+    let mut outer_bytes = Vec::new();
+    let idx_payload = {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"IDX1");
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&6u32.to_le_bytes());
+        b
+    };
+    let dat_payload = b"__NESTED!!";
+    outer_bytes.extend_from_slice(b"OUT1");
+    outer_bytes.extend_from_slice(&(idx_payload.len() as u32).to_le_bytes());
+    outer_bytes.extend_from_slice(&(dat_payload.len() as u32).to_le_bytes());
+    outer_bytes.extend_from_slice(&idx_payload);
+    outer_bytes.extend_from_slice(dat_payload);
+    mem_state
+        .insert_file(
+            VfsPath::parse_posix("/bundle.outer").unwrap().as_ref(),
+            outer_bytes,
+        )
+        .unwrap();
+
+    let outer_fmt = ScriptFormat::try_new(
+        "outer",
+        ".outer",
+        r#"
+            r.assert_magic("OUT1");
+            let idx_len = r.u32_le();
+            let dat_len = r.u32_le();
+            emit_slice("sub/pack.idx", 12, idx_len);
+            emit_slice("sub/pack.dat", 12 + idx_len, dat_len);
+        "#,
+    )
+    .unwrap();
+    let inner_fmt = ScriptFormat::try_new("idx", ".idx", script).unwrap();
+    let nested_node = UnpackNode::new(
+        Arc::clone(&mem) as Arc<dyn FsNode>,
+        vec![Arc::new(outer_fmt), Arc::new(inner_fmt)],
+        ArchivePool::new(1024 * 1024, 1024 * 1024),
+        0x51B5,
+    );
+    let (_, nested_plan) = futures_lite::future::block_on(
+        nested_node.open_read(
+            &ctx,
+            VfsPath::parse_posix("/bundle.outer/sub/pack.idx/pack.bin")
+                .unwrap()
+                .as_ref(),
+        ),
+    )
+    .unwrap();
+    let nested_got =
+        futures_lite::future::block_on(BlobExecutor::read_owned(&nested_plan, &ctx, 0, 16))
+            .unwrap();
+    assert_eq!(&nested_got[..], b"NESTED");
+}
+
+#[test]
+fn script_presets_work_in_both_unpack_script_and_opt_in_unpack_magic() {
+    let ctx = IoCtx::default();
+    let mem_state = MemFsState::new(0xAF52, None);
+
+    // Build a minimal valid AFS2 v2 archive containing one HCA-like payload (`HCA\0...`)
+    let mut awb = Vec::new();
+    awb.extend_from_slice(b"AFS2");
+    awb.extend_from_slice(&[2, 4, 2, 0]); // v2, 4B offsets, 2B ids
+    awb.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+    awb.extend_from_slice(&32u16.to_le_bytes()); // align = 32
+    awb.extend_from_slice(&0u16.to_le_bytes()); // subkey = 0
+    awb.extend_from_slice(&7u16.to_le_bytes()); // id[0] = 7
+    let payload = b"HCA\x00FAKE_AUDIO_STREAM";
+    let start: u32 = 32;
+    let end: u32 = start + payload.len() as u32;
+    awb.extend_from_slice(&26u32.to_le_bytes()); // raw unaligned offset -> aligns to 32
+    awb.extend_from_slice(&end.to_le_bytes());
+    awb.resize(start as usize, 0);
+    awb.extend_from_slice(payload);
+
+    mem_state
+        .insert_file(
+            VfsPath::parse_posix("/track.awb").unwrap().as_ref(),
+            awb.clone(),
+        )
+        .unwrap();
+    mem_state
+        .insert_file(
+            VfsPath::parse_posix("/no_ext_blob").unwrap().as_ref(),
+            awb.clone(),
+        )
+        .unwrap();
+
+    let presets = ScriptPresetRegistry::builtin().into_arc();
+
+    // 1. Register presets into ArchiveRegistry -> default_enabled must be false!
+    let mut archives = ArchiveRegistry::new();
+    presets.register_archive_formats(&mut archives);
+    assert!(archives.default_formats().is_empty());
+    assert!(archives.get("cri_afs2").is_some());
+
+    // 2. Explicit opt-in via UnpackNode + DetectMode::Magic unpacks extensionless file via @magic "AFS2"!
+    let fmt = archives.get("cri_afs2").unwrap().clone();
+    let magic_unpack = UnpackNode::new(
+        Arc::new(MemFs::from_state(Arc::clone(&mem_state))) as Arc<dyn FsNode>,
+        vec![fmt],
+        ArchivePool::new(1024 * 1024, 0),
+        0xAF53,
+    )
+    .with_detect_mode(DetectMode::Magic);
+
+    let listed = futures_lite::future::block_on(magic_unpack.list(&ctx, VfsPathRef::ROOT, None)).unwrap();
+    assert!(listed.iter().all(|m| m.is_dir()), "both .awb and magic-matched extensionless file project as Tree");
+
+    let inner = futures_lite::future::block_on(
+        magic_unpack.list(&ctx, VfsPath::parse_posix("/no_ext_blob").unwrap().as_ref(), None),
+    )
+    .unwrap();
+    assert_eq!(inner.len(), 1);
+    assert_eq!(inner[0].canonical_name.as_ref(), "0007.hca");
+
+    // 3. TOML `unpack_script` with `preset = "cri_afs2"` needs no explicit `suffix`!
+    let mut graph_reg = GraphRegistry::new();
+    anymount_source_memfs::register(&mut graph_reg);
+    anymount_op_script::register_with_presets(&mut graph_reg, Arc::clone(&presets));
+
+    let toml = r#"
+version = 1
+
+[nodes.src]
+type = "memfs"
+
+[nodes.audio]
+type = "unpack_script"
+input = "src"
+preset = "cri_afs2"
+"#;
+    let logical = LogicalGraph::from_toml_str(toml, &graph_reg).unwrap();
+    let state = StatefulRegistry::new();
+    let compiled = logical
+        .compile_node(
+            "audio",
+            SinkExecModel::AsyncEventLoop,
+            &graph_reg,
+            &state,
+        )
+        .unwrap();
+    let compiled_mem: Arc<MemFsState> = state.get_or_init_arc("src", || unreachable!());
+    compiled_mem
+        .insert_file(VfsPath::parse_posix("/track.awb").unwrap().as_ref(), awb)
+        .unwrap();
+    let (_, plan) = futures_lite::future::block_on(
+        compiled.open_read(
+            &ctx,
+            VfsPath::parse_posix("/track.awb/0007.hca").unwrap().as_ref(),
+        ),
+    )
+    .unwrap();
+    let got = futures_lite::future::block_on(BlobExecutor::read_owned(&plan, &ctx, 0, 64)).unwrap();
+    assert_eq!(&got[..], payload);
 }

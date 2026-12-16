@@ -14,7 +14,10 @@ use path_charset::{CharsetPolicy, CrossEntropyDetector};
 
 use crate::{DEFAULT_DECODE_MEMORY_LIMIT, DEFAULT_SOLID_ORDER_GRACE_MS};
 use crate::cache::{ArchivePool, TocCacheKey, ends_with_suffix};
-use crate::format::{ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc};
+use crate::format::{
+    ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc, SiblingBlob,
+    SiblingResolver, validate_sibling_name,
+};
 use crate::tree::{ArchiveEntryMeta, DetectMode, DuplicateEntryPolicy};
 
 const MAGIC_PROBE_BYTES: usize = 32;
@@ -118,7 +121,7 @@ impl UnpackNode {
         pool: Arc<ArchivePool>,
         scope_tag: u64,
     ) -> Self {
-        Self::new(upstream, registry.all_formats(), pool, scope_tag)
+        Self::new(upstream, registry.default_formats(), pool, scope_tag)
     }
 
     pub fn with_suffixes<I, S>(mut self, suffixes: I) -> Self
@@ -289,11 +292,269 @@ async fn probe_header(
     BlobExecutor::read_owned(plan, ctx, 0, probe_len).await
 }
 
+struct UpstreamSiblingResolver {
+    upstream: Arc<dyn FsNode>,
+    parent_dir: VfsPath,
+}
+
+impl fmt::Debug for UpstreamSiblingResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamSiblingResolver")
+            .field("parent_dir", &self.parent_dir)
+            .finish()
+    }
+}
+
+impl SiblingResolver for UpstreamSiblingResolver {
+    fn open_sibling(
+        &self,
+        name: &str,
+        ctx: &IoCtx,
+    ) -> MaybeAsync<VfsResult<Option<SiblingBlob>>> {
+        let name = match validate_sibling_name(name) {
+            Ok(n) => n,
+            Err(e) => return MaybeAsync::ready(Err(e)),
+        };
+        let target = match self.parent_dir.join_segment(name) {
+            Ok(p) => p,
+            Err(e) => return MaybeAsync::ready(Err(e)),
+        };
+        self.upstream.open_read(ctx, target.as_ref()).map(|res| match res {
+            Ok((meta, plan)) => {
+                let Some(fp) = meta.blob_fingerprint() else {
+                    return Ok(None);
+                };
+                let size = meta.blob_size().ok_or_else(|| {
+                    VfsError::corrupt_archive("sibling blob has unknown size")
+                })?;
+                Ok(Some(SiblingBlob {
+                    plan,
+                    name: meta.canonical_name,
+                    size,
+                    fingerprint: fp,
+                }))
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    VfsErrorKind::NotFound | VfsErrorKind::IsADirectory | VfsErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        })
+    }
+
+    fn probe_sibling(
+        &self,
+        name: &str,
+        ctx: &IoCtx,
+    ) -> MaybeAsync<VfsResult<Option<anymount_core::BlobFingerprint>>> {
+        let name = match validate_sibling_name(name) {
+            Ok(n) => n,
+            Err(e) => return MaybeAsync::ready(Err(e)),
+        };
+        let target = match self.parent_dir.join_segment(name) {
+            Ok(p) => p,
+            Err(e) => return MaybeAsync::ready(Err(e)),
+        };
+        self.upstream.lookup(ctx, target.as_ref()).map(|res| match res {
+            Ok(meta) => Ok(meta.blob_fingerprint()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    VfsErrorKind::NotFound | VfsErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        })
+    }
+}
+
+fn derive_entry_key(archive_key: NodeKey, scope_tag: u64, inner: VfsPathRef<'_>) -> NodeKey {
+    if inner.is_root() {
+        archive_key.derive(scope_tag)
+    } else {
+        archive_key
+            .derive(scope_tag)
+            .derive_bytes(inner.as_str().as_bytes())
+    }
+}
+
+fn derive_entry_blob_meta(
+    base_transform_hash: u64,
+    content_tag: u64,
+    sibling_deps_tag: u64,
+    size: u64,
+) -> BlobMeta {
+    let meta = BlobMeta {
+        size: Some(size),
+        transform_hash: base_transform_hash,
+    }
+    .with_transform_tag(content_tag);
+    if sibling_deps_tag != 0 {
+        meta.with_transform_tag(sibling_deps_tag)
+    } else {
+        meta
+    }
+}
+
+fn derive_entry_fingerprint(
+    archive_key: NodeKey,
+    base_transform_hash: u64,
+    scope_tag: u64,
+    content_tag: u64,
+    sibling_deps_tag: u64,
+    rec: &ArchiveEntryMeta,
+) -> anymount_core::BlobFingerprint {
+    let key = derive_entry_key(archive_key, scope_tag, rec.path.as_ref());
+    let bm = derive_entry_blob_meta(base_transform_hash, content_tag, sibling_deps_tag, rec.size);
+    anymount_core::BlobFingerprint {
+        key,
+        size: Some(rec.size),
+        modified: rec.timestamps.modified,
+        changed: rec.timestamps.changed,
+        transform_hash: bm.transform_hash,
+    }
+}
+
+struct NestedSiblingResolver {
+    outer_toc: Arc<dyn ArchiveToc>,
+    outer_key: NodeKey,
+    outer_transform_hash: u64,
+    outer_plan: BlobPlan,
+    outer_size: u64,
+    outer_siblings: Option<Arc<dyn SiblingResolver>>,
+    parent_dir: VfsPath,
+    case_insensitive: bool,
+    scope_tag: u64,
+    content_tag: u64,
+}
+
+impl fmt::Debug for NestedSiblingResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NestedSiblingResolver")
+            .field("parent_dir", &self.parent_dir)
+            .finish()
+    }
+}
+
+impl NestedSiblingResolver {
+    fn entry_fingerprint(&self, rec: &ArchiveEntryMeta) -> anymount_core::BlobFingerprint {
+        derive_entry_fingerprint(
+            self.outer_key,
+            self.outer_transform_hash,
+            self.scope_tag,
+            self.content_tag,
+            self.outer_toc.sibling_deps_tag(),
+            rec,
+        )
+    }
+}
+
+impl SiblingResolver for NestedSiblingResolver {
+    fn open_sibling(
+        &self,
+        name: &str,
+        ctx: &IoCtx,
+    ) -> MaybeAsync<VfsResult<Option<SiblingBlob>>> {
+        if let Err(e) = ctx.cancel.check() {
+            return MaybeAsync::ready(Err(e));
+        }
+        let name = match validate_sibling_name(name) {
+            Ok(n) => n,
+            Err(e) => return MaybeAsync::ready(Err(e)),
+        };
+        let target = match self.parent_dir.join_segment(name) {
+            Ok(p) => p,
+            Err(e) => return MaybeAsync::ready(Err(e)),
+        };
+        let Some(rec) = self
+            .outer_toc
+            .tree()
+            .get_entry(&target, self.case_insensitive)
+            .cloned()
+        else {
+            return MaybeAsync::ready(Ok(None));
+        };
+        let fp = self.entry_fingerprint(&rec);
+        let size = rec.size;
+        let canonical_name: Arc<str> = Arc::from(rec.path.as_ref().file_name().unwrap_or(""));
+        Arc::clone(&self.outer_toc)
+            .open_entry_with_siblings(
+                &rec,
+                self.outer_plan.clone(),
+                self.outer_size,
+                self.outer_siblings.clone(),
+                ctx,
+            )
+            .map(move |res| {
+                res.map(|plan| {
+                    Some(SiblingBlob {
+                        plan,
+                        name: canonical_name,
+                        size,
+                        fingerprint: fp,
+                    })
+                })
+            })
+    }
+
+    fn probe_sibling(
+        &self,
+        name: &str,
+        ctx: &IoCtx,
+    ) -> MaybeAsync<VfsResult<Option<anymount_core::BlobFingerprint>>> {
+        if let Err(e) = ctx.cancel.check() {
+            return MaybeAsync::ready(Err(e));
+        }
+        let name = match validate_sibling_name(name) {
+            Ok(n) => n,
+            Err(e) => return MaybeAsync::ready(Err(e)),
+        };
+        let target = match self.parent_dir.join_segment(name) {
+            Ok(p) => p,
+            Err(e) => return MaybeAsync::ready(Err(e)),
+        };
+        let fp = self
+            .outer_toc
+            .tree()
+            .get_entry(&target, self.case_insensitive)
+            .map(|rec| self.entry_fingerprint(rec));
+        MaybeAsync::ready(Ok(fp))
+    }
+}
+
+async fn sibling_deps_valid(
+    toc: &Arc<dyn ArchiveToc>,
+    siblings: Option<&Arc<dyn SiblingResolver>>,
+    ctx: &IoCtx,
+) -> VfsResult<bool> {
+    let deps = toc.sibling_deps();
+    if deps.is_empty() {
+        return Ok(true);
+    }
+    let Some(resolver) = siblings else {
+        return Ok(false);
+    };
+    for dep in deps {
+        let current_fp = resolver.probe_sibling(&dep.name, ctx).await?;
+        if current_fp != dep.fingerprint {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 struct ResolvedArchive {
     archive_meta: NodeMeta,
     archive_plan: BlobPlan,
     archive_size: u64,
     toc: Arc<dyn ArchiveToc>,
+    siblings: Option<Arc<dyn SiblingResolver>>,
     inner_path: VfsPath,
 }
 
@@ -302,6 +563,7 @@ async fn load_toc_for_blob(
     ctx: &IoCtx,
     archive_meta: &NodeMeta,
     archive_plan: &BlobPlan,
+    siblings: Option<Arc<dyn SiblingResolver>>,
 ) -> VfsResult<(u64, Arc<dyn ArchiveToc>)> {
     let fp = archive_meta.blob_fingerprint().ok_or_else(|| {
         VfsError::new(
@@ -320,7 +582,9 @@ async fn load_toc_for_blob(
         fingerprint: fp,
         options_tag: node.toc_cache_tag,
     };
-    if let Some(cached) = node.pool.get_toc(cache_key) {
+    if let Some(cached) = node.pool.get_toc(cache_key)
+        && sibling_deps_valid(&cached, siblings.as_ref(), ctx).await?
+    {
         return Ok((archive_size, cached));
     }
 
@@ -342,6 +606,7 @@ async fn load_toc_for_blob(
                 size: archive_size,
                 fingerprint: fp,
                 timestamps: archive_meta.timestamps,
+                siblings,
             },
             &node.parse_opts,
             ctx,
@@ -364,7 +629,18 @@ async fn resolve_archive_chain(
         .upstream
         .open_read(ctx, first_archive.as_ref())
         .await?;
-    let (mut cur_size, mut cur_toc) = load_toc_for_blob(node, ctx, &cur_meta, &cur_plan).await?;
+    let first_parent = first_archive
+        .as_ref()
+        .parent()
+        .map(VfsPathRef::to_owned_path)
+        .unwrap_or_else(VfsPath::root);
+    let first_siblings: Arc<dyn SiblingResolver> = Arc::new(UpstreamSiblingResolver {
+        upstream: Arc::clone(&node.upstream),
+        parent_dir: first_parent,
+    });
+    let mut cur_siblings: Option<Arc<dyn SiblingResolver>> = Some(first_siblings);
+    let (mut cur_size, mut cur_toc) =
+        load_toc_for_blob(node, ctx, &cur_meta, &cur_plan, cur_siblings.clone()).await?;
     let mut rem = first_inner;
 
     if node.recursive {
@@ -387,6 +663,7 @@ async fn resolve_archive_chain(
                         &cur_toc,
                         &cur_plan,
                         cur_size,
+                        cur_siblings.as_ref(),
                         rem.as_ref(),
                         ci,
                     )
@@ -410,32 +687,56 @@ async fn resolve_archive_chain(
 
             let nested_entry_path = &rec.path;
             let next_plan = Arc::clone(&cur_toc)
-                .open_entry(&rec, cur_plan.clone(), cur_size, ctx)
+                .open_entry_with_siblings(
+                    &rec,
+                    cur_plan.clone(),
+                    cur_size,
+                    cur_siblings.clone(),
+                    ctx,
+                )
                 .await?;
             let base_th = cur_meta
                 .blob_fingerprint()
                 .map(|f| f.transform_hash)
                 .unwrap_or(0);
             let next_meta = NodeMeta {
-                key: node.entry_key(cur_meta.key, nested_entry_path.as_ref()),
+                key: derive_entry_key(cur_meta.key, node.scope_tag, nested_entry_path.as_ref()),
                 canonical_name: Arc::from(nested_entry_path.as_ref().file_name().unwrap_or("")),
-                kind: NodeKind::Blob(
-                    BlobMeta {
-                        size: Some(rec.size),
-                        transform_hash: base_th,
-                    }
-                    .with_transform_tag(node.content_tag),
-                ),
+                kind: NodeKind::Blob(derive_entry_blob_meta(
+                    base_th,
+                    node.content_tag,
+                    cur_toc.sibling_deps_tag(),
+                    rec.size,
+                )),
                 timestamps: rec.timestamps,
                 readonly_attr: true,
             };
+            let nested_parent = nested_entry_path
+                .as_ref()
+                .parent()
+                .map(VfsPathRef::to_owned_path)
+                .unwrap_or_else(VfsPath::root);
+            let nested_siblings: Arc<dyn SiblingResolver> = Arc::new(NestedSiblingResolver {
+                outer_toc: Arc::clone(&cur_toc),
+                outer_key: cur_meta.key,
+                outer_transform_hash: base_th,
+                outer_plan: cur_plan.clone(),
+                outer_size: cur_size,
+                outer_siblings: cur_siblings.clone(),
+                parent_dir: nested_parent,
+                case_insensitive: ci,
+                scope_tag: node.scope_tag,
+                content_tag: node.content_tag,
+            });
+            let next_siblings = Some(nested_siblings);
 
             let (next_size, next_toc) =
-                load_toc_for_blob(node, ctx, &next_meta, &next_plan).await?;
+                load_toc_for_blob(node, ctx, &next_meta, &next_plan, next_siblings.clone()).await?;
             cur_meta = next_meta;
             cur_plan = next_plan;
             cur_size = next_size;
             cur_toc = next_toc;
+            cur_siblings = next_siblings;
             rem = nested_rem;
         }
     }
@@ -445,16 +746,19 @@ async fn resolve_archive_chain(
         archive_plan: cur_plan,
         archive_size: cur_size,
         toc: cur_toc,
+        siblings: cur_siblings,
         inner_path: rem,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn find_magic_nested_split(
     node: &UnpackNode,
     ctx: &IoCtx,
     toc: &Arc<dyn ArchiveToc>,
     archive_plan: &BlobPlan,
     archive_size: u64,
+    siblings: Option<&Arc<dyn SiblingResolver>>,
     rem: VfsPathRef<'_>,
     case_insensitive: bool,
 ) -> VfsResult<Option<(ArchiveEntryMeta, VfsPath)>> {
@@ -464,7 +768,13 @@ async fn find_magic_nested_split(
         prefix = prefix.join_segment(seg)?;
         if let Some(rec) = toc.tree().get_entry(&prefix, case_insensitive) {
             let entry_plan = Arc::clone(toc)
-                .open_entry(rec, archive_plan.clone(), archive_size, ctx)
+                .open_entry_with_siblings(
+                    rec,
+                    archive_plan.clone(),
+                    archive_size,
+                    siblings.cloned(),
+                    ctx,
+                )
                 .await?;
             let hdr = probe_header(&entry_plan, ctx, Some(rec.size)).await?;
             return if node.matches_any_magic(&hdr) {
@@ -517,16 +827,15 @@ fn entry_meta_to_node_meta(
     let kind = if project_as_nested_tree {
         NodeKind::Tree
     } else {
-        NodeKind::Blob(
-            BlobMeta {
-                size: Some(rec.size),
-                transform_hash: base_th,
-            }
-            .with_transform_tag(node.content_tag),
-        )
+        NodeKind::Blob(derive_entry_blob_meta(
+            base_th,
+            node.content_tag,
+            resolved.toc.sibling_deps_tag(),
+            rec.size,
+        ))
     };
     NodeMeta {
-        key: node.entry_key(resolved.archive_meta.key, rec.path.as_ref()),
+        key: derive_entry_key(resolved.archive_meta.key, node.scope_tag, rec.path.as_ref()),
         canonical_name: Arc::from(rec.path.as_ref().file_name().unwrap_or("")),
         kind,
         timestamps: rec.timestamps,
@@ -740,7 +1049,13 @@ async fn is_nested_entry_archive(
                 return false;
             }
             let Ok(entry_plan) = Arc::clone(&resolved.toc)
-                .open_entry(rec, resolved.archive_plan.clone(), resolved.archive_size, ctx)
+                .open_entry_with_siblings(
+                    rec,
+                    resolved.archive_plan.clone(),
+                    resolved.archive_size,
+                    resolved.siblings.clone(),
+                    ctx,
+                )
                 .await
             else {
                 return false;
@@ -846,10 +1161,11 @@ async fn open_inside_resolved(
 
     let meta = entry_meta_to_node_meta(node, resolved, rec, false);
     let plan = Arc::clone(&resolved.toc)
-        .open_entry(
+        .open_entry_with_siblings(
             rec,
             resolved.archive_plan.clone(),
             resolved.archive_size,
+            resolved.siblings.clone(),
             ctx,
         )
         .await?;

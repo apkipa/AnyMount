@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use anymount_archive::{FlateKind, decompress_flate_bytes};
+use anymount_archive::{
+    FlateKind, SiblingResolver, decompress_flate_bytes, open_sibling_blocking,
+    validate_sibling_name,
+};
 use anymount_core::{InPlaceKernel, IoCtx, XorRepeatingKeyKernel};
 use path_charset::{Charset, CharsetDetector, CrossEntropyDetector};
 use parking_lot::Mutex;
@@ -123,9 +126,54 @@ macro_rules! reg_emit {
     }};
 }
 
+fn build_sibling_with_ext(archive_stem: &str, new_ext: &str) -> Result<String, Box<EvalAltResult>> {
+    let trimmed = new_ext.trim();
+    if trimmed.trim_start_matches('.').is_empty() {
+        return Err(err_rt("open_ext extension must not be empty"));
+    }
+    let candidate = if trimmed.starts_with('.') {
+        format!("{archive_stem}{trimmed}")
+    } else {
+        format!("{archive_stem}.{trimmed}")
+    };
+    validate_sibling_name(&candidate).map_err(|e| err_rt(e.to_string()))?;
+    Ok(candidate)
+}
+
+fn open_sibling_impl(
+    name: &str,
+    siblings: &Option<Arc<dyn SiblingResolver>>,
+    ctx: &IoCtx,
+    collector: &Arc<Mutex<TocCollector>>,
+) -> RhaiResult<Dynamic> {
+    let clean = validate_sibling_name(name).map_err(|e| err_rt(e.to_string()))?;
+    if let Some(cached) = collector.lock().lookup_cached_sibling(clean) {
+        return Ok(match cached {
+            Some((plan, size, idx)) => {
+                Dynamic::from(BinaryReader::from_sibling(plan, ctx.clone(), size, idx))
+            }
+            None => Dynamic::UNIT,
+        });
+    }
+    let Some(resolver) = siblings else {
+        return Ok(Dynamic::UNIT);
+    };
+    let opened = open_sibling_blocking(resolver.as_ref(), clean, ctx)
+        .map_err(|e| err_rt(format!("open_sibling('{clean}') failed: {e}")))?;
+    let recorded = collector.lock().record_sibling(clean, opened)?;
+    Ok(match recorded {
+        Some((plan, size, idx)) => {
+            Dynamic::from(BinaryReader::from_sibling(plan, ctx.clone(), size, idx))
+        }
+        None => Dynamic::UNIT,
+    })
+}
+
 pub(crate) fn build_runtime_engine(
     max_ops: u64,
     ctx: IoCtx,
+    archive_stem: String,
+    siblings: Option<Arc<dyn SiblingResolver>>,
     collector: Arc<Mutex<TocCollector>>,
 ) -> Engine {
     let mut engine = base_sandbox_engine(max_ops);
@@ -215,13 +263,40 @@ pub(crate) fn build_runtime_engine(
     // ---- Integer readers ----
     reg_int_readers!(
         engine;
-        ("u8", u8, le),
+        ("u8", u8, le), ("i8", i8, le),
         ("u16_le", u16, le), ("u16_be", u16, be), ("u16", u16, cur),
         ("i16_le", i16, le), ("i16_be", i16, be),
         ("u32_le", u32, le), ("u32_be", u32, be), ("u32", u32, cur),
         ("i32_le", i32, le), ("i32_be", i32, be), ("i32", i32, cur),
     );
     reg_u64_readers!(engine; ("u64_le", le), ("u64_be", be), ("u64", cur));
+
+    // ---- Companion sibling access & reader-scoped zero-copy slicing ----
+    engine.register_fn(
+        "slice",
+        |r: &mut BinaryReader, offset: i64, len: i64| -> RhaiResult<ScriptPlanSpec> {
+            Ok(ScriptPlanSpec {
+                kind: r.make_slice_plan(offset, len)?,
+            })
+        },
+    );
+    {
+        let sibs = siblings.clone();
+        let ctx_c = ctx.clone();
+        let col = Arc::clone(&collector);
+        engine.register_fn("open_sibling", move |name: &str| -> RhaiResult<Dynamic> {
+            open_sibling_impl(name, &sibs, &ctx_c, &col)
+        });
+    }
+    {
+        let sibs = siblings;
+        let ctx_c = ctx;
+        let col = Arc::clone(&collector);
+        engine.register_fn("open_ext", move |ext: &str| -> RhaiResult<Dynamic> {
+            let target = build_sibling_with_ext(&archive_stem, ext)?;
+            open_sibling_impl(&target, &sibs, &ctx_c, &col)
+        });
+    }
 
     // ---- Bytes, magic assertions, search, & strings ----
     engine.register_fn("bytes", |r: &mut BinaryReader, n: i64| -> RhaiResult<Blob> {
@@ -324,6 +399,7 @@ pub(crate) fn build_runtime_engine(
     engine.register_fn("plan_slice", |offset: i64, len: i64| -> RhaiResult<ScriptPlanSpec> {
         Ok(ScriptPlanSpec {
             kind: PlanKind::Slice {
+                source: None,
                 offset: check_non_neg_u64(offset, "slice offset")?,
                 len: check_non_neg_u64(len, "slice len")?,
             },
@@ -411,6 +487,7 @@ pub(crate) fn build_runtime_engine(
     });
     reg_emit!(engine, collector, "emit_slice", |c, path: &str, offset: i64, len: i64| {
         let kind = PlanKind::Slice {
+            source: None,
             offset: check_non_neg_u64(offset, "offset")?,
             len: check_non_neg_u64(len, "len")?,
         };
@@ -419,6 +496,7 @@ pub(crate) fn build_runtime_engine(
     reg_emit!(engine, collector, "emit_xor_slice", |c, path: &str, offset: i64, len: i64, key_hex: &str| {
         let kind = PlanKind::Xor {
             inner: Box::new(PlanKind::Slice {
+                source: None,
                 offset: check_non_neg_u64(offset, "offset")?,
                 len: check_non_neg_u64(len, "len")?,
             }),

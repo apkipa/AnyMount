@@ -125,6 +125,14 @@ impl ParamOption {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Metadata describing one TOML parameter of a node or sink kind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParamDescriptor {
@@ -133,6 +141,10 @@ pub struct ParamDescriptor {
     pub kind: ParamKind,
     #[serde(default)]
     pub required: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub advanced: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub secret: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<ParamDefault>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +162,8 @@ impl ParamDescriptor {
             label: label.into(),
             kind,
             required: false,
+            advanced: false,
+            secret: false,
             default: None,
             placeholder: None,
             description: None,
@@ -198,6 +212,16 @@ impl ParamDescriptor {
 
     pub fn required(mut self) -> Self {
         self.required = true;
+        self
+    }
+
+    pub fn advanced(mut self) -> Self {
+        self.advanced = true;
+        self
+    }
+
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
         self
     }
 
@@ -334,7 +358,11 @@ pub fn fmt_exec_model(model: SinkExecModel) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveFormatInfo {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub default_suffixes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub default_enabled: bool,
 }
 
 /// Complete schema snapshot of a [`crate::GraphRegistry`].

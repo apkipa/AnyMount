@@ -94,6 +94,16 @@ impl HomeDir {
         self.root.join("graphs")
     }
 
+    pub fn scripts_dir(&self) -> PathBuf {
+        self.root.join("scripts")
+    }
+
+    #[cfg(all(feature = "daemon", feature = "script"))]
+    pub fn script_path(&self, id: &str) -> Result<PathBuf, String> {
+        let clean = anymount_op_script::validate_preset_id(id)?;
+        Ok(self.scripts_dir().join(format!("{clean}.rhai")))
+    }
+
     #[cfg(feature = "daemon")]
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")

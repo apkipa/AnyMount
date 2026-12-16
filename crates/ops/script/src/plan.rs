@@ -1,10 +1,12 @@
 //! Composable native `BlobPlan` recipes emitted by Rhai scripts, plus `ScriptToc` & `TocCollector`.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveToc, ArchiveTree, ArchiveTreeBuilder, DecodedEntryCache,
-    DuplicateEntryPolicy, FlateKind, FlateStreamReader, SeekIndexKey,
+    DuplicateEntryPolicy, FlateKind, FlateStreamReader, SeekIndexKey, SiblingBlob, SiblingDep,
+    SiblingResolver,
 };
 use anymount_core::{
     BlobFingerprint, BlobPlan, Bytes, ExtentSegment, ExtentTable, IoCtx, LogicalRange, MaybeAsync,
@@ -15,6 +17,7 @@ use rhai::{Array, EvalAltResult};
 use crate::rhai_api::{check_non_neg_u64, err_rt};
 
 const MAX_EMITTED_ENTRIES: usize = 500_000;
+const MAX_OPEN_SIBLINGS: usize = 64;
 
 /// Composable native read recipe emitted by a cold-path script.
 ///
@@ -28,6 +31,8 @@ pub(crate) struct ScriptPlanSpec {
 #[derive(Debug, Clone)]
 pub(crate) enum PlanKind {
     Slice {
+        /// `None` = primary archive blob; `Some(idx)` = companion sibling blob in `ScriptToc::sibling_plans`.
+        source: Option<usize>,
         offset: u64,
         len: u64,
     },
@@ -53,9 +58,11 @@ pub(crate) enum PlanKind {
 
 pub(crate) struct MaterializeCtx<'a> {
     pub(crate) archive_plan: &'a BlobPlan,
+    pub(crate) sibling_plans: &'a HashMap<usize, BlobPlan>,
     pub(crate) decode_pool: &'a Arc<DecodedEntryCache>,
     pub(crate) fingerprint: BlobFingerprint,
     pub(crate) script_hash: u64,
+    pub(crate) sibling_deps_tag: u64,
     pub(crate) entry_id: usize,
     pub(crate) flate_seq: u64,
 }
@@ -72,7 +79,11 @@ impl PlanKind {
         let s = check_non_neg_u64(size, "size")?;
         Ok(Self::Flate {
             kind,
-            compressed: Box::new(Self::Slice { offset: off, len: z }),
+            compressed: Box::new(Self::Slice {
+                source: None,
+                offset: off,
+                len: z,
+            }),
             compressed_len: z,
             uncompressed_size: s,
         })
@@ -135,40 +146,84 @@ impl PlanKind {
         }
     }
 
-    pub(crate) fn validate_bounds(&self, archive_size: u64) -> Result<(), String> {
+    pub(crate) fn validate_bounds(
+        &self,
+        archive_size: u64,
+        sibling_sizes: &[u64],
+    ) -> Result<(), String> {
         match self {
-            Self::Slice { offset, len } => {
+            Self::Slice {
+                source,
+                offset,
+                len,
+            } => {
+                let bound = match source {
+                    None => archive_size,
+                    Some(idx) => *sibling_sizes
+                        .get(*idx)
+                        .ok_or_else(|| format!("invalid sibling source index {idx}"))?,
+                };
                 let end = offset
                     .checked_add(*len)
                     .ok_or_else(|| "slice offset + len overflow".to_string())?;
-                if end > archive_size {
+                if end > bound {
                     return Err(format!(
-                        "slice [{offset}..{end}) exceeds archive size {archive_size}"
+                        "slice [{offset}..{end}) exceeds source size {bound}"
                     ));
                 }
                 Ok(())
             }
             Self::Memory(_) | Self::Sparse { .. } => Ok(()),
-            Self::Flate { compressed, .. } => compressed.validate_bounds(archive_size),
+            Self::Flate { compressed, .. } => {
+                compressed.validate_bounds(archive_size, sibling_sizes)
+            }
             Self::Xor { inner, key } => {
                 if key.is_empty() {
                     return Err("XOR key must not be empty".to_string());
                 }
-                inner.validate_bounds(archive_size)
+                inner.validate_bounds(archive_size, sibling_sizes)
             }
             Self::Extents { parts, .. } => {
                 for p in parts {
-                    p.validate_bounds(archive_size)?;
+                    p.validate_bounds(archive_size, sibling_sizes)?;
                 }
                 Ok(())
             }
         }
     }
 
+    pub(crate) fn collect_sibling_indices(&self, out: &mut BTreeSet<usize>) {
+        match self {
+            Self::Slice {
+                source: Some(idx), ..
+            } => {
+                out.insert(*idx);
+            }
+            Self::Slice { source: None, .. } | Self::Memory(_) | Self::Sparse { .. } => {}
+            Self::Flate { compressed, .. } => compressed.collect_sibling_indices(out),
+            Self::Xor { inner, .. } => inner.collect_sibling_indices(out),
+            Self::Extents { parts, .. } => {
+                for p in parts {
+                    p.collect_sibling_indices(out);
+                }
+            }
+        }
+    }
+
     pub(crate) fn materialize(&self, mctx: &mut MaterializeCtx<'_>) -> VfsResult<BlobPlan> {
         match self {
-            Self::Slice { offset, len } => {
-                mctx.archive_plan.subrange(LogicalRange::exact(*offset, *len))
+            Self::Slice {
+                source,
+                offset,
+                len,
+            } => {
+                let base = match source {
+                    None => mctx.archive_plan,
+                    Some(idx) => mctx.sibling_plans.get(idx).ok_or_else(|| {
+                        VfsError::not_found(format!("missing sibling blob index {idx}"))
+                    })?,
+                };
+                base.subrange(LogicalRange::exact(*offset, *len))
             }
             Self::Memory(bytes) => Ok(BlobPlan::from_memory(bytes.clone())),
             Self::Sparse { len } => Ok(BlobPlan::from_extents(ExtentTable::try_new(vec![
@@ -189,6 +244,7 @@ impl PlanKind {
                 let stream_id = NodeKey::ROOT_SEED
                     .derive_bytes(b"script")
                     .derive(mctx.script_hash)
+                    .derive(mctx.sibling_deps_tag)
                     .derive(mctx.entry_id as u64)
                     .derive(seq)
                     .as_u64();
@@ -242,10 +298,46 @@ impl PlanKind {
     }
 }
 
+fn compute_sibling_deps_tag(deps: &[SiblingDep]) -> u64 {
+    if deps.is_empty() {
+        return 0;
+    }
+    let mut k = NodeKey::ROOT_SEED.derive_bytes(b"sibling_deps");
+    for dep in deps {
+        k = k.derive_bytes(dep.name.as_bytes());
+        match dep.fingerprint {
+            Some(fp) => {
+                k = k
+                    .derive(1)
+                    .derive(fp.key.as_u64())
+                    .derive(fp.size.unwrap_or(u64::MAX))
+                    .derive(fp.transform_hash);
+                if let Some(ts) = fp.modified {
+                    k = k.derive_pair(ts.secs() as u64, u64::from(ts.nanos()));
+                } else {
+                    k = k.derive(0);
+                }
+            }
+            None => {
+                k = k.derive(0);
+            }
+        }
+    }
+    // Ensure a non-empty dep set never collides with the "no sibling deps" sentinel 0.
+    let raw = k.as_u64();
+    if raw == 0 { 1 } else { raw }
+}
+
 #[derive(Debug)]
 pub(crate) struct ScriptToc {
     tree: ArchiveTree,
     plans: Vec<PlanKind>,
+    /// Sibling filenames referenced by `PlanKind::Slice { source: Some(idx), .. }`.
+    /// Stored as names (never `BlobPlan`s) so `ArchivePool` retains zero OS handles and stays
+    /// sink-agnostic across `SyncThreadPool` and `AsyncEventLoop` sinks sharing one pool.
+    sibling_names: Vec<Arc<str>>,
+    sibling_deps: Vec<SiblingDep>,
+    sibling_deps_tag: u64,
     approx_bytes: usize,
     fingerprint: BlobFingerprint,
     script_hash: u64,
@@ -261,12 +353,31 @@ impl ArchiveToc for ScriptToc {
         self.approx_bytes
     }
 
+    fn sibling_deps(&self) -> &[SiblingDep] {
+        &self.sibling_deps
+    }
+
+    fn sibling_deps_tag(&self) -> u64 {
+        self.sibling_deps_tag
+    }
+
     fn open_entry(
         self: Arc<Self>,
         entry: &ArchiveEntryMeta,
         archive_plan: BlobPlan,
+        archive_size: u64,
+        ctx: &IoCtx,
+    ) -> MaybeAsync<VfsResult<BlobPlan>> {
+        self.open_entry_with_siblings(entry, archive_plan, archive_size, None, ctx)
+    }
+
+    fn open_entry_with_siblings(
+        self: Arc<Self>,
+        entry: &ArchiveEntryMeta,
+        archive_plan: BlobPlan,
         _archive_size: u64,
-        _ctx: &IoCtx,
+        siblings: Option<Arc<dyn SiblingResolver>>,
+        ctx: &IoCtx,
     ) -> MaybeAsync<VfsResult<BlobPlan>> {
         let Some(plan_kind) = self.plans.get(entry.entry_id) else {
             return MaybeAsync::ready(Err(VfsError::not_found(format!(
@@ -274,12 +385,105 @@ impl ArchiveToc for ScriptToc {
                 entry.path
             ))));
         };
+
+        let mut needed = BTreeSet::new();
+        plan_kind.collect_sibling_indices(&mut needed);
+
+        // Fast synchronous path when the entry only slices the primary archive / memory / sparse.
+        if needed.is_empty() {
+            let empty = HashMap::new();
+            let mut mctx = MaterializeCtx {
+                archive_plan: &archive_plan,
+                sibling_plans: &empty,
+                decode_pool: &self.decode_pool,
+                fingerprint: self.fingerprint,
+                script_hash: self.script_hash,
+                sibling_deps_tag: self.sibling_deps_tag,
+                entry_id: entry.entry_id,
+                flate_seq: 0,
+            };
+            return MaybeAsync::ready(plan_kind.materialize(&mut mctx));
+        }
+
+        let Some(resolver) = siblings else {
+            return MaybeAsync::ready(Err(VfsError::not_found(
+                "companion sibling resolver unavailable for cross-file archive entry",
+            )));
+        };
+
+        // Resolve only the companion sibling(s) referenced by this entry using the caller's
+        // sink-specialized resolver (synchronous ready fast path on Dokany/SyncLocal, async on IOCP/WebDAV).
+        let entry_id = entry.entry_id;
+        let ctx = ctx.clone();
+        let mut resolved_sync: HashMap<usize, BlobPlan> = HashMap::with_capacity(needed.len());
+        let mut pending_iter = needed.into_iter();
+        while let Some(idx) = pending_iter.next() {
+            let Some(name) = self.sibling_names.get(idx) else {
+                return MaybeAsync::ready(Err(VfsError::not_found(format!(
+                    "missing sibling name for source index {idx}"
+                ))));
+            };
+            match resolver.open_sibling(name, &ctx).try_into_ready() {
+                Ok(Ok(Some(sb))) => {
+                    resolved_sync.insert(idx, sb.plan);
+                }
+                Ok(Ok(None)) => {
+                    return MaybeAsync::ready(Err(VfsError::not_found(format!(
+                        "companion sibling file disappeared: '{name}'"
+                    ))));
+                }
+                Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
+                Err(first_fut) => {
+                    let rest: Vec<usize> = pending_iter.collect();
+                    let this = self;
+                    return MaybeAsync::pending(async move {
+                        let first_name = &this.sibling_names[idx];
+                        let first_sb = first_fut.await?.ok_or_else(|| {
+                            VfsError::not_found(format!(
+                                "companion sibling file disappeared: '{first_name}'"
+                            ))
+                        })?;
+                        resolved_sync.insert(idx, first_sb.plan);
+                        for next_idx in rest {
+                            let next_name = this.sibling_names.get(next_idx).ok_or_else(|| {
+                                VfsError::not_found(format!(
+                                    "missing sibling name for source index {next_idx}"
+                                ))
+                            })?;
+                            let sb = resolver
+                                .open_sibling(next_name, &ctx)
+                                .await?
+                                .ok_or_else(|| {
+                                    VfsError::not_found(format!(
+                                        "companion sibling file disappeared: '{next_name}'"
+                                    ))
+                                })?;
+                            resolved_sync.insert(next_idx, sb.plan);
+                        }
+                        let mut mctx = MaterializeCtx {
+                            archive_plan: &archive_plan,
+                            sibling_plans: &resolved_sync,
+                            decode_pool: &this.decode_pool,
+                            fingerprint: this.fingerprint,
+                            script_hash: this.script_hash,
+                            sibling_deps_tag: this.sibling_deps_tag,
+                            entry_id,
+                            flate_seq: 0,
+                        };
+                        this.plans[entry_id].materialize(&mut mctx)
+                    });
+                }
+            }
+        }
+
         let mut mctx = MaterializeCtx {
             archive_plan: &archive_plan,
+            sibling_plans: &resolved_sync,
             decode_pool: &self.decode_pool,
             fingerprint: self.fingerprint,
             script_hash: self.script_hash,
-            entry_id: entry.entry_id,
+            sibling_deps_tag: self.sibling_deps_tag,
+            entry_id,
             flate_seq: 0,
         };
         MaybeAsync::ready(plan_kind.materialize(&mut mctx))
@@ -291,6 +495,13 @@ pub(crate) struct TocCollector {
     fallback_ts: Timestamps,
     builder: ArchiveTreeBuilder,
     plans: Vec<PlanKind>,
+    /// Temporary `BlobPlan`s kept ONLY during cold-path TOC parsing so repeated `open_sibling`
+    /// calls within one script execution reuse the same open handle; dropped on `finish()`.
+    cold_sibling_plans: Vec<BlobPlan>,
+    sibling_names: Vec<Arc<str>>,
+    sibling_sizes: Vec<u64>,
+    sibling_by_name: HashMap<String, Option<usize>>,
+    sibling_deps: Vec<SiblingDep>,
 }
 
 impl TocCollector {
@@ -304,6 +515,70 @@ impl TocCollector {
             fallback_ts,
             builder: ArchiveTreeBuilder::new(duplicate_policy),
             plans: Vec::new(),
+            cold_sibling_plans: Vec::new(),
+            sibling_names: Vec::new(),
+            sibling_sizes: Vec::new(),
+            sibling_by_name: HashMap::new(),
+            sibling_deps: Vec::new(),
+        }
+    }
+
+    /// Returns a cached sibling `(plan, size, index)` if `query_name` was already probed during
+    /// this script invocation: `Some(Some(..))` = hit present, `Some(None)` = hit absent,
+    /// `None` = not yet queried.
+    pub(crate) fn lookup_cached_sibling(
+        &self,
+        query_name: &str,
+    ) -> Option<Option<(BlobPlan, u64, usize)>> {
+        self.sibling_by_name.get(query_name).map(|opt| {
+            opt.map(|idx| {
+                (
+                    self.cold_sibling_plans[idx].clone(),
+                    self.sibling_sizes[idx],
+                    idx,
+                )
+            })
+        })
+    }
+
+    pub(crate) fn record_sibling(
+        &mut self,
+        query_name: &str,
+        blob: Option<SiblingBlob>,
+    ) -> Result<Option<(BlobPlan, u64, usize)>, Box<EvalAltResult>> {
+        if let Some(cached) = self.lookup_cached_sibling(query_name) {
+            return Ok(cached);
+        }
+        if self.sibling_deps.len() >= MAX_OPEN_SIBLINGS {
+            return Err(err_rt(format!(
+                "script exceeded maximum companion sibling lookups ({MAX_OPEN_SIBLINGS})"
+            )));
+        }
+        match blob {
+            None => {
+                self.sibling_by_name.insert(query_name.to_string(), None);
+                self.sibling_deps.push(SiblingDep {
+                    name: Arc::from(query_name),
+                    fingerprint: None,
+                });
+                Ok(None)
+            }
+            Some(sb) => {
+                let idx = self.cold_sibling_plans.len();
+                let plan_clone = sb.plan.clone();
+                let size = sb.size;
+                let name_arc: Arc<str> = Arc::from(query_name);
+                self.cold_sibling_plans.push(sb.plan);
+                self.sibling_names.push(Arc::clone(&name_arc));
+                self.sibling_sizes.push(size);
+                self.sibling_by_name
+                    .insert(query_name.to_string(), Some(idx));
+                self.sibling_deps.push(SiblingDep {
+                    name: name_arc,
+                    fingerprint: Some(sb.fingerprint),
+                });
+                Ok(Some((plan_clone, size, idx)))
+            }
         }
     }
 
@@ -323,7 +598,8 @@ impl TocCollector {
                 "script emitted more than {MAX_EMITTED_ENTRIES} entries"
             )));
         }
-        plan.validate_bounds(self.archive_size).map_err(err_rt)?;
+        plan.validate_bounds(self.archive_size, &self.sibling_sizes)
+            .map_err(err_rt)?;
 
         if raw_path.ends_with('/')
             || raw_path.ends_with('\\')
@@ -354,10 +630,16 @@ impl TocCollector {
     ) -> ScriptToc {
         let tree = self.builder.finish();
         let plan_bytes: usize = self.plans.iter().map(PlanKind::approx_bytes).sum();
-        let approx_bytes = tree.approx_bytes() + plan_bytes;
+        let sib_bytes = self.sibling_names.iter().map(|n| 24 + n.len()).sum::<usize>()
+            + self.sibling_deps.len() * 64;
+        let approx_bytes = tree.approx_bytes() + plan_bytes + sib_bytes;
+        let sibling_deps_tag = compute_sibling_deps_tag(&self.sibling_deps);
         ScriptToc {
             tree,
             plans: self.plans,
+            sibling_names: self.sibling_names,
+            sibling_deps: self.sibling_deps,
+            sibling_deps_tag,
             approx_bytes,
             fingerprint,
             script_hash,

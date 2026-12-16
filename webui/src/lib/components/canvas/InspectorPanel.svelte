@@ -4,8 +4,14 @@
     ArrowDown,
     ArrowUp,
     ArrowUpRight,
+    BookOpen,
     Check,
+    ChevronDown,
+    ChevronRight,
+    Code2,
     Copy,
+    Eye,
+    EyeOff,
     ExternalLink,
     FolderSearch,
     LogOut,
@@ -24,27 +30,34 @@
   import Select from "$lib/components/ui/Select.svelte";
   import Badge from "$lib/components/ui/Badge.svelte";
   import NodeKindIcon from "$lib/components/NodeKindIcon.svelte";
+  import ScriptEditorDialog from "./ScriptEditorDialog.svelte";
   import {
     api,
     type GraphDoc,
     type GraphNodeSummary,
     type GraphStatsResponse,
     type NodeMetric,
+    type ScriptsResponseDto,
     type SinkRuntime,
   } from "$lib/api";
   import {
+    applyBackendSchema,
     cloneDoc,
     formatMetricValue,
     generateUniqueId,
+    getArchiveFormats,
     getNodeInputs,
     getNodeMeta,
+    getSchemaRevision,
     renameNodeInScope,
     renameSinkInDoc,
+    type FieldSpec,
   } from "$lib/schema";
   import { cn, copyToClipboard } from "$lib/utils";
 
   interface Props {
     active: boolean;
+    dark?: boolean;
     graphName: string;
     doc: GraphDoc;
     subgraphId: string | null;
@@ -65,6 +78,7 @@
 
   let {
     active,
+    dark = false,
     graphName,
     doc,
     subgraphId,
@@ -172,16 +186,54 @@
   let newMountTarget = $state("");
   let listDrafts = $state<Record<string, string>>({});
   let promotedDrafts = $state<Record<string, string>>({});
+  let advancedOpen = $state(false);
+  let revealedSecrets = $state<Record<string, boolean>>({});
+  let customInputFields = $state<Record<string, boolean>>({});
+  let scriptsInfo = $state<ScriptsResponseDto | null>(null);
+  let lastFetchedScriptsRev = -1;
+  let scriptModalOpen = $state(false);
+  let scriptModalReadonly = $state(false);
+  let scriptModalCanFork = $state(false);
+  let scriptModalTitle = $state("Script Editor");
+  let scriptModalSubtitle = $state("");
+  let scriptModalValue = $state("");
+  let scriptModalFieldKey = $state("script");
+
+  async function refreshScriptsInfo(alsoRefreshSchema = false) {
+    try {
+      const [info, schema] = await Promise.all([
+        api.listScripts(),
+        alsoRefreshSchema ? api.schema() : Promise.resolve(null),
+      ]);
+      scriptsInfo = info;
+      if (schema) applyBackendSchema(schema);
+      lastFetchedScriptsRev = getSchemaRevision();
+    } catch {
+      // Ignore if daemon disconnected or script feature disabled.
+    }
+  }
 
   $effect(() => {
     renameDraft = itemId;
   });
 
-  // Reset local string drafts when switching selected node/subgraph
+  // Reset local string drafts & collapsible state when switching graph/subgraph/node
   $effect(() => {
-    const _key = `${subgraphId ?? ""}::${selectedFlowId}`;
+    const _key = `${graphName}::${subgraphId ?? ""}::${selectedFlowId}`;
     listDrafts = {};
     promotedDrafts = {};
+    advancedOpen = false;
+    revealedSecrets = {};
+    customInputFields = {};
+  });
+
+  // Lazily fetch & refresh script presets whenever inspecting unpack_script or schema changes via SSE.
+  $effect(() => {
+    const rev = getSchemaRevision();
+    if (nodeSpec?.kind === "unpack_script" && (!scriptsInfo || rev !== lastFetchedScriptsRev)) {
+      lastFetchedScriptsRev = rev;
+      refreshScriptsInfo(false);
+    }
   });
 
   const allScopeNodeIds = $derived(Object.keys(scopeNodes));
@@ -427,6 +479,198 @@
     const first = inputs[0]?.target ?? null;
     return first && !first.startsWith("$") ? first : null;
   });
+
+  const targetParams = $derived(isSink ? (sinkSpec?.params ?? {}) : (nodeSpec?.params ?? {}));
+  const archiveFormats = $derived(getArchiveFormats());
+
+  type ScriptSourceMode = "preset" | "inline" | "file";
+  const scriptSourceMode = $derived.by<ScriptSourceMode>(() => {
+    if (nodeSpec?.kind !== "unpack_script") return "preset";
+    if (typeof targetParams.script === "string") return "inline";
+    if (typeof targetParams.script_file === "string") return "file";
+    return "preset";
+  });
+
+  const activePresetInfo = $derived.by(() => {
+    if (nodeSpec?.kind !== "unpack_script" || typeof targetParams.preset !== "string") return null;
+    return scriptsInfo?.presets.find((p) => p.id === targetParams.preset) ?? null;
+  });
+
+  function sourceHasSuffixHeader(src: string): boolean {
+    for (const line of src.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (!trimmed.startsWith("//!")) break;
+      const body = trimmed.slice(3).trim();
+      if (/^@suffix(?:es)?\b/.test(body)) return true;
+    }
+    return false;
+  }
+
+  function switchScriptMode(nextMode: ScriptSourceMode) {
+    if (nextMode === scriptSourceMode) return;
+    mutateTargetParams((params) => {
+      if (nextMode === "preset") {
+        delete params.script;
+        delete params.script_file;
+        const firstId =
+          scriptsInfo?.presets[0]?.id ??
+          meta?.fields.find((f) => f.key === "preset")?.options?.[0]?.value ??
+          "cri_afs2";
+        params.preset = firstId;
+        if (params.suffix === ".pak") delete params.suffix;
+      } else if (nextMode === "inline") {
+        const prevPreset =
+          typeof params.preset === "string"
+            ? scriptsInfo?.presets.find((p) => p.id === params.preset)
+            : null;
+        delete params.preset;
+        delete params.script_file;
+        const nextSrc =
+          prevPreset?.source ??
+          '// Rhai TOC extractor script\n// emit_slice("entry.bin", 0, archive_size);\n';
+        params.script = nextSrc;
+        if (!params.suffix && !params.suffixes && !sourceHasSuffixHeader(nextSrc)) {
+          params.suffix = prevPreset?.suffixes[0] ?? ".pak";
+        }
+      } else {
+        delete params.preset;
+        delete params.script;
+        params.script_file = "scripts/unpack.rhai";
+      }
+    });
+  }
+
+  function openScriptModal(opts: {
+    title: string;
+    subtitle?: string;
+    value: string;
+    readonly?: boolean;
+    canFork?: boolean;
+    fieldKey?: string;
+  }) {
+    if (!scriptsInfo) refreshScriptsInfo(false);
+    scriptModalTitle = opts.title;
+    scriptModalSubtitle = opts.subtitle ?? "";
+    scriptModalValue = opts.value;
+    scriptModalReadonly = Boolean(opts.readonly);
+    scriptModalCanFork = Boolean(opts.canFork);
+    scriptModalFieldKey = opts.fieldKey ?? "script";
+    scriptModalOpen = true;
+  }
+
+  function forkPresetToInline(source: string) {
+    mutateTargetParams((params) => {
+      const prevPreset =
+        typeof params.preset === "string"
+          ? scriptsInfo?.presets.find((p) => p.id === params.preset)
+          : null;
+      delete params.preset;
+      delete params.script_file;
+      params.script = source;
+      if (!params.suffix && !params.suffixes && !sourceHasSuffixHeader(source) && prevPreset?.suffixes[0]) {
+        params.suffix = prevPreset.suffixes[0];
+      }
+    });
+    toast.success("Forked preset into inline script");
+  }
+
+  async function deleteSelectedUserPreset(id: string) {
+    try {
+      await api.deleteScript(id);
+      toast.success(`Deleted user preset '${id}'`);
+      await refreshScriptsInfo(true);
+      const stillExists = scriptsInfo?.presets.some((p) => p.id === id);
+      if (!stillExists && targetParams.preset === id) {
+        const fallback = scriptsInfo?.presets[0]?.id;
+        setParam("preset", fallback);
+      }
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }
+
+  function getDefaultFormatIds(): string[] {
+    return archiveFormats
+      .filter((f) => f.default_enabled !== false)
+      .map((f) => f.id);
+  }
+
+  function toggleListOption(key: string, optVal: string) {
+    mutateTargetParams((params) => {
+      const isUnpackFormats = nodeSpec?.kind === "unpack" && key === "formats";
+      const defaults = isUnpackFormats ? getDefaultFormatIds() : [];
+      const cur = Array.isArray(params[key])
+        ? [...(params[key] as string[])]
+        : [...defaults];
+      const idx = cur.indexOf(optVal);
+      if (idx >= 0) cur.splice(idx, 1);
+      else cur.push(optVal);
+      const matchesDefault =
+        isUnpackFormats &&
+        cur.length === defaults.length &&
+        defaults.every((d) => cur.includes(d));
+      if (cur.length === 0 || matchesDefault) delete params[key];
+      else params[key] = cur;
+    });
+  }
+
+  function addListTag(key: string, raw: string) {
+    const token = raw.trim();
+    if (!token) {
+      listDrafts = { ...listDrafts, [key]: "" };
+      return;
+    }
+    mutateTargetParams((params) => {
+      const cur = Array.isArray(params[key]) ? [...(params[key] as string[])] : [];
+      if (!cur.includes(token)) cur.push(token);
+      params[key] = cur;
+    });
+    listDrafts = { ...listDrafts, [key]: "" };
+  }
+
+  function removeListTag(key: string, tag: string) {
+    mutateTargetParams((params) => {
+      const cur = Array.isArray(params[key])
+        ? (params[key] as string[]).filter((item) => item !== tag)
+        : [];
+      if (cur.length === 0) delete params[key];
+      else params[key] = cur;
+    });
+  }
+
+  function isFieldVisible(field: FieldSpec): boolean {
+    const kind = isSink ? sinkSpec?.kind : nodeSpec?.kind;
+    if (kind === "unpack_script") {
+      // Handled by the dedicated 3-mode Script Source selector
+      if (field.key === "preset" || field.key === "script" || field.key === "script_file") {
+        return false;
+      }
+      if (targetParams.detect === "magic" && (field.key === "suffix" || field.key === "suffixes" || field.key === "match_case")) {
+        return false;
+      }
+    }
+    if (kind === "unpack") {
+      if (targetParams.detect === "magic" && (field.key === "suffixes" || field.key === "match_case")) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const visibleFields = $derived(meta ? meta.fields.filter(isFieldVisible) : []);
+  const basicFields = $derived(visibleFields.filter((f) => !f.advanced));
+  const advancedFields = $derived(visibleFields.filter((f) => f.advanced));
+  const advancedCustomizedCount = $derived.by(() => {
+    let count = 0;
+    for (const f of advancedFields) {
+      const v = targetParams[f.key];
+      if (v === undefined) continue;
+      if (f.defaultValue !== undefined && v === f.defaultValue) continue;
+      count += 1;
+    }
+    return count;
+  });
 </script>
 
 {#snippet refreshStatsBtn()}
@@ -450,6 +694,284 @@
         </div>
       </div>
     {/each}
+  </div>
+{/snippet}
+
+{#snippet renderField(field: FieldSpec)}
+  {@const currentVal = targetParams[field.key]}
+  {@const promotedName = findPromotedName(field.key)}
+  <div class="space-y-1.5">
+    {#if field.type === "boolean"}
+      <div class="flex items-center justify-between gap-2 py-0.5">
+        <label for={`f-${field.key}`} class="text-xs text-foreground cursor-pointer">
+          {field.label}
+        </label>
+        <div class="flex items-center gap-1.5">
+          {#if enclosingSubgraph && !isSink}
+            <button
+              type="button"
+              onclick={() =>
+                togglePromoteField(
+                  field.key,
+                  typeof currentVal === "boolean" ? currentVal : Boolean(field.defaultValue),
+                )}
+              title={promotedName
+                ? `Promoted as '${promotedName}' (click to unpromote)`
+                : "Promote parameter to outer Subgraph"}
+              class={cn(
+                "rounded p-1 transition-colors cursor-pointer",
+                promotedName
+                  ? "bg-violet-500/15 text-violet-600 dark:text-violet-400"
+                  : "text-muted-foreground/60 hover:text-foreground",
+              )}
+            >
+              <Pin class="h-3 w-3" />
+            </button>
+          {/if}
+          <Switch
+            id={`f-${field.key}`}
+            checked={typeof currentVal === "boolean" ? currentVal : Boolean(field.defaultValue)}
+            onCheckedChange={(v) => setParam(field.key, v)}
+          />
+        </div>
+      </div>
+    {:else}
+      <div class="flex items-center justify-between gap-2">
+        <label for={`f-${field.key}`} class="text-[11px] font-medium text-muted-foreground">
+          {field.label}
+        </label>
+        <div class="flex items-center gap-1.5">
+          {#if field.type === "string_list" && field.options && Array.isArray(currentVal) && currentVal.length > 0}
+            <button
+              type="button"
+              onclick={() => setParam(field.key, undefined)}
+              class="text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
+            >
+              Reset default
+            </button>
+          {/if}
+          {#if enclosingSubgraph && !isSink}
+            <button
+              type="button"
+              onclick={() => togglePromoteField(field.key, currentVal ?? field.defaultValue)}
+              title={promotedName
+                ? `Promoted as '${promotedName}' (click to unpromote)`
+                : "Promote parameter to outer Subgraph"}
+              class={cn(
+                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer",
+                promotedName
+                  ? "bg-violet-500/15 font-medium text-violet-600 dark:text-violet-400"
+                  : "text-muted-foreground/60 hover:bg-accent hover:text-foreground",
+              )}
+            >
+              <Pin class="h-2.5 w-2.5" />
+              {promotedName ? promotedName : "Promote"}
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      {#if field.type === "select" && field.options}
+        <Select
+          value={typeof currentVal === "string" ? currentVal : String(field.defaultValue ?? "")}
+          options={field.options}
+          onValueChange={(v) => setParam(field.key, v)}
+        />
+      {:else if field.type === "number"}
+        <Input
+          id={`f-${field.key}`}
+          type="number"
+          value={currentVal != null ? String(currentVal) : ""}
+          placeholder={field.placeholder}
+          oninput={(e) => {
+            const raw = e.currentTarget.value.trim();
+            setParam(field.key, raw === "" ? undefined : Number(raw));
+          }}
+        />
+      {:else if field.type === "string_list" && field.options}
+        <!-- Multi-select toggle chips (e.g. unpack.formats built-ins + script presets) -->
+        {@const isUnpackFormats = nodeSpec?.kind === "unpack" && field.key === "formats"}
+        {@const usingDefaults = isUnpackFormats && !Array.isArray(currentVal)}
+        {@const selected = Array.isArray(currentVal)
+          ? (currentVal as string[])
+          : isUnpackFormats
+            ? getDefaultFormatIds()
+            : []}
+        <div class="flex flex-wrap gap-1.5">
+          {#each field.options as opt (opt.value)}
+            {@const isOn = selected.includes(opt.value)}
+            {@const fmtInfo =
+              field.key === "formats"
+                ? archiveFormats.find((f) => f.id === opt.value)
+                : undefined}
+            {@const isPreset = fmtInfo ? fmtInfo.default_enabled === false : opt.label.includes("[preset]")}
+            <button
+              type="button"
+              onclick={() => toggleListOption(field.key, opt.value)}
+              title={opt.label}
+              class={cn(
+                "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+                isOn
+                  ? isPreset
+                    ? "border-violet-500/60 bg-violet-500/15 text-violet-700 dark:text-violet-300"
+                    : "border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  : "border-border bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+              )}
+            >
+              {#if isOn}
+                <Check class="h-3 w-3 shrink-0" />
+              {/if}
+              <span class="font-mono">{opt.value}</span>
+              {#if isPreset}
+                <span class="rounded bg-violet-500/15 px-1 text-[9px] text-violet-600 dark:text-violet-300">
+                  preset
+                </span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+        {#if usingDefaults}
+          <p class="text-[10px] text-emerald-700/80 dark:text-emerald-400/80">
+            Using built-in defaults ({getDefaultFormatIds().join(", ") || "none"}). Click chips to toggle formats or include presets.
+          </p>
+        {/if}
+      {:else if field.type === "string_list"}
+        <!-- Free-form removable tag pills + add input (commits on Enter / blur so regex {2,4} & globs {a,b} stay intact) -->
+        {@const tags = Array.isArray(currentVal) ? (currentVal as string[]) : []}
+        {#if tags.length > 0}
+          <div class="flex flex-wrap gap-1">
+            {#each tags as tag (tag)}
+              <span class="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                {tag}
+                <button
+                  type="button"
+                  onclick={() => removeListTag(field.key, tag)}
+                  class="text-muted-foreground hover:text-destructive cursor-pointer"
+                  aria-label={`Remove ${tag}`}
+                >
+                  <X class="h-2.5 w-2.5" />
+                </button>
+              </span>
+            {/each}
+          </div>
+        {/if}
+        <Input
+          id={`f-${field.key}`}
+          bind:value={
+            () => listDrafts[field.key] ?? "",
+            (v) => (listDrafts = { ...listDrafts, [field.key]: String(v ?? "") })
+          }
+          placeholder={field.placeholder ? `${field.placeholder} (Enter to add)` : "Add item (Enter)"}
+          class="font-mono"
+          onkeydown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              addListTag(field.key, listDrafts[field.key] ?? "");
+            }
+          }}
+          onblur={() => {
+            const pending = (listDrafts[field.key] ?? "").trim();
+            if (pending) addListTag(field.key, pending);
+          }}
+        />
+      {:else if field.type === "code"}
+        <div class="space-y-1.5">
+          <textarea
+            id={`f-${field.key}`}
+            rows={5}
+            value={typeof currentVal === "string" ? currentVal : ""}
+            placeholder={field.placeholder}
+            oninput={(e) => setParam(field.key, e.currentTarget.value)}
+            class="w-full rounded-md border border-input bg-background p-2 font-mono text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          ></textarea>
+          <Button
+            size="sm"
+            variant="outline"
+            class="w-full justify-center"
+            onclick={() =>
+              openScriptModal({
+                title: `${itemId} — ${field.label}`,
+                value: typeof currentVal === "string" ? currentVal : "",
+                fieldKey: field.key,
+              })}
+          >
+            <Code2 class="h-3.5 w-3.5" />
+            Open Code Editor
+          </Button>
+        </div>
+      {:else if field.secret}
+        <div class="flex items-center gap-1.5">
+          <Input
+            id={`f-${field.key}`}
+            type={revealedSecrets[field.key] ? "text" : "password"}
+            value={typeof currentVal === "string" ? currentVal : ""}
+            placeholder={field.placeholder}
+            class="font-mono"
+            oninput={(e) => setParam(field.key, e.currentTarget.value)}
+          />
+          <Button
+            size="icon"
+            variant="outline"
+            onclick={() =>
+              (revealedSecrets = {
+                ...revealedSecrets,
+                [field.key]: !revealedSecrets[field.key],
+              })}
+            title={revealedSecrets[field.key] ? "Hide value" : "Show value"}
+          >
+            {#if revealedSecrets[field.key]}
+              <EyeOff class="h-3.5 w-3.5" />
+            {:else}
+              <Eye class="h-3.5 w-3.5" />
+            {/if}
+          </Button>
+        </div>
+      {:else if field.options}
+        <!-- String with suggested presets (e.g. unpack.encoding) -->
+        {@const strVal = typeof currentVal === "string" ? currentVal : ""}
+        {@const effectiveVal = strVal || String(field.defaultValue ?? "")}
+        {@const isCustom =
+          Boolean(customInputFields[field.key]) ||
+          !field.options.some((o) => o.value === effectiveVal)}
+        <div class="space-y-1.5">
+          <Select
+            value={isCustom ? "__custom__" : effectiveVal}
+            options={[...field.options, { value: "__custom__", label: "Custom value..." }]}
+            onValueChange={(v) => {
+              if (v === "__custom__") {
+                customInputFields = { ...customInputFields, [field.key]: true };
+              } else {
+                customInputFields = { ...customInputFields, [field.key]: false };
+                setParam(field.key, v === field.defaultValue ? undefined : v);
+              }
+            }}
+          />
+          {#if isCustom}
+            <Input
+              id={`f-${field.key}`}
+              value={strVal}
+              placeholder={field.placeholder}
+              class="font-mono"
+              oninput={(e) => {
+                customInputFields = { ...customInputFields, [field.key]: true };
+                setParam(field.key, e.currentTarget.value);
+              }}
+            />
+          {/if}
+        </div>
+      {:else}
+        <Input
+          id={`f-${field.key}`}
+          value={typeof currentVal === "string" ? currentVal : ""}
+          placeholder={field.placeholder}
+          class="font-mono"
+          oninput={(e) => setParam(field.key, e.currentTarget.value)}
+        />
+      {/if}
+    {/if}
+    {#if field.hint}
+      <p class="text-[10px] text-muted-foreground">{field.hint}</p>
+    {/if}
   </div>
 {/snippet}
 
@@ -854,137 +1376,187 @@
         </div>
       {/if}
 
-      <!-- Typed Parameters (with Promote pin toggle when inside a Subgraph!) -->
-      {#each meta.fields as field (field.key)}
-        {@const params = isSink ? sinkSpec!.params : nodeSpec!.params}
-        {@const currentVal = params[field.key]}
-        {@const promotedName = findPromotedName(field.key)}
-        <div class="space-y-1.5">
-          {#if field.type === "boolean"}
-            <div class="flex items-center justify-between gap-2 py-0.5">
-              <label for={`f-${field.key}`} class="text-xs text-foreground cursor-pointer">
-                {field.label}
-              </label>
-              <div class="flex items-center gap-1.5">
-                {#if enclosingSubgraph && !isSink}
-                  <button
-                    type="button"
-                    onclick={() =>
-                      togglePromoteField(
-                        field.key,
-                        typeof currentVal === "boolean" ? currentVal : Boolean(field.defaultValue),
-                      )}
-                    title={promotedName
-                      ? `Promoted as '${promotedName}' (click to unpromote)`
-                      : "Promote parameter to outer Subgraph"}
-                    class={cn(
-                      "rounded p-1 transition-colors cursor-pointer",
-                      promotedName
-                        ? "bg-violet-500/15 text-violet-600 dark:text-violet-400"
-                        : "text-muted-foreground/60 hover:text-foreground",
-                    )}
-                  >
-                    <Pin class="h-3 w-3" />
-                  </button>
-                {/if}
-                <Switch
-                  id={`f-${field.key}`}
-                  checked={typeof currentVal === "boolean" ? currentVal : Boolean(field.defaultValue)}
-                  onCheckedChange={(v) => setParam(field.key, v)}
-                />
-              </div>
-            </div>
-          {:else}
-            <div class="flex items-center justify-between gap-2">
-              <label for={`f-${field.key}`} class="text-[11px] font-medium text-muted-foreground">
-                {field.label}
-              </label>
-              {#if enclosingSubgraph && !isSink}
+      <!-- Dedicated 3-mode Script Source selector for unpack_script -->
+      {#if !isSink && nodeSpec?.kind === "unpack_script"}
+        {@const presetField = meta.fields.find((f) => f.key === "preset")}
+        {@const presetOptions = presetField?.options ?? []}
+        <div class="space-y-2.5 rounded-lg border border-border bg-muted/20 p-2.5">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-medium text-muted-foreground">Script Source</span>
+            <div class="inline-flex rounded-md border border-border bg-background p-0.5 text-[10.5px]">
+              {#each [
+                { id: "preset", label: "Preset" },
+                { id: "inline", label: "Inline" },
+                { id: "file", label: "File" },
+              ] as tab (tab.id)}
                 <button
                   type="button"
-                  onclick={() => togglePromoteField(field.key, currentVal ?? field.defaultValue)}
-                  title={promotedName
-                    ? `Promoted as '${promotedName}' (click to unpromote)`
-                    : "Promote parameter to outer Subgraph"}
+                  onclick={() => switchScriptMode(tab.id as ScriptSourceMode)}
                   class={cn(
-                    "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer",
-                    promotedName
-                      ? "bg-violet-500/15 font-medium text-violet-600 dark:text-violet-400"
-                      : "text-muted-foreground/60 hover:bg-accent hover:text-foreground",
+                    "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                    scriptSourceMode === tab.id
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  <Pin class="h-2.5 w-2.5" />
-                  {promotedName ? promotedName : "Promote"}
+                  {tab.label}
                 </button>
-              {/if}
+              {/each}
             </div>
+          </div>
 
-            {#if field.type === "select" && field.options}
-              <Select
-                value={typeof currentVal === "string" ? currentVal : String(field.defaultValue ?? "")}
-                options={field.options}
-                onValueChange={(v) => setParam(field.key, v)}
-              />
-            {:else if field.type === "number"}
-              <Input
-                id={`f-${field.key}`}
-                type="number"
-                value={currentVal != null ? String(currentVal) : ""}
-                placeholder={field.placeholder}
-                oninput={(e) => {
-                  const raw = e.currentTarget.value.trim();
-                  setParam(field.key, raw === "" ? undefined : Number(raw));
-                }}
-              />
-            {:else if field.type === "string_list"}
-              <Input
-                id={`f-${field.key}`}
-                value={field.key in listDrafts
-                  ? listDrafts[field.key]
-                  : Array.isArray(currentVal)
-                    ? (currentVal as string[]).join(", ")
-                    : ""}
-                placeholder={field.placeholder}
-                class="font-mono"
-                oninput={(e) => {
-                  const raw = e.currentTarget.value;
-                  listDrafts = { ...listDrafts, [field.key]: raw };
-                  const items = raw
-                    .split(",")
-                    .map((s) => s.trim())
-                    .filter(Boolean);
-                  setParam(field.key, items.length > 0 ? items : undefined);
-                }}
-                onblur={() => {
-                  const next = { ...listDrafts };
-                  delete next[field.key];
-                  listDrafts = next;
-                }}
-              />
-            {:else if field.type === "code"}
-              <textarea
-                id={`f-${field.key}`}
-                rows={6}
-                value={typeof currentVal === "string" ? currentVal : ""}
-                placeholder={field.placeholder}
-                oninput={(e) => setParam(field.key, e.currentTarget.value)}
-                class="w-full rounded-md border border-input bg-background p-2 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              ></textarea>
-            {:else}
-              <Input
-                id={`f-${field.key}`}
-                value={typeof currentVal === "string" ? currentVal : ""}
-                placeholder={field.placeholder}
-                class="font-mono"
-                oninput={(e) => setParam(field.key, e.currentTarget.value)}
-              />
+          {#if scriptSourceMode === "preset"}
+            <Select
+              value={typeof targetParams.preset === "string" ? targetParams.preset : ""}
+              options={presetOptions}
+              placeholder="Choose a script preset..."
+              onValueChange={(v) => setParam("preset", v)}
+            />
+            {#if activePresetInfo}
+              <div class="space-y-1.5 rounded-md border border-border/70 bg-background/80 p-2 text-[11px]">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="truncate font-medium text-foreground">{activePresetInfo.name}</span>
+                  <Badge variant={activePresetInfo.origin === "user" ? "secondary" : "outline"} class="text-[9.5px]">
+                    {activePresetInfo.origin}
+                  </Badge>
+                </div>
+                {#if activePresetInfo.description}
+                  <p class="text-[10.5px] leading-snug text-muted-foreground">
+                    {activePresetInfo.description}
+                  </p>
+                {/if}
+                <div class="flex flex-wrap gap-1.5 font-mono text-[10px] text-muted-foreground">
+                  {#if activePresetInfo.suffixes.length > 0}
+                    <span class="rounded bg-muted px-1.5 py-0.5">
+                      suffix: {activePresetInfo.suffixes.join(", ")}
+                    </span>
+                  {/if}
+                  {#if activePresetInfo.magics.length > 0}
+                    <span class="rounded bg-muted px-1.5 py-0.5">
+                      magic: {activePresetInfo.magics.join(", ")}
+                    </span>
+                  {/if}
+                </div>
+                <div class="flex items-center gap-1.5 pt-0.5">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    class="h-7 flex-1 justify-center text-[11px]"
+                    onclick={() =>
+                      openScriptModal({
+                        title: `Preset: ${activePresetInfo.name}`,
+                        subtitle: `${activePresetInfo.id} (${activePresetInfo.origin})`,
+                        value: activePresetInfo.source,
+                        readonly: true,
+                        canFork: true,
+                      })}
+                  >
+                    <Code2 class="h-3.5 w-3.5" />
+                    Inspect / Fork
+                  </Button>
+                  {#if activePresetInfo.origin === "user"}
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      class="h-7 w-7 text-muted-foreground hover:text-destructive"
+                      onclick={() => deleteSelectedUserPreset(activePresetInfo.id)}
+                      title={`Delete user preset '${activePresetInfo.id}'`}
+                    >
+                      <Trash2 class="h-3.5 w-3.5" />
+                    </Button>
+                  {/if}
+                </div>
+              </div>
             {/if}
-          {/if}
-          {#if field.hint}
-            <p class="text-[10px] text-muted-foreground">{field.hint}</p>
+          {:else if scriptSourceMode === "inline"}
+            {@const inlineSrc = typeof targetParams.script === "string" ? targetParams.script : ""}
+            <pre class="max-h-28 overflow-hidden rounded-md border border-border bg-background p-2 font-mono text-[10.5px] leading-relaxed text-foreground/85">{inlineSrc || "// Empty script"}</pre>
+            <Button
+              size="sm"
+              variant="default"
+              class="w-full justify-center"
+              onclick={() =>
+                openScriptModal({
+                  title: `Edit Script — ${itemId}`,
+                  subtitle: typeof targetParams.suffix === "string" ? `Target suffix: ${targetParams.suffix}` : "Rhai TOC extractor",
+                  value: inlineSrc,
+                  readonly: false,
+                  fieldKey: "script",
+                })}
+            >
+              <Code2 class="h-3.5 w-3.5" />
+              Open Code Editor &amp; API Help
+            </Button>
+          {:else}
+            <div class="space-y-1.5">
+              <Input
+                value={typeof targetParams.script_file === "string" ? targetParams.script_file : ""}
+                placeholder="scripts/unpack.rhai"
+                class="font-mono"
+                oninput={(e) => {
+                  const nextVal = e.currentTarget.value;
+                  mutateTargetParams((params) => {
+                    params.script_file = nextVal;
+                  });
+                }}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                class="w-full justify-center"
+                onclick={() =>
+                  openScriptModal({
+                    title: "Rhai Script API Reference",
+                    subtitle: "Read-only API guide & example skeleton",
+                    value: '// Rhai TOC extractor script\n// r.assert_magic("MPAK");\n// emit_slice("entry.bin", 0, archive_size);\n',
+                    readonly: true,
+                    canFork: false,
+                  })}
+              >
+                <BookOpen class="h-3.5 w-3.5" />
+                View Rhai API Reference
+              </Button>
+            </div>
           {/if}
         </div>
+      {/if}
+
+      <!-- Basic Parameters -->
+      {#each basicFields as field (field.key)}
+        {@render renderField(field)}
       {/each}
+
+      <!-- Collapsible Advanced Parameters -->
+      {#if advancedFields.length > 0}
+        <div class="rounded-lg border border-border/80 bg-muted/15">
+          <button
+            type="button"
+            onclick={() => (advancedOpen = !advancedOpen)}
+            class="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+          >
+            <span class="inline-flex items-center gap-1.5">
+              {#if advancedOpen}
+                <ChevronDown class="h-3.5 w-3.5" />
+              {:else}
+                <ChevronRight class="h-3.5 w-3.5" />
+              {/if}
+              Advanced ({advancedFields.length})
+            </span>
+            {#if advancedCustomizedCount > 0}
+              <Badge variant="secondary" class="px-1.5 py-0 text-[9.5px]">
+                {advancedCustomizedCount} set
+              </Badge>
+            {/if}
+          </button>
+          {#if advancedOpen}
+            <div class="space-y-3 border-t border-border/70 px-2.5 py-2.5">
+              {#each advancedFields as field (field.key)}
+                {@render renderField(field)}
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
 
       {#if !subgraphId && !isSink && exclusiveNodes[itemId]}
         <div class="rounded-md border border-border bg-muted/60 p-2.5 text-[11px] text-muted-foreground">
@@ -1008,4 +1580,36 @@
       </div>
     {/if}
   </div>
+
+  <ScriptEditorDialog
+    bind:open={scriptModalOpen}
+    title={scriptModalTitle}
+    subtitle={scriptModalSubtitle}
+    value={scriptModalValue}
+    readonly={scriptModalReadonly}
+    {dark}
+    apiReference={scriptsInfo?.api_reference ?? ""}
+    scriptsDir={scriptsInfo?.scripts_dir ?? ""}
+    defaultSuffix={typeof targetParams.suffix === "string" ? targetParams.suffix : ""}
+    onApply={(next) => {
+      if (nodeSpec?.kind === "unpack_script" && scriptModalFieldKey === "script") {
+        mutateTargetParams((params) => {
+          params.script = next;
+        });
+      } else {
+        setParam(scriptModalFieldKey, next);
+      }
+    }}
+    onFork={scriptModalCanFork ? forkPresetToInline : undefined}
+    onPresetSaved={async (savedId) => {
+      await refreshScriptsInfo(true);
+      if (nodeSpec?.kind === "unpack_script") {
+        mutateTargetParams((params) => {
+          delete params.script;
+          delete params.script_file;
+          params.preset = savedId;
+        });
+      }
+    }}
+  />
 {/if}
