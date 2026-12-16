@@ -15,7 +15,10 @@ mod graph_binding;
 
 #[cfg(feature = "graph")]
 pub use graph_binding::register;
-pub use node::{MkvIndexPool, MkvLayout, MuxMkvNode, MuxMkvOptions};
+pub use node::{
+    MkvDetectMode, MkvIndexPool, MkvLayout, MuxMkvNode, MuxMkvOptions, MuxMkvPolicy,
+    MuxMkvPolicyPatch,
+};
 
 #[cfg(test)]
 mod tests {
@@ -279,7 +282,10 @@ mod tests {
 
             let node = MuxMkvNode::new(
                 mem,
-                MuxMkvOptions::default(),
+                MuxMkvOptions {
+                    detect: MkvDetectMode::Content,
+                    ..MuxMkvOptions::default()
+                },
                 MkvIndexPool::new(16),
                 0xE202,
             );
@@ -334,8 +340,10 @@ mod tests {
         }
 
         futures_lite::future::block_on(async {
+            use anymount_core::{PathMatcherSpec, PathRule};
+
             let mem = Arc::new(MemFs::new(0xE301));
-            // 50 `.bundle` dirs (non-video archives) + 1 real `.usm` track bundle
+            // 50 `.bundle` dirs + 1 `.usm` track bundle + 1 plain dir + 1 `.zip` containing video tracks
             for i in 0..50 {
                 let path_s = format!("aa/StandaloneWindows64/asset_{i:03}.bundle/CAB-001");
                 mem.state()
@@ -345,7 +353,13 @@ mod tests {
             let kf = vec![0x80u8; 128];
             let ivf = build_synthetic_ivf(640, 360, &[(&kf, 0)]);
             mem.state()
-                .insert_file(p("Movie/opening.usm/video.ivf"), ivf)
+                .insert_file(p("Movie/opening.usm/video.ivf"), ivf.clone())
+                .unwrap();
+            mem.state()
+                .insert_file(p("clips/raw_clip/video.ivf"), ivf.clone())
+                .unwrap();
+            mem.state()
+                .insert_file(p("packs/demo.zip/video.ivf"), ivf)
                 .unwrap();
 
             let list_calls = Arc::new(AtomicUsize::new(0));
@@ -353,23 +367,42 @@ mod tests {
                 inner: mem,
                 list_calls: Arc::clone(&list_calls),
             });
+            // Base policy: default `detect = Suffix`, `suffixes = [".usm"]`.
+            // Rules opt in plain `clips/*` and `packs/*.zip` with `detect = Content` (zero hardcoded format blacklist!).
             let node = MuxMkvNode::new(
                 counting,
                 MuxMkvOptions::default(),
                 MkvIndexPool::new(16),
                 0xE302,
-            );
+            )
+            .with_rules(vec![
+                PathRule {
+                    matcher: PathMatcherSpec::from_parts(vec!["clips/*".into()], vec![], None),
+                    patch: MuxMkvPolicyPatch {
+                        detect: Some(MkvDetectMode::Content),
+                        ..Default::default()
+                    },
+                },
+                PathRule {
+                    matcher: PathMatcherSpec::from_parts(vec!["packs/*.zip".into()], vec![], None),
+                    patch: MuxMkvPolicyPatch {
+                        detect: Some(MkvDetectMode::Content),
+                        suffixes: Some(Arc::from([Arc::<str>::from(".zip")])),
+                        ..Default::default()
+                    },
+                },
+            ])
+            .unwrap();
             let ctx = IoCtx::default();
 
             // 1. Listing `aa/StandaloneWindows64` (50 `.bundle` dirs) must do ONLY 1 upstream.list()!
-            // (Zero eager descent into `.bundle` dirs!)
             list_calls.store(0, Ordering::Relaxed);
             let entries = node.list(&ctx, p("aa/StandaloneWindows64"), None).await.unwrap();
             assert_eq!(entries.len(), 50);
             assert_eq!(
                 list_calls.load(Ordering::Relaxed),
                 1,
-                "listing 50 .bundle dirs must never descend into any .bundle dir"
+                "suffix mode must never descend into non-matching directories"
             );
 
             // 2. Looking up a `.bundle` dir or a missing `desktop.ini` inside it must do ZERO upstream.list()!
@@ -389,7 +422,7 @@ mod tests {
             assert_eq!(
                 list_calls.load(Ordering::Relaxed),
                 0,
-                "lookup of .bundle dir and missing desktop.ini must do ZERO ancestor or child list() calls"
+                "lookup of non-matching dir and missing desktop.ini must do ZERO upstream.list() calls"
             );
 
             // 3. Collapsed bundle members (`Movie/opening.usm/video.ivf`) still return NotFound!
@@ -408,6 +441,17 @@ mod tests {
                 VfsErrorKind::NotFound
             );
             assert!(node.lookup(&ctx, p("Movie/opening.mkv")).await.is_ok());
+
+            // 4. Rules enable content detection on plain folders AND `.zip` archives with zero format hardcoding!
+            let clip_list = node.list(&ctx, p("clips"), None).await.unwrap();
+            assert_eq!(clip_list.len(), 1);
+            assert_eq!(clip_list[0].canonical_name.as_ref(), "raw_clip.mkv");
+            assert!(node.open_read(&ctx, p("clips/raw_clip.mkv")).await.is_ok());
+
+            let pack_list = node.list(&ctx, p("packs"), None).await.unwrap();
+            assert_eq!(pack_list.len(), 1);
+            assert_eq!(pack_list[0].canonical_name.as_ref(), "demo.mkv");
+            assert!(node.open_read(&ctx, p("packs/demo.mkv")).await.is_ok());
         });
     }
 }

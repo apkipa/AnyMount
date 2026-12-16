@@ -1,4 +1,10 @@
 //! `MuxMkvNode`: zero-copy virtual Matroska (`.mkv`) remux operator (`FsNode`).
+//!
+//! Follows the same depth-1 selector + cascading [`PathRuleSet`] model as `unpack` and `wasm`:
+//! - `detect = "suffix"` (default): zero-I/O depth-1 filter matching candidate directory suffixes
+//!   (default `[".usm"]`), so unrelated folders and lazy virtual archives are never eagerly opened.
+//! - `detect = "content"`: inspects directory contents regardless of directory name (globally or
+//!   scoped to specific subtrees via `[[nodes.<id>.rules]]`).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -8,8 +14,8 @@ use std::time::Duration;
 
 use anymount_core::{
     BlobFingerprint, BlobMeta, BlobPlan, Capabilities, CaseSemantics, FsNode, IoCtx, MaybeAsync,
-    Mutability, NodeKey, NodeKind, NodeMeta, Timestamp, Timestamps, VfsError, VfsPath, VfsPathRef,
-    VfsResult,
+    MergePolicy, Mutability, NodeKey, NodeKind, NodeMeta, PathRule, PathRuleSet, Timestamp,
+    Timestamps, VfsError, VfsPath, VfsPathRef, VfsResult,
 };
 use moka::sync::Cache;
 
@@ -21,14 +27,9 @@ use crate::mkv_builder::{
 const DOMAIN_MKV_NODE_KEY: u64 = 0x4D55_584D_4B56_3031; // "MUXMKV01"
 const DOMAIN_MKV_OPTS: u64 = 0x4D4B_564F_5054_5331; // "MKVOPTS1"
 const MAX_BUNDLE_ENTRIES: usize = 32;
-const MAX_CONCURRENT_LIST_PROBES: usize = 8;
 const PROBE_CACHE_CAPACITY: u64 = 16_384;
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(5);
-const STRIPPABLE_DIR_SUFFIXES: &[&str] = &[".usm", ".cpk", ".pak"];
-const SKIP_NON_VIDEO_DIR_SUFFIXES: &[&str] = &[
-    ".bundle", ".unity3d", ".assets", ".acb", ".awb", ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2",
-    ".xz",
-];
+const DEFAULT_DIR_SUFFIXES: &[&str] = &[".usm"];
 
 /// Controls how [`MuxMkvNode`] exposes virtual `.mkv` files relative to their source track directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -54,10 +55,142 @@ impl MkvLayout {
     }
 }
 
-/// Configuration options for [`MuxMkvNode`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MuxMkvOptions {
+/// Controls how [`MuxMkvNode`] selects candidate directories to inspect for remuxable A/V tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "graph", derive(serde::Deserialize))]
+#[cfg_attr(feature = "graph", serde(rename_all = "snake_case"))]
+pub enum MkvDetectMode {
+    /// Fast depth-1 zero-I/O suffix filter: only inspect directories whose name ends with one of
+    /// `suffixes` (default `[".usm"]`). Preserves upstream lazy archive projection.
+    #[default]
+    Suffix,
+    /// Content-based detection: inspect directory contents (up to 32 entries) regardless of name.
+    /// Recommended for narrow subtrees via `[[nodes.<id>.rules]]`.
+    Content,
+}
+
+impl MkvDetectMode {
+    pub const fn as_u64(self) -> u64 {
+        match self {
+            Self::Suffix => 1,
+            Self::Content => 2,
+        }
+    }
+}
+
+/// Effective per-path policy for [`MuxMkvNode`], resolved via [`PathRuleSet`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxMkvPolicy {
+    pub enabled: bool,
     pub layout: MkvLayout,
+    pub detect: MkvDetectMode,
+    pub suffixes: Arc<[Arc<str>]>,
+    pub match_case: bool,
+}
+
+impl Default for MuxMkvPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            layout: MkvLayout::Collapse,
+            detect: MkvDetectMode::Suffix,
+            suffixes: Arc::from(
+                DEFAULT_DIR_SUFFIXES
+                    .iter()
+                    .map(|&s| Arc::<str>::from(s))
+                    .collect::<Vec<_>>(),
+            ),
+            match_case: false,
+        }
+    }
+}
+
+impl MuxMkvPolicy {
+    #[inline]
+    fn matches_dir(&self, dir_name: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match self.detect {
+            MkvDetectMode::Content => true,
+            MkvDetectMode::Suffix => self
+                .suffixes
+                .iter()
+                .any(|s| ends_with_suffix(dir_name, s.as_ref(), self.match_case)),
+        }
+    }
+
+    fn mkv_name_for_dir(&self, dir_name: &str, collision_with_real: bool) -> String {
+        if dir_name.is_empty() {
+            return "video.mkv".to_string();
+        }
+        if collision_with_real {
+            return format!("{dir_name}.mkv");
+        }
+        for suf in self.suffixes.iter() {
+            if !suf.is_empty()
+                && dir_name.len() > suf.len()
+                && ends_with_suffix(dir_name, suf.as_ref(), self.match_case)
+            {
+                let stem = &dir_name[..dir_name.len() - suf.len()];
+                return format!("{stem}.mkv");
+            }
+        }
+        format!("{dir_name}.mkv")
+    }
+
+    fn hash_tag(&self, fallback_fps: (u32, u32), cue_interval_ms: u64) -> u64 {
+        NodeKey::ROOT_SEED
+            .derive(DOMAIN_MKV_OPTS)
+            .derive(self.layout.as_u64())
+            .derive(self.detect.as_u64())
+            .derive(u64::from(fallback_fps.0))
+            .derive(u64::from(fallback_fps.1))
+            .derive(cue_interval_ms)
+            .as_u64()
+    }
+}
+
+/// Cascading per-path override patch for [`MuxMkvNode`].
+#[derive(Debug, Clone, Default)]
+pub struct MuxMkvPolicyPatch {
+    pub enabled: Option<bool>,
+    pub layout: Option<MkvLayout>,
+    pub detect: Option<MkvDetectMode>,
+    pub suffixes: Option<Arc<[Arc<str>]>>,
+    pub match_case: Option<bool>,
+}
+
+impl MergePolicy for MuxMkvPolicy {
+    type Patch = MuxMkvPolicyPatch;
+
+    fn apply_patch(&mut self, patch: &Self::Patch) {
+        if let Some(enabled) = patch.enabled {
+            self.enabled = enabled;
+        }
+        if let Some(layout) = patch.layout {
+            self.layout = layout;
+        }
+        if let Some(detect) = patch.detect {
+            self.detect = detect;
+        }
+        if let Some(ref suffixes) = patch.suffixes {
+            self.suffixes = Arc::clone(suffixes);
+        }
+        if let Some(match_case) = patch.match_case {
+            self.match_case = match_case;
+        }
+    }
+}
+
+/// Configuration options for [`MuxMkvNode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxMkvOptions {
+    pub enabled: bool,
+    pub layout: MkvLayout,
+    pub detect: MkvDetectMode,
+    pub suffixes: Vec<String>,
+    pub match_case: bool,
     pub fallback_fps: (u32, u32),
     pub cue_interval_ms: u64,
 }
@@ -65,7 +198,11 @@ pub struct MuxMkvOptions {
 impl Default for MuxMkvOptions {
     fn default() -> Self {
         Self {
+            enabled: true,
             layout: MkvLayout::Collapse,
+            detect: MkvDetectMode::Suffix,
+            suffixes: DEFAULT_DIR_SUFFIXES.iter().map(|s| (*s).to_string()).collect(),
+            match_case: false,
             fallback_fps: (30_000, 1001),
             cue_interval_ms: 1000,
         }
@@ -73,14 +210,19 @@ impl Default for MuxMkvOptions {
 }
 
 impl MuxMkvOptions {
-    fn hash_tag(&self) -> u64 {
-        NodeKey::ROOT_SEED
-            .derive(DOMAIN_MKV_OPTS)
-            .derive(self.layout.as_u64())
-            .derive(u64::from(self.fallback_fps.0))
-            .derive(u64::from(self.fallback_fps.1))
-            .derive(self.cue_interval_ms)
-            .as_u64()
+    fn to_base_policy(&self) -> MuxMkvPolicy {
+        MuxMkvPolicy {
+            enabled: self.enabled,
+            layout: self.layout,
+            detect: self.detect,
+            suffixes: Arc::from(
+                self.suffixes
+                    .iter()
+                    .map(|s| Arc::<str>::from(s.as_str()))
+                    .collect::<Vec<_>>(),
+            ),
+            match_case: self.match_case,
+        }
     }
 }
 
@@ -171,30 +313,17 @@ struct DetectedBundle {
 }
 
 #[inline]
-fn ends_with_ignore_ascii_case(s: &str, suf: &str) -> bool {
-    let sb = s.as_bytes();
-    let eb = suf.as_bytes();
-    sb.len() >= eb.len() && sb[sb.len() - eb.len()..].eq_ignore_ascii_case(eb)
-}
-
-/// Fast O(1) zero-I/O pre-filter deciding whether an upstream directory can plausibly be a
-/// remuxable A/V track bundle.
-///
-/// Skipping non-video virtual archive projections (`unityfs`, `unity_assets`, `cri_acb`,
-/// `cri_afs2`, `zip`, `7z`, `rar`, ...) preserves `UnpackNode`'s lazy zero-I/O directory
-/// projection so listing folders with hundreds of `.bundle`/`.acb`/`.zip` files never triggers
-/// eager archive decompression or TOC parsing.
-#[inline]
-fn can_dir_be_bundle(meta: &NodeMeta) -> bool {
-    if !meta.is_dir() {
+fn ends_with_suffix(s: &str, suf: &str, match_case: bool) -> bool {
+    if suf.is_empty() {
         return false;
     }
-    if let Some(proj) = meta.attr("archive.projected") {
-        return proj == "cri_usm" || proj == "*";
+    if match_case {
+        s.ends_with(suf)
+    } else {
+        let sb = s.as_bytes();
+        let eb = suf.as_bytes();
+        sb.len() >= eb.len() && sb[sb.len() - eb.len()..].eq_ignore_ascii_case(eb)
     }
-    !SKIP_NON_VIDEO_DIR_SUFFIXES
-        .iter()
-        .any(|suf| ends_with_ignore_ascii_case(&meta.canonical_name, suf))
 }
 
 /// Returns true iff `name` has a track or companion extension permitted inside a `DetectedBundle`.
@@ -207,7 +336,7 @@ fn is_bundle_member_name(name: &str) -> bool {
     ];
     MEMBER_EXTS
         .iter()
-        .any(|ext| ends_with_ignore_ascii_case(name, ext))
+        .any(|ext| ends_with_suffix(name, ext, false))
 }
 
 impl DetectedBundle {
@@ -248,10 +377,37 @@ impl DetectedBundle {
     }
 }
 
+fn collect_all_suffixes(
+    base: &MuxMkvPolicy,
+    rules: &[PathRule<MuxMkvPolicyPatch>],
+) -> Arc<[Arc<str>]> {
+    let mut out: Vec<Arc<str>> = Vec::new();
+    let mut push_unique = |s: &Arc<str>| {
+        if !s.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(s)) {
+            out.push(Arc::clone(s));
+        }
+    };
+    for s in base.suffixes.iter() {
+        push_unique(s);
+    }
+    for r in rules {
+        if let Some(ref sufs) = r.patch.suffixes {
+            for s in sufs.iter() {
+                push_unique(s);
+            }
+        }
+    }
+    Arc::from(out)
+}
+
 /// Zero-copy virtual Matroska (`.mkv`) remux operator node.
+#[derive(Clone)]
 pub struct MuxMkvNode {
     upstream: Arc<dyn FsNode>,
-    options: MuxMkvOptions,
+    rules: PathRuleSet<MuxMkvPolicy>,
+    all_suffixes: Arc<[Arc<str>]>,
+    fallback_fps: (u32, u32),
+    cue_interval_ms: u64,
     pool: Arc<MkvIndexPool>,
     scope_tag: u64,
 }
@@ -259,7 +415,9 @@ pub struct MuxMkvNode {
 impl fmt::Debug for MuxMkvNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MuxMkvNode")
-            .field("options", &self.options)
+            .field("rules", &self.rules)
+            .field("fallback_fps", &self.fallback_fps)
+            .field("cue_interval_ms", &self.cue_interval_ms)
             .field("pool", &self.pool)
             .finish()
     }
@@ -272,12 +430,26 @@ impl MuxMkvNode {
         pool: Arc<MkvIndexPool>,
         scope_tag: u64,
     ) -> Self {
+        let base = options.to_base_policy();
+        let all_suffixes = Arc::clone(&base.suffixes);
         Self {
             upstream,
-            options,
+            rules: PathRuleSet::base_only(base),
+            all_suffixes,
+            fallback_fps: options.fallback_fps,
+            cue_interval_ms: options.cue_interval_ms,
             pool,
             scope_tag,
         }
+    }
+
+    /// Attaches cascading per-path override rules inheriting upstream [`CaseSemantics`].
+    pub fn with_rules(mut self, rules: Vec<PathRule<MuxMkvPolicyPatch>>) -> Result<Self, String> {
+        let base = self.rules.base().clone();
+        let semantics = self.upstream.capabilities().case_semantics;
+        self.all_suffixes = collect_all_suffixes(&base, &rules);
+        self.rules = PathRuleSet::compile_for_semantics(base, rules, semantics)?;
+        Ok(self)
     }
 
     fn is_case_insensitive(&self) -> bool {
@@ -305,30 +477,15 @@ impl MuxMkvNode {
         meta
     }
 
-    fn mkv_name_for_dir(dir_name: &str, collision_with_real: bool) -> String {
-        if dir_name.is_empty() {
-            return "video.mkv".to_string();
-        }
-        if collision_with_real {
-            return format!("{dir_name}.mkv");
-        }
-        let lower = dir_name.to_ascii_lowercase();
-        for suf in STRIPPABLE_DIR_SUFFIXES {
-            if lower.ends_with(suf) && dir_name.len() > suf.len() {
-                let stem = &dir_name[..dir_name.len() - suf.len()];
-                return format!("{stem}.mkv");
-            }
-        }
-        format!("{dir_name}.mkv")
-    }
-
     fn derive_mkv_meta(
         &self,
         bundle: &DetectedBundle,
+        policy: &MuxMkvPolicy,
         mkv_name: Arc<str>,
         total_size: u64,
     ) -> NodeMeta {
-        let th = bundle.transform_hash(self.options.hash_tag());
+        let opts_hash = policy.hash_tag(self.fallback_fps, self.cue_interval_ms);
+        let th = bundle.transform_hash(opts_hash);
         NodeMeta {
             key: bundle.dir_key.derive(self.scope_tag).derive(DOMAIN_MKV_NODE_KEY),
             canonical_name: mkv_name,
@@ -392,7 +549,7 @@ impl MuxMkvNode {
                 audios.push((Arc::clone(&m.canonical_name), m.clone()));
                 continue;
             }
-            // Allow benign companion sidecar/unconverted tracks inside an unpacked USM folder
+            // Allow benign companion sidecar/unconverted tracks inside a track folder
             // (e.g. `.adx`, `.hca`, `.m2v`, `.bin`, `.srt`, `.ass`, `.txt`, `.json`),
             // while rejecting unrelated user folders containing arbitrary documents/executables.
             if !is_bundle_member_name(&m.canonical_name) {
@@ -423,11 +580,6 @@ impl MuxMkvNode {
         dir_path: VfsPathRef<'_>,
         dir_meta: Option<&NodeMeta>,
     ) -> VfsResult<Option<Arc<DetectedBundle>>> {
-        if let Some(dm) = dir_meta
-            && !can_dir_be_bundle(dm)
-        {
-            return Ok(None);
-        }
         let probe_key = dir_meta.map(|dm| BundleProbeKey {
             dir_key: dm.key,
             modified: dm.timestamps.modified,
@@ -489,10 +641,11 @@ impl MuxMkvNode {
         &self,
         ctx: &IoCtx,
         dir_path: VfsPathRef<'_>,
+        policy: &MuxMkvPolicy,
         bundle: &DetectedBundle,
         need_plans: bool,
     ) -> VfsResult<(MkvIndex, Option<Vec<BlobPlan>>)> {
-        let opts_hash = self.options.hash_tag();
+        let opts_hash = policy.hash_tag(self.fallback_fps, self.cue_interval_ms);
         let cache_key = bundle.cache_key(opts_hash);
 
         if let Some(ref ck) = cache_key
@@ -540,8 +693,8 @@ impl MuxMkvNode {
             })
             .collect();
 
-        let fallback_fps = self.options.fallback_fps;
-        let cue_interval_ms = self.options.cue_interval_ms;
+        let fallback_fps = self.fallback_fps;
+        let cue_interval_ms = self.cue_interval_ms;
         let ctx_clone = ctx.clone();
 
         let index = blocking::unblock(move || {
@@ -578,21 +731,17 @@ impl MuxMkvNode {
     /// Checks whether the immediate parent directory of an existing upstream blob `path` is a
     /// collapsed bundle directory.
     ///
-    /// Why checking ONLY the immediate parent (and ONLY for track/companion blobs) is exact:
-    /// `detect_bundle` rejects any directory containing subdirectories or non-track files, so:
-    /// - No proper ancestor of an existing directory can be a bundle (it contains a subdirectory);
-    /// - No grandparent (or higher) of an existing file can be a bundle (it contains `parent`);
-    /// - No parent of a non-track file (`.png`, `.bmp`, `.dll`, ...) can be a bundle.
+    /// Why checking ONLY the immediate parent (and ONLY for track/companion blobs whose parent
+    /// matches `policy`) is exact: `classify_bundle_entries` rejects any directory containing
+    /// subdirectories or non-track files, so neither grandparents nor parents of non-track files
+    /// can ever be a collapsed bundle.
     async fn is_parent_collapsed_bundle(
         &self,
         ctx: &IoCtx,
         path: VfsPathRef<'_>,
         meta: &NodeMeta,
     ) -> VfsResult<bool> {
-        if self.options.layout != MkvLayout::Collapse
-            || !meta.is_blob()
-            || !is_bundle_member_name(&meta.canonical_name)
-        {
+        if !meta.is_blob() || !is_bundle_member_name(&meta.canonical_name) {
             return Ok(false);
         }
         let Some(parent) = path.parent() else {
@@ -601,10 +750,16 @@ impl MuxMkvNode {
         if parent.is_root() {
             return Ok(false);
         }
+        let parent_name = parent.file_name().unwrap_or("");
+        let resolved = self.rules.resolve(parent);
+        let ppol = resolved.as_ref();
+        if !ppol.enabled || ppol.layout != MkvLayout::Collapse || !ppol.matches_dir(parent_name) {
+            return Ok(false);
+        }
         let Ok(pmeta) = self.upstream.lookup(ctx, parent).await else {
             return Ok(false);
         };
-        if !can_dir_be_bundle(&pmeta) {
+        if !pmeta.is_dir() {
             return Ok(false);
         }
         Ok(self.detect_bundle(ctx, parent, Some(&pmeta)).await?.is_some())
@@ -620,7 +775,7 @@ impl MuxMkvNode {
         let Some(req_name) = path.file_name() else {
             return Ok(None);
         };
-        if !req_name.to_ascii_lowercase().ends_with(".mkv") {
+        if !ends_with_suffix(req_name, ".mkv", false) {
             return Ok(None);
         }
         let parent = path
@@ -628,113 +783,106 @@ impl MuxMkvNode {
             .map(VfsPathRef::to_owned_path)
             .unwrap_or_else(VfsPath::root);
 
-        match self.options.layout {
-            MkvLayout::Inside => {
-                let parent_name = parent.as_ref().file_name().unwrap_or("");
-                let expected = Self::mkv_name_for_dir(parent_name, false);
-                if !self.eq_name(req_name, &expected) {
-                    return Ok(None);
-                }
-                let Ok(dir_meta) = self.upstream.lookup(ctx, parent.as_ref()).await else {
-                    return Ok(None);
-                };
-                if !dir_meta.is_dir() {
-                    return Ok(None);
-                }
-                let Some(bundle) = self
-                    .detect_bundle(ctx, parent.as_ref(), Some(&dir_meta))
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                let (index, plans_opt) = self
-                    .resolve_index(ctx, parent.as_ref(), &bundle, need_plan)
-                    .await?;
-                let meta = self.derive_mkv_meta(&bundle, Arc::from(expected), index.total_size);
-                let plan = plans_opt.map(|p| index.to_blob_plan(p));
-                Ok(Some((meta, plan)))
-            }
-            MkvLayout::Collapse | MkvLayout::KeepTracks => {
-                // Root-level bundle fallback (when root `/` itself is a track bundle -> `/video.mkv`)
-                if parent.as_ref().is_root()
-                    && self.eq_name(req_name, "video.mkv")
-                    && let Ok(root_meta) = self.upstream.lookup(ctx, VfsPathRef::ROOT).await
+        // 1. Check `Inside` layout on parent directory (or root-level bundle `/video.mkv`)
+        let parent_resolved = self.rules.resolve(parent.as_ref());
+        let parent_pol = parent_resolved.as_ref();
+        if parent_pol.enabled {
+            let parent_name = parent.as_ref().file_name().unwrap_or("");
+            let allow_inside = (parent_pol.layout == MkvLayout::Inside
+                && (parent.as_ref().is_root() || parent_pol.matches_dir(parent_name)))
+                || (parent.as_ref().is_root() && self.eq_name(req_name, "video.mkv"));
+            if allow_inside {
+                let expected = parent_pol.mkv_name_for_dir(parent_name, false);
+                if self.eq_name(req_name, &expected)
+                    && let Ok(dir_meta) = self.upstream.lookup(ctx, parent.as_ref()).await
+                    && dir_meta.is_dir()
                     && let Some(bundle) = self
-                        .detect_bundle(ctx, VfsPathRef::ROOT, Some(&root_meta))
+                        .detect_bundle(ctx, parent.as_ref(), Some(&dir_meta))
                         .await?
                 {
                     let (index, plans_opt) = self
-                        .resolve_index(ctx, VfsPathRef::ROOT, &bundle, need_plan)
+                        .resolve_index(ctx, parent.as_ref(), parent_pol, &bundle, need_plan)
                         .await?;
-                    let meta =
-                        self.derive_mkv_meta(&bundle, Arc::from("video.mkv"), index.total_size);
+                    let meta = self.derive_mkv_meta(
+                        &bundle,
+                        parent_pol,
+                        Arc::from(expected),
+                        index.total_size,
+                    );
                     let plan = plans_opt.map(|p| index.to_blob_plan(p));
                     return Ok(Some((meta, plan)));
                 }
-
-                let stem = &req_name[..req_name.len() - 4]; // strip ".mkv"
-                if stem.is_empty() {
-                    return Ok(None);
-                }
-
-                // O(1) fast candidate checks: `<stem>.usm`, `<stem>`, `<stem>.cpk`, `<stem>.pak`, `<stem>.bundle`
-                let mut candidates = Vec::with_capacity(5);
-                candidates.push(format!("{stem}.usm"));
-                candidates.push(stem.to_string());
-                for suf in &STRIPPABLE_DIR_SUFFIXES[1..] {
-                    candidates.push(format!("{stem}{suf}"));
-                }
-
-                for cand_name in candidates {
-                    let Ok(cand_path) = parent.join_segment(&cand_name) else {
-                        continue;
-                    };
-                    let Ok(dir_meta) = self.upstream.lookup(ctx, cand_path.as_ref()).await else {
-                        continue;
-                    };
-                    if !dir_meta.is_dir() {
-                        continue;
-                    }
-                    let Some(bundle) = self
-                        .detect_bundle(ctx, cand_path.as_ref(), Some(&dir_meta))
-                        .await?
-                    else {
-                        continue;
-                    };
-                    let primary_name = Self::mkv_name_for_dir(&dir_meta.canonical_name, false);
-                    let fallback_name = Self::mkv_name_for_dir(&dir_meta.canonical_name, true);
-                    let chosen_name = if self.eq_name(req_name, &primary_name) {
-                        primary_name
-                    } else if self.eq_name(req_name, &fallback_name) {
-                        // Only valid as fallback if `primary_name` collides with a real upstream entry
-                        let collides = parent
-                            .join_segment(&primary_name)
-                            .ok()
-                            .is_some_and(|p| {
-                                futures_lite::future::block_on(
-                                    self.upstream.lookup(ctx, p.as_ref()),
-                                )
-                                .is_ok()
-                            });
-                        if !collides {
-                            continue;
-                        }
-                        fallback_name
-                    } else {
-                        continue;
-                    };
-
-                    let (index, plans_opt) = self
-                        .resolve_index(ctx, cand_path.as_ref(), &bundle, need_plan)
-                        .await?;
-                    let meta =
-                        self.derive_mkv_meta(&bundle, Arc::from(chosen_name), index.total_size);
-                    let plan = plans_opt.map(|p| index.to_blob_plan(p));
-                    return Ok(Some((meta, plan)));
-                }
-                Ok(None)
             }
         }
+
+        // 2. Check `Collapse` / `KeepTracks` sibling candidate directories (`<stem><suf>`, `<stem>`)
+        let stem = &req_name[..req_name.len() - 4]; // strip ".mkv"
+        if stem.is_empty() {
+            return Ok(None);
+        }
+
+        let mut candidates = Vec::with_capacity(self.all_suffixes.len() + 1);
+        for suf in self.all_suffixes.iter() {
+            candidates.push(format!("{stem}{suf}"));
+        }
+        candidates.push(stem.to_string());
+
+        for cand_name in candidates {
+            let Ok(cand_path) = parent.join_segment(&cand_name) else {
+                continue;
+            };
+            let cand_resolved = self.rules.resolve(cand_path.as_ref());
+            let cand_pol = cand_resolved.as_ref();
+            if !cand_pol.enabled
+                || cand_pol.layout == MkvLayout::Inside
+                || !cand_pol.matches_dir(&cand_name)
+            {
+                continue;
+            }
+            let Ok(dir_meta) = self.upstream.lookup(ctx, cand_path.as_ref()).await else {
+                continue;
+            };
+            if !dir_meta.is_dir() || !cand_pol.matches_dir(&dir_meta.canonical_name) {
+                continue;
+            }
+            let Some(bundle) = self
+                .detect_bundle(ctx, cand_path.as_ref(), Some(&dir_meta))
+                .await?
+            else {
+                continue;
+            };
+            let primary_name = cand_pol.mkv_name_for_dir(&dir_meta.canonical_name, false);
+            let fallback_name = cand_pol.mkv_name_for_dir(&dir_meta.canonical_name, true);
+            let chosen_name = if self.eq_name(req_name, &primary_name) {
+                primary_name
+            } else if self.eq_name(req_name, &fallback_name) {
+                // Only valid as fallback if `primary_name` collides with a real upstream entry
+                let collides = match parent.join_segment(&primary_name) {
+                    Ok(p) => self.upstream.lookup(ctx, p.as_ref()).await.is_ok(),
+                    Err(_) => false,
+                };
+                if !collides {
+                    continue;
+                }
+                fallback_name
+            } else {
+                continue;
+            };
+
+            let (index, plans_opt) = self
+                .resolve_index(ctx, cand_path.as_ref(), cand_pol, &bundle, need_plan)
+                .await?;
+            let meta = self.derive_mkv_meta(
+                &bundle,
+                cand_pol,
+                Arc::from(chosen_name),
+                index.total_size,
+            );
+            let plan = plans_opt.map(|p| index.to_blob_plan(p));
+            return Ok(Some((meta, plan)));
+        }
+
+        Ok(None)
     }
 
     async fn lookup_inner(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> VfsResult<NodeMeta> {
@@ -744,22 +892,24 @@ impl MuxMkvNode {
         }
         match self.upstream.lookup(ctx, path).await {
             Ok(meta) => {
-                if self.options.layout == MkvLayout::Collapse {
-                    if meta.is_dir() {
-                        if can_dir_be_bundle(&meta)
-                            && self.detect_bundle(ctx, path, Some(&meta)).await?.is_some()
-                        {
-                            return Err(VfsError::not_found(format!(
-                                "directory '{}' is collapsed into a virtual .mkv file",
-                                path.as_str()
-                            )));
-                        }
-                    } else if self.is_parent_collapsed_bundle(ctx, path, &meta).await? {
+                if meta.is_dir() {
+                    let resolved = self.rules.resolve(path);
+                    let pol = resolved.as_ref();
+                    if pol.enabled
+                        && pol.layout == MkvLayout::Collapse
+                        && pol.matches_dir(&meta.canonical_name)
+                        && self.detect_bundle(ctx, path, Some(&meta)).await?.is_some()
+                    {
                         return Err(VfsError::not_found(format!(
-                            "path '{}' is collapsed into a virtual .mkv file",
+                            "directory '{}' is collapsed into a virtual .mkv file",
                             path.as_str()
                         )));
                     }
+                } else if self.is_parent_collapsed_bundle(ctx, path, &meta).await? {
+                    return Err(VfsError::not_found(format!(
+                        "path '{}' is collapsed into a virtual .mkv file",
+                        path.as_str()
+                    )));
                 }
                 Ok(self.derive_passthrough(meta))
             }
@@ -780,16 +930,26 @@ impl MuxMkvNode {
         limit: Option<usize>,
     ) -> VfsResult<Vec<NodeMeta>> {
         ctx.cancel.check()?;
-        // Single upstream.list() call, reused for both self-bundle classification and child projection!
+        // Single upstream.list() call, reused for both self-bundle classification and child projection.
         let entries = self.upstream.list(ctx, path, None).await?;
 
-        let check_self_collapse = !path.is_root() && self.options.layout == MkvLayout::Collapse;
-        let inject_inside = self.options.layout == MkvLayout::Inside || path.is_root();
+        let self_resolved = self.rules.resolve(path);
+        let self_pol = self_resolved.as_ref();
+        let self_name = path.file_name().unwrap_or("");
+        let check_self_collapse = !path.is_root()
+            && self_pol.enabled
+            && self_pol.layout == MkvLayout::Collapse
+            && self_pol.matches_dir(self_name);
+        let inject_inside = self_pol.enabled
+            && ((self_pol.layout == MkvLayout::Inside
+                && (path.is_root() || self_pol.matches_dir(self_name)))
+                || path.is_root());
+
         let self_bundle = if (check_self_collapse || inject_inside)
             && entries.len() <= MAX_BUNDLE_ENTRIES
             && entries.iter().all(NodeMeta::is_blob)
             && let Ok(dir_meta) = self.upstream.lookup(ctx, path).await
-            && can_dir_be_bundle(&dir_meta)
+            && dir_meta.is_dir()
         {
             let b = Self::classify_bundle_entries(&entries, dir_meta.key, dir_meta.timestamps);
             self.pool.probe_cache.insert(
@@ -822,89 +982,71 @@ impl MuxMkvNode {
 
         let mut out = Vec::with_capacity(entries.len() + 1);
 
-        // `Inside` layout (or root-level bundle in any layout): inject `<dir>.mkv` inside this dir
+        // `Inside` layout (or root-level bundle): inject `<dir>.mkv` inside this dir
         if inject_inside && let Some(bundle) = self_bundle {
-            let dir_name = path.file_name().unwrap_or("");
-            let mkv_name = Self::mkv_name_for_dir(dir_name, false);
+            let mkv_name = self_pol.mkv_name_for_dir(self_name, false);
             if !existing_folded.contains(&self.fold_name(&mkv_name))
-                && let Ok((index, _)) = self.resolve_index(ctx, path, &bundle, false).await
+                && let Ok((index, _)) = self
+                    .resolve_index(ctx, path, self_pol, &bundle, false)
+                    .await
             {
-                out.push(self.derive_mkv_meta(&bundle, Arc::from(mkv_name), index.total_size));
+                out.push(self.derive_mkv_meta(
+                    &bundle,
+                    self_pol,
+                    Arc::from(mkv_name),
+                    index.total_size,
+                ));
             }
         }
 
         let dir_owned = path.to_owned_path();
-        if self.options.layout == MkvLayout::Inside {
-            for m in entries {
-                out.push(self.derive_passthrough(m));
-            }
-        } else {
-            // Probe candidate child directories in bounded concurrent batches while passing
-            // blobs and non-video projected archive dirs through with zero I/O.
-            let mut probe_indices: Vec<usize> = Vec::new();
-            for (idx, m) in entries.iter().enumerate() {
-                if can_dir_be_bundle(m) {
-                    probe_indices.push(idx);
-                }
-            }
-
-            let mut resolved_mkvs: Vec<Option<NodeMeta>> = vec![None; entries.len()];
-            for batch in probe_indices.chunks(MAX_CONCURRENT_LIST_PROBES) {
-                ctx.cancel.check()?;
-                let mut futs = Vec::with_capacity(batch.len());
-                for &idx in batch {
-                    let m = entries[idx].clone();
-                    let dir_c = dir_owned.clone();
-                    let existing_ref = &existing_folded;
-                    futs.push(async move {
-                        let Ok(child_path) = dir_c.join_segment(&m.canonical_name) else {
-                            return Ok::<_, VfsError>((idx, None));
-                        };
-                        let Some(bundle) = self
-                            .detect_bundle(ctx, child_path.as_ref(), Some(&m))
-                            .await?
-                        else {
-                            return Ok((idx, None));
-                        };
-                        let primary = Self::mkv_name_for_dir(&m.canonical_name, false);
-                        let collision = existing_ref.contains(&self.fold_name(&primary));
-                        let mkv_name = if collision {
-                            Self::mkv_name_for_dir(&m.canonical_name, true)
-                        } else {
-                            primary
-                        };
-                        match self
-                            .resolve_index(ctx, child_path.as_ref(), &bundle, false)
-                            .await
-                        {
-                            Ok((index, _)) => Ok((
-                                idx,
-                                Some(self.derive_mkv_meta(
-                                    &bundle,
-                                    Arc::from(mkv_name),
-                                    index.total_size,
-                                )),
-                            )),
-                            Err(e) if e.kind() == anymount_core::VfsErrorKind::Cancelled => Err(e),
-                            Err(_) => Ok((idx, None)),
+        for m in entries {
+            ctx.cancel.check()?;
+            if m.is_dir()
+                && let Ok(child_path) = dir_owned.join_segment(&m.canonical_name)
+            {
+                let child_resolved = self.rules.resolve(child_path.as_ref());
+                let child_pol = child_resolved.as_ref();
+                if child_pol.enabled
+                    && child_pol.layout != MkvLayout::Inside
+                    && child_pol.matches_dir(&m.canonical_name)
+                    && let Some(bundle) = self
+                        .detect_bundle(ctx, child_path.as_ref(), Some(&m))
+                        .await?
+                {
+                    let primary = child_pol.mkv_name_for_dir(&m.canonical_name, false);
+                    let collision = existing_folded.contains(&self.fold_name(&primary));
+                    let mkv_name = if collision {
+                        child_pol.mkv_name_for_dir(&m.canonical_name, true)
+                    } else {
+                        primary
+                    };
+                    match self
+                        .resolve_index(ctx, child_path.as_ref(), child_pol, &bundle, false)
+                        .await
+                    {
+                        Ok((index, _)) => {
+                            out.push(self.derive_mkv_meta(
+                                &bundle,
+                                child_pol,
+                                Arc::from(mkv_name),
+                                index.total_size,
+                            ));
+                            if child_pol.layout == MkvLayout::KeepTracks {
+                                out.push(self.derive_passthrough(m));
+                            }
+                            continue;
                         }
-                    });
-                }
-                for (idx, mkv_opt) in join_batch(futs).await? {
-                    resolved_mkvs[idx] = mkv_opt;
-                }
-            }
-
-            for (m, mkv_opt) in entries.into_iter().zip(resolved_mkvs) {
-                if let Some(mkv_meta) = mkv_opt {
-                    out.push(mkv_meta);
-                    if self.options.layout == MkvLayout::KeepTracks {
-                        out.push(self.derive_passthrough(m));
+                        Err(e) if e.kind() == anymount_core::VfsErrorKind::Cancelled => {
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            // Failed to parse malformed track -> fall back to passthrough dir
+                        }
                     }
-                } else {
-                    out.push(self.derive_passthrough(m));
                 }
             }
+            out.push(self.derive_passthrough(m));
         }
 
         if let Some(lim) = limit {
@@ -930,7 +1072,8 @@ impl MuxMkvNode {
                 Ok((self.derive_passthrough(meta), plan))
             }
             Err(e) if e.kind() == anymount_core::VfsErrorKind::NotFound => {
-                if let Some((vmeta, Some(plan))) = self.resolve_virtual_mkv(ctx, path, true).await? {
+                if let Some((vmeta, Some(plan))) = self.resolve_virtual_mkv(ctx, path, true).await?
+                {
                     return Ok((vmeta, plan));
                 }
                 Err(e)
@@ -950,12 +1093,7 @@ impl FsNode for MuxMkvNode {
     }
 
     fn lookup(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
-        let this = Arc::new(Self {
-            upstream: Arc::clone(&self.upstream),
-            options: self.options,
-            pool: Arc::clone(&self.pool),
-            scope_tag: self.scope_tag,
-        });
+        let this = self.clone();
         let ctx = ctx.clone();
         let path = path.to_owned_path();
         MaybeAsync::pending(async move { this.lookup_inner(&ctx, path.as_ref()).await })
@@ -967,12 +1105,7 @@ impl FsNode for MuxMkvNode {
         path: VfsPathRef<'_>,
         limit: Option<usize>,
     ) -> MaybeAsync<VfsResult<Vec<NodeMeta>>> {
-        let this = Arc::new(Self {
-            upstream: Arc::clone(&self.upstream),
-            options: self.options,
-            pool: Arc::clone(&self.pool),
-            scope_tag: self.scope_tag,
-        });
+        let this = self.clone();
         let ctx = ctx.clone();
         let path = path.to_owned_path();
         MaybeAsync::pending(async move { this.list_inner(&ctx, path.as_ref(), limit).await })
@@ -983,12 +1116,7 @@ impl FsNode for MuxMkvNode {
         ctx: &IoCtx,
         path: VfsPathRef<'_>,
     ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
-        let this = Arc::new(Self {
-            upstream: Arc::clone(&self.upstream),
-            options: self.options,
-            pool: Arc::clone(&self.pool),
-            scope_tag: self.scope_tag,
-        });
+        let this = self.clone();
         let ctx = ctx.clone();
         let path = path.to_owned_path();
         MaybeAsync::pending(async move {
@@ -1005,41 +1133,4 @@ impl FsNode for MuxMkvNode {
                 })
         })
     }
-}
-
-/// Polls a small batch of futures concurrently until all finish or the first error occurs.
-async fn join_batch<F, T>(futs: Vec<F>) -> VfsResult<Vec<T>>
-where
-    F: std::future::Future<Output = VfsResult<T>>,
-{
-    let mut pinned: Vec<_> = futs.into_iter().map(Box::pin).collect();
-    let mut results: Vec<Option<T>> = (0..pinned.len()).map(|_| None).collect();
-    let mut remaining = pinned.len();
-
-    std::future::poll_fn(|cx| {
-        for (i, fut) in pinned.iter_mut().enumerate() {
-            if results[i].is_some() {
-                continue;
-            }
-            if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-                match res {
-                    Ok(val) => {
-                        results[i] = Some(val);
-                        remaining -= 1;
-                    }
-                    Err(e) => return std::task::Poll::Ready(Err(e)),
-                }
-            }
-        }
-        if remaining == 0 {
-            let out = std::mem::take(&mut results)
-                .into_iter()
-                .map(|o| o.expect("all batch futures completed"))
-                .collect();
-            std::task::Poll::Ready(Ok(out))
-        } else {
-            std::task::Poll::Pending
-        }
-    })
-    .await
 }

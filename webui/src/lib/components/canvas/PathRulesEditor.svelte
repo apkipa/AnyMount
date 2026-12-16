@@ -14,7 +14,7 @@
   import type { ArchiveFormatInfo, ParamDescriptor, WasmPluginInfo } from "$lib/api";
   import { cn } from "$lib/utils";
 
-  type RuleKind = "unpack" | "xor" | "wasm";
+  type RuleKind = "unpack" | "xor" | "wasm" | "mux_mkv";
   type RawRule = Record<string, unknown>;
 
   interface Props {
@@ -536,6 +536,65 @@
                   {/each}
                 </div>
               {/if}
+            {:else if kind === "mux_mkv"}
+              <div class="grid grid-cols-2 gap-1.5">
+                <div class="space-y-1">
+                  <span class="text-[10.5px] font-medium text-muted-foreground">Detection</span>
+                  <Select
+                    value={typeof rule.detect === "string" ? rule.detect : "__inherit__"}
+                    options={[
+                      { value: "__inherit__", label: "Inherit" },
+                      { value: "suffix", label: "Suffix (fast)" },
+                      { value: "content", label: "Content (scan)" },
+                    ]}
+                    onValueChange={(v) => {
+                      patchRule(idx, (r) => {
+                        if (v === "__inherit__") delete r.detect;
+                        else r.detect = v;
+                      });
+                    }}
+                  />
+                </div>
+                <div class="space-y-1">
+                  <span class="text-[10.5px] font-medium text-muted-foreground">Layout</span>
+                  <Select
+                    value={typeof rule.layout === "string" ? rule.layout : "__inherit__"}
+                    options={[
+                      { value: "__inherit__", label: "Inherit" },
+                      { value: "collapse", label: "Collapse" },
+                      { value: "keep_tracks", label: "Keep tracks" },
+                      { value: "inside", label: "Inside" },
+                    ]}
+                    onValueChange={(v) => {
+                      patchRule(idx, (r) => {
+                        if (v === "__inherit__") delete r.layout;
+                        else r.layout = v;
+                      });
+                    }}
+                  />
+                </div>
+              </div>
+              <div class="space-y-1">
+                <label for={`rule-${idx}-mkvsuf`} class="text-[10.5px] font-medium text-muted-foreground">
+                  Override directory suffixes
+                </label>
+                <Input
+                  id={`rule-${idx}-mkvsuf`}
+                  value={Array.isArray(rule.suffixes) ? rule.suffixes.join(", ") : ""}
+                  placeholder="Inherit default (e.g. .usm, .pak)"
+                  class="h-7 font-mono text-[11px]"
+                  oninput={(e) => {
+                    const items = e.currentTarget.value
+                      .split(",")
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    patchRule(idx, (r) => {
+                      if (items.length === 0) delete r.suffixes;
+                      else r.suffixes = items;
+                    });
+                  }}
+                />
+              </div>
             {/if}
           </div>
         {/each}

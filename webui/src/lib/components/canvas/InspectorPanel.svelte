@@ -1833,8 +1833,8 @@
         </div>
       {/if}
 
-      <!-- Path Rules Editor (unpack / xor / wasm) -->
-      {#if !isSink && (nodeSpec?.kind === "unpack" || nodeSpec?.kind === "xor" || nodeSpec?.kind === "wasm")}
+      <!-- Path Rules Editor (unpack / xor / wasm / mux_mkv) -->
+      {#if !isSink && (nodeSpec?.kind === "unpack" || nodeSpec?.kind === "xor" || nodeSpec?.kind === "wasm" || nodeSpec?.kind === "mux_mkv")}
         {#key `${graphName}::${subgraphId ?? ""}::${selectedFlowId}`}
           {@const currentRules = Array.isArray(targetParams.rules)
             ? (targetParams.rules as Record<string, unknown>[])
