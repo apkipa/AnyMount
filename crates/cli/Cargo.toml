@@ -10,7 +10,7 @@ name = "anymount"
 path = "src/main.rs"
 
 [features]
-default = ["daemon", "webui", "webdav", "dokany", "fuse", "zip", "sevenz", "rar", "cache", "script", "unity", "wasm", "mimalloc"]
+default = ["daemon", "webui", "webdav", "dokany", "fuse", "zip", "sevenz", "rar", "cache", "script", "unity", "cri", "mkv", "wasm", "mimalloc"]
 daemon = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:parking_lot", "dep:serde", "dep:serde_json"]
 webui = ["daemon", "dep:flate2"]
 webdav = ["dep:anymount-sink-webdav"]
@@ -22,6 +22,8 @@ rar = ["dep:anymount-archive", "dep:anymount-op-rar"]
 cache = ["dep:anymount-op-cache"]
 script = ["dep:anymount-archive", "dep:anymount-op-script"]
 unity = ["dep:anymount-archive", "dep:anymount-op-unity"]
+cri = ["dep:anymount-archive", "dep:anymount-op-cri"]
+mkv = ["dep:anymount-op-mkv"]
 wasm = ["dep:anymount-op-wasm", "anymount-op-wasm/backend-wasmtime"]
 wasm-wasmi = ["dep:anymount-op-wasm", "anymount-op-wasm/backend-wasmi"]
 mimalloc = ["dep:mimalloc"]
@@ -32,6 +34,8 @@ anymount-core.workspace = true
 anymount-graph.workspace = true
 anymount-op-7z = { workspace = true, optional = true }
 anymount-op-cache = { workspace = true, optional = true }
+anymount-op-cri = { workspace = true, optional = true }
+anymount-op-mkv = { workspace = true, optional = true }
 anymount-op-rar = { workspace = true, optional = true }
 anymount-op-script = { workspace = true, optional = true }
 anymount-op-unity = { workspace = true, optional = true }

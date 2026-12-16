@@ -95,6 +95,7 @@ fn build_registry_inner(
         feature = "rar",
         feature = "script",
         feature = "unity",
+        feature = "cri",
         feature = "wasm",
         feature = "wasm-wasmi"
     )))]
@@ -110,7 +111,8 @@ fn build_registry_inner(
         feature = "sevenz",
         feature = "rar",
         feature = "script",
-        feature = "unity"
+        feature = "unity",
+        feature = "cri"
     ))]
     {
         let mut archives = anymount_archive::ArchiveRegistry::new();
@@ -124,10 +126,14 @@ fn build_registry_inner(
         presets.register_archive_formats(&mut archives);
         #[cfg(feature = "unity")]
         anymount_op_unity::register_formats(&mut archives);
+        #[cfg(feature = "cri")]
+        anymount_op_cri::register_formats(&mut archives);
         anymount_archive::register_with_home(&mut reg, archives, home_dir.map(Path::to_path_buf));
     }
     #[cfg(feature = "script")]
     anymount_op_script::register_with_presets(&mut reg, Arc::clone(presets));
+    #[cfg(feature = "mkv")]
+    anymount_op_mkv::register(&mut reg);
     #[cfg(any(feature = "wasm", feature = "wasm-wasmi"))]
     {
         let mut plugin_dirs = Vec::new();
@@ -184,6 +190,10 @@ pub fn compiled_features() -> Vec<&'static str> {
     list.push("script");
     #[cfg(feature = "unity")]
     list.push("unity");
+    #[cfg(feature = "cri")]
+    list.push("cri");
+    #[cfg(feature = "mkv")]
+    list.push("mkv");
     #[cfg(any(feature = "wasm", feature = "wasm-wasmi"))]
     {
         list.push("wasm");
@@ -465,6 +475,7 @@ pub fn sink_subgraph_fingerprint(
         feature = "rar",
         feature = "script",
         feature = "unity",
+        feature = "cri",
         feature = "wasm",
         feature = "wasm-wasmi"
     )))]
@@ -536,7 +547,8 @@ pub fn sink_subgraph_fingerprint(
                 feature = "sevenz",
                 feature = "rar",
                 feature = "script",
-                feature = "unity"
+                feature = "unity",
+                feature = "cri"
             ))]
             if node.kind == "unpack" {
                 use std::fmt::Write as _;

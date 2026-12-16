@@ -38,6 +38,8 @@ anymount-op-7z = { path = "crates/ops/sevenz" }
 anymount-op-rar = { path = "crates/ops/rar" }
 anymount-op-script = { path = "crates/ops/script" }
 anymount-op-unity = { path = "crates/ops/unity" }
+anymount-op-cri = { path = "crates/ops/cri" }
+anymount-op-mkv = { path = "crates/ops/mkv" }
 anymount-op-wasm = { path = "crates/ops/wasm" }
 anymount-sink-webdav = { path = "crates/sinks/webdav" }
 anymount-sink-dokany = { path = "crates/sinks/dokany" }

@@ -1,0 +1,28 @@
+[package]
+name = "anymount-op-mkv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy virtual Matroska (.mkv) remux operator (mux_mkv) for AnyMount VFS pipelines"
+
+[features]
+default = ["graph"]
+graph = ["dep:anymount-graph", "anymount-core/serde", "dep:serde"]
+
+[dependencies]
+anymount-core.workspace = true
+anymount-graph = { workspace = true, optional = true }
+blocking.workspace = true
+bytes.workspace = true
+futures-lite.workspace = true
+moka.workspace = true
+serde = { workspace = true, optional = true }
+tracing.workspace = true
+
+[dev-dependencies]
+anymount-archive.workspace = true
+anymount-op-cri.workspace = true
+anymount-source-memfs = { workspace = true, features = ["graph"] }
+
+[lints]
+workspace = true

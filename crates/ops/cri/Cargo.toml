@@ -1,0 +1,19 @@
+[package]
+name = "anymount-op-cri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CRIWARE native container drivers (cri_usm Sofdec2 zero-copy demuxer) for AnyMount unpack"
+
+[dependencies]
+anymount-archive.workspace = true
+anymount-core.workspace = true
+blocking.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+anymount-source-memfs.workspace = true
+futures-lite.workspace = true
+
+[lints]
+workspace = true

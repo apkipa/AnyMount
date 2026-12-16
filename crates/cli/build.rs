@@ -100,6 +100,7 @@ fn stage_official_wasm_plugins(manifest_dir: &Path, use_simd128: bool) {
     // Official plugin crates: (dir_name, cargo_artifact_stem, staged_plugin_id)
     const OFFICIAL_PLUGINS: &[(&str, &str, &str)] = &[
         ("hca-wav", "anymount_plugin_hca_wav", "hca_wav"),
+        ("adx-wav", "anymount_plugin_adx_wav", "adx_wav"),
     ];
 
     for &(dir_name, artifact_stem, plugin_id) in OFFICIAL_PLUGINS {

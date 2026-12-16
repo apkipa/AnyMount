@@ -7,6 +7,7 @@
     Cpu,
     Database,
     FileCode2,
+    Film,
     Filter,
     FolderOpen,
     FolderTree,
@@ -57,6 +58,8 @@
   <FileCode2 class={cls} />
 {:else if kind === "wasm"}
   <Cpu class={cls} />
+{:else if kind === "mux_mkv"}
+  <Film class={cls} />
 {:else if kind === "overlay"}
   <Layers class={cls} />
 {:else if kind === "combine"}

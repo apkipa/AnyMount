@@ -818,3 +818,191 @@ fn hca_wav_auto_recovers_type56_with_subkey_attr_and_caches_master_key_across_tr
         );
     });
 }
+
+fn compiled_adx_wav_plugin() -> &'static (PathBuf, Arc<WasmModule>) {
+    static BUILT: OnceLock<(PathBuf, Arc<WasmModule>)> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let plugin_dir = crate_dir
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("adx-wav");
+        let manifest = plugin_dir.join("Cargo.toml");
+        let (target_subdir, rustflags) = if cfg!(feature = "backend-wasmtime") {
+            ("target-simd128", "-C target-feature=+simd128,+bulk-memory")
+        } else {
+            ("target-scalar", "")
+        };
+        let target_dir = plugin_dir.join("target").join(target_subdir);
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let mut cmd = Command::new(cargo);
+        cmd.args([
+            "build",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target_dir);
+        if !rustflags.is_empty() {
+            cmd.env("RUSTFLAGS", rustflags);
+        } else {
+            cmd.env_remove("RUSTFLAGS");
+        }
+        let status = cmd
+            .status()
+            .expect("failed to invoke cargo to build plugins/adx-wav");
+        assert!(status.success(), "building plugins/adx-wav failed");
+        let wasm_path = target_dir
+            .join("wasm32-unknown-unknown")
+            .join("release")
+            .join("anymount_plugin_adx_wav.wasm");
+        let module = load_wasm_file("adx_wav", &wasm_path)
+            .expect("compiled plugins/adx-wav wasm must load cleanly");
+        (wasm_path, module)
+    })
+}
+
+/// Builds a valid CRI ADX v4 stereo file with loop points (and optional Type 9 XOR encryption).
+fn build_test_adx(frames: u32, loop_enabled: bool, xor_key: Option<(u16, u16, u16)>) -> Vec<u8> {
+    let channels = 2u8;
+    let block_size = 18u8;
+    let sample_rate = 48_000u32;
+    let total_samples = frames * 32;
+    let copyright_off: u16 = 0x40;
+    let data_offset = usize::from(copyright_off) + 4;
+    let mut out = vec![0u8; data_offset];
+    out[0..2].copy_from_slice(&[0x80, 0x00]);
+    out[2..4].copy_from_slice(&copyright_off.to_be_bytes());
+    out[4] = 3; // standard ADX
+    out[5] = block_size;
+    out[6] = 4; // 4-bit ADPCM
+    out[7] = channels;
+    out[8..12].copy_from_slice(&sample_rate.to_be_bytes());
+    out[12..16].copy_from_slice(&total_samples.to_be_bytes());
+    out[16..18].copy_from_slice(&500u16.to_be_bytes()); // highpass
+    out[18] = 4; // version 4
+    out[19] = if xor_key.is_some() { 9 } else { 0 };
+    if loop_enabled {
+        out[0x24..0x28].copy_from_slice(&1u32.to_be_bytes());
+        out[0x28..0x2C].copy_from_slice(&32u32.to_be_bytes());
+        out[0x30..0x34].copy_from_slice(&(total_samples - 32).to_be_bytes());
+    }
+    let cpos = usize::from(copyright_off) - 2;
+    out[cpos..cpos + 6].copy_from_slice(b"(c)CRI");
+
+    let mut lcg_state = xor_key.map(|(s, _, _)| u32::from(s) & 0x7FFF).unwrap_or(0);
+    for f in 0..frames {
+        for ch in 0..channels {
+            let plain_scale: u16 = 120 + ((f as u16 + u16::from(ch) * 7) % 60);
+            let stored_scale = if let Some((_, mult, add)) = xor_key {
+                let mask = (lcg_state as u16) & 0x1FFF;
+                lcg_state = (lcg_state * u32::from(mult) + u32::from(add)) & 0x7FFF;
+                plain_scale ^ mask
+            } else {
+                plain_scale
+            };
+            out.extend_from_slice(&stored_scale.to_be_bytes());
+            for j in 0..16u8 {
+                let hi = (((f + u32::from(j) + u32::from(ch)) % 5) as u8).wrapping_sub(2) & 0x0F;
+                let lo = (((f + u32::from(j) * 3) % 5) as u8).wrapping_sub(2) & 0x0F;
+                out.push((hi << 4) | lo);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn adx_wav_wasm_decodes_adx_with_smpl_random_seeks_and_type9_key() {
+    futures_lite::future::block_on(async {
+        let (wasm_path, module) = compiled_adx_wav_plugin();
+        let desc = inspect_wasm_file("adx_wav", wasm_path).expect("inspect adx_wav descriptor");
+        assert_eq!(desc.id, "adx_wav");
+        assert_eq!(desc.input_exts, vec![".adx"]);
+        assert_eq!(desc.output_ext, ".wav");
+
+        let plain_adx = build_test_adx(80, true, None);
+        let xor_key = (0x1234u16, 0x4321u16, 0x5678u16);
+        let enc_adx = build_test_adx(80, true, Some(xor_key));
+
+        let mem = Arc::new(MemFs::new(0xAD01));
+        mem.state().insert_file(p("bgm.adx"), plain_adx).unwrap();
+        mem.state().insert_file(p("enc.adx"), enc_adx).unwrap();
+
+        let node_plain = WasmNode::try_new(
+            Arc::clone(&mem) as Arc<dyn FsNode>,
+            WasmPolicy::new(true, Some(Arc::clone(module)), None, None, BTreeMap::new()),
+            Vec::new(),
+            WasmNodeOptions::default(),
+            WasmProbePool::new(),
+            0xAD02,
+        )
+        .unwrap();
+
+        let ctx = IoCtx::default();
+        let expected_len = 44 + 80 * 32 * 4 + 68;
+        let (meta, plan) = node_plain.open_read(&ctx, p("bgm.wav")).await.unwrap();
+        assert_eq!(meta.blob_size(), Some(expected_len as u64));
+
+        let full = BlobExecutor::read_owned(&plan, &ctx, 0, expected_len)
+            .await
+            .unwrap();
+        assert_eq!(&full[0..4], b"RIFF");
+        assert_eq!(&full[8..12], b"WAVE");
+        assert_eq!(&full[expected_len - 68..expected_len - 64], b"smpl");
+        assert!(
+            full[44..expected_len - 68].iter().any(|&b| b != 0),
+            "decoded ADX PCM must be non-silent"
+        );
+
+        // Random seek well past the 32-frame warmup horizon matches sequential output!
+        let seek_off = 44 + 60 * 32 * 4;
+        let seek_slice = BlobExecutor::read_owned(&plan, &ctx, seek_off as u64, 512)
+            .await
+            .unwrap();
+        assert_eq!(
+            &seek_slice[..],
+            &full[seek_off..seek_off + 512],
+            "mid-file ADX seek after 32-frame warmup must match sequential decode"
+        );
+
+        // Type 9 encrypted ADX with matching key produces identical PCM to plaintext ADX!
+        let mut enc_params = BTreeMap::new();
+        enc_params.insert(
+            "key".to_string(),
+            format!("0x{:x},0x{:x},0x{:x}", xor_key.0, xor_key.1, xor_key.2),
+        );
+        let node_enc = WasmNode::try_new(
+            mem as Arc<dyn FsNode>,
+            WasmPolicy::new(true, Some(Arc::clone(module)), None, None, enc_params),
+            Vec::new(),
+            WasmNodeOptions::default(),
+            WasmProbePool::new(),
+            0xAD03,
+        )
+        .unwrap();
+        let (_, enc_plan) = node_enc.open_read(&ctx, p("enc.wav")).await.unwrap();
+        let enc_full = BlobExecutor::read_owned(&enc_plan, &ctx, 0, expected_len)
+            .await
+            .unwrap();
+        assert_eq!(
+            &enc_full[..],
+            &full[..],
+            "Type 9 decrypted ADX must match plaintext ADX bit-for-bit"
+        );
+        // Random seek on Type 9 encrypted ADX (tests O(log N) LCG affine jump!)
+        let enc_seek = BlobExecutor::read_owned(&enc_plan, &ctx, seek_off as u64, 512)
+            .await
+            .unwrap();
+        assert_eq!(
+            &enc_seek[..],
+            &full[seek_off..seek_off + 512],
+            "Type 9 mid-file seek with O(log N) LCG jump must match sequential decode"
+        );
+    });
+}

@@ -316,13 +316,23 @@ pub fn register_with_home(
                 .format_option_specs()
                 .into_iter()
                 .map(|spec| {
-                    let choices = spec
-                        .choices
-                        .into_iter()
-                        .map(|c| ParamOption::new(c.value, c.label))
-                        .collect();
-                    ParamDescriptor::enum_param(spec.key, spec.label, spec.default, choices)
-                        .description(spec.description)
+                    if spec.choices.is_empty() {
+                        let p = ParamDescriptor::string(spec.key, spec.label)
+                            .description(spec.description);
+                        if spec.default.is_empty() {
+                            p
+                        } else {
+                            p.default_str(spec.default)
+                        }
+                    } else {
+                        let choices = spec
+                            .choices
+                            .into_iter()
+                            .map(|c| ParamOption::new(c.value, c.label))
+                            .collect();
+                        ParamDescriptor::enum_param(spec.key, spec.label, spec.default, choices)
+                            .description(spec.description)
+                    }
                 })
                 .collect();
             ArchiveFormatInfo {

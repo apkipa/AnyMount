@@ -173,6 +173,8 @@ dependencies = [
  "anymount-graph",
  "anymount-op-7z",
  "anymount-op-cache",
+ "anymount-op-cri",
+ "anymount-op-mkv",
  "anymount-op-rar",
  "anymount-op-script",
  "anymount-op-unity",
@@ -259,6 +261,35 @@ dependencies = [
  "futures-lite",
  "moka",
  "serde",
+]
+
+[[package]]
+name = "anymount-op-cri"
+version = "0.1.0"
+dependencies = [
+ "anymount-archive",
+ "anymount-core",
+ "anymount-source-memfs",
+ "blocking",
+ "bytes",
+ "futures-lite",
+]
+
+[[package]]
+name = "anymount-op-mkv"
+version = "0.1.0"
+dependencies = [
+ "anymount-archive",
+ "anymount-core",
+ "anymount-graph",
+ "anymount-op-cri",
+ "anymount-source-memfs",
+ "blocking",
+ "bytes",
+ "futures-lite",
+ "moka",
+ "serde",
+ "tracing",
 ]
 
 [[package]]
