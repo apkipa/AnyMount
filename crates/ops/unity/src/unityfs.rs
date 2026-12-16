@@ -25,7 +25,7 @@ use anymount_core::{
 use parking_lot::Mutex;
 use rabex::files::bundlefile::{BundleFileReader, ExtractionConfig, FallbackUnityVersion};
 
-use crate::read_exact_from_plan;
+use crate::{PatchedReadSeek, normalize_unity_version_same_len, read_exact_from_plan};
 
 const DOMAIN_UNITYFS_FORMAT: u64 = 0x554E_4954_5946_5331; // "UNITYFS1"
 const MAX_SINGLE_BLOCK_BYTES: usize = 64 * 1024 * 1024;
@@ -364,12 +364,41 @@ fn parse_standard_unityfs<R: Read + Seek>(r: &mut R) -> VfsResult<ParsedBundleMe
     Ok((data_offset, blocks, files))
 }
 
+fn find_unityfs_revision_patch<R: Read + Seek>(reader: &mut R) -> Option<(u64, Vec<u8>)> {
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut hdr = [0u8; 128];
+    let mut got = 0usize;
+    while got < hdr.len() {
+        let n = reader.read(&mut hdr[got..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    // Header layout: "UnityFS\0" (8B) + version (4B) + player_ver\0 + engine_revision\0
+    if got < 16 || &hdr[..8] != b"UnityFS\0" {
+        return None;
+    }
+    let player_nul = hdr[12..got].iter().position(|&b| b == 0)?;
+    let rev_off = 12 + player_nul + 1;
+    if rev_off >= got {
+        return None;
+    }
+    let rev_nul = hdr[rev_off..got].iter().position(|&b| b == 0)?;
+    let raw_rev = &hdr[rev_off..rev_off + rev_nul];
+    let patched = normalize_unity_version_same_len(raw_rev)?;
+    if patched == raw_rev {
+        return None;
+    }
+    Some((rev_off as u64, patched))
+}
+
 fn open_rabex_encrypted<R: Read + Seek>(
     mut make_reader: impl FnMut() -> R,
     unitycn_key: [u8; 16],
-) -> Result<BundleFileReader<R>, std::io::Error> {
+) -> Result<BundleFileReader<PatchedReadSeek<R>>, std::io::Error> {
     let err = match BundleFileReader::from_reader(
-        make_reader(),
+        PatchedReadSeek::passthrough(make_reader()),
         &ExtractionConfig::new(Some(unitycn_key), FallbackUnityVersion::Error),
     ) {
         Ok(r) => return Ok(r),
@@ -377,11 +406,22 @@ fn open_rabex_encrypted<R: Read + Seek>(
     };
     if err.to_string().contains("no unity version information")
         && let Ok(r) = BundleFileReader::from_reader(
-            make_reader(),
+            PatchedReadSeek::passthrough(make_reader()),
             &ExtractionConfig::new(Some(unitycn_key), FallbackUnityVersion::Current),
         )
     {
         return Ok(r);
+    }
+    if err.to_string().contains("invalid signature") {
+        let mut probe_r = make_reader();
+        if let Some((off, patch)) = find_unityfs_revision_patch(&mut probe_r)
+            && let Ok(r) = BundleFileReader::from_reader(
+                PatchedReadSeek::new(make_reader(), off, patch),
+                &ExtractionConfig::new(Some(unitycn_key), FallbackUnityVersion::Error),
+            )
+        {
+            return Ok(r);
+        }
     }
     Err(err)
 }

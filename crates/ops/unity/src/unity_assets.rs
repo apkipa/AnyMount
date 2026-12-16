@@ -34,6 +34,7 @@ use rabex::typetree::{TypeTreeNode, TypetreeNodeKind};
 use serde::Deserialize;
 
 use crate::texture::{UnityTextureBmpSpec, open_texture_as_bmp};
+use crate::{PatchedReadSeek, normalize_unity_version_same_len};
 
 const DOMAIN_UNITY_ASSETS: u64 = 0x554E_4954_5941_5353; // "UNITYASS"
 const DOMAIN_UNITY_SIBLINGS: u64 = 0x554E_4954_5953_4942; // "UNITYSIB"
@@ -841,6 +842,58 @@ impl<'a> SiblingProbeMemo<'a> {
     }
 }
 
+/// Parses a Unity `SerializedFile`, falling back to same-length version-string normalization
+/// when `rabex` rejects extended version tags such as Unity China (`2022.3.62f3c1`).
+fn parse_serialized_file_compat<R: Read + Seek>(
+    reader: &mut R,
+) -> Result<(SerializedFile, Option<String>), std::io::Error> {
+    let orig_err = match SerializedFile::from_reader(reader) {
+        Ok(sf) => return Ok((sf, None)),
+        Err(e) => e,
+    };
+    if !orig_err.to_string().contains("Could not parse unity version") {
+        return Err(orig_err);
+    }
+
+    reader.seek(SeekFrom::Start(0))?;
+    let mut probe = [0u8; 256];
+    let mut got = 0usize;
+    while got < probe.len() {
+        let n = reader.read(&mut probe[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    if got < 24 {
+        return Err(orig_err);
+    }
+    let header_ver = u32::from_be_bytes([probe[8], probe[9], probe[10], probe[11]]);
+    let ver_off = if header_ver >= 22 {
+        48usize
+    } else if header_ver >= 9 {
+        20usize
+    } else {
+        return Err(orig_err);
+    };
+    if ver_off >= got {
+        return Err(orig_err);
+    }
+    let Some(nul_rel) = probe[ver_off..got].iter().position(|&b| b == 0) else {
+        return Err(orig_err);
+    };
+    let raw_ver = &probe[ver_off..ver_off + nul_rel];
+    let Some(patched) = normalize_unity_version_same_len(raw_ver) else {
+        return Err(orig_err);
+    };
+    let raw_ver_str = String::from_utf8_lossy(raw_ver).into_owned();
+
+    reader.seek(SeekFrom::Start(0))?;
+    let mut patched_reader = PatchedReadSeek::new(&mut *reader, ver_off as u64, patched);
+    let sf = SerializedFile::from_reader(&mut patched_reader)?;
+    Ok((sf, Some(raw_ver_str)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextureOutputMode {
     Bmp,
@@ -948,9 +1001,12 @@ impl ArchiveFormat for UnityAssetsFormat {
                 ctx_c.cancel.check()?;
                 let mut reader =
                     BlobPlanReadSeek::new(input.plan.clone(), ctx_c.clone(), input.size);
-                let file = SerializedFile::from_reader(&mut reader).map_err(|e| {
-                    VfsError::corrupt_archive(format!("failed to parse Unity SerializedFile: {e}"))
-                })?;
+                let (file, raw_unity_version) =
+                    parse_serialized_file_compat(&mut reader).map_err(|e| {
+                        VfsError::corrupt_archive(format!(
+                            "failed to parse Unity SerializedFile: {e}"
+                        ))
+                    })?;
 
                 // Extra sanity guard against non-Unity blobs matching loose heuristics.
                 if file.m_Header.m_FileSize < 0
@@ -1177,7 +1233,8 @@ impl ArchiveFormat for UnityAssetsFormat {
                     .map(|d| (d.name.as_ref(), d.fingerprint.is_some()))
                     .collect();
                 let manifest = serde_json::json!({
-                    "unity_version": file.m_UnityVersion.as_ref().map(ToString::to_string),
+                    "unity_version": raw_unity_version
+                        .or_else(|| file.m_UnityVersion.as_ref().map(ToString::to_string)),
                     "file_version": file.m_Header.m_Version,
                     "target_platform": file.m_TargetPlatform,
                     "endianness": match file.m_Header.m_Endianess {
@@ -1218,5 +1275,35 @@ impl ArchiveFormat for UnityAssetsFormat {
             })
             .await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rabex::UnityVersion;
+
+    #[test]
+    fn normalizes_unity_china_and_extended_versions_preserving_exact_byte_len() {
+        let cases = [
+            ("2022.3.62f3c1", (2022, 3, 62)),
+            ("2021.3.45f1c1", (2021, 3, 45)),
+            ("2022.3.62f3c12", (2022, 3, 62)),
+            ("2022.3.62f3c", (2022, 3, 62)),
+            ("2022.3.2c1", (2022, 3, 2)),
+            ("2022.3.2t1", (2022, 3, 2)),
+            ("2022.3.1e1", (2022, 3, 1)),
+            ("2020.2.2f1\n2", (2020, 2, 2)),
+        ];
+        for (raw, expected_tuple) in cases {
+            let norm = normalize_unity_version_same_len(raw.as_bytes())
+                .unwrap_or_else(|| panic!("failed to normalize '{raw}'"));
+            assert_eq!(norm.len(), raw.len(), "byte length must match for '{raw}'");
+            let norm_str = std::str::from_utf8(&norm).unwrap();
+            let parsed: UnityVersion = norm_str
+                .parse()
+                .unwrap_or_else(|e| panic!("rabex rejected normalized '{norm_str}': {e}"));
+            assert_eq!(parsed.version_tuple(), expected_tuple);
+        }
     }
 }
