@@ -47,7 +47,7 @@ use tracing::info;
 use std::path::Path;
 #[cfg(feature = "script")]
 use std::sync::Arc;
-#[cfg(feature = "script")]
+#[cfg(any(feature = "script", feature = "wasm", feature = "wasm-wasmi"))]
 use tracing::warn;
 
 #[cfg(feature = "script")]
@@ -89,7 +89,14 @@ fn build_registry_inner(
     home_dir: Option<&Path>,
     #[cfg(feature = "script")] presets: &LoadedScriptPresets,
 ) -> GraphRegistry {
-    #[cfg(not(any(feature = "zip", feature = "sevenz", feature = "rar", feature = "script")))]
+    #[cfg(not(any(
+        feature = "zip",
+        feature = "sevenz",
+        feature = "rar",
+        feature = "script",
+        feature = "wasm",
+        feature = "wasm-wasmi"
+    )))]
     let _ = home_dir;
     let mut reg = GraphRegistry::new();
     anymount_source_memfs::register(&mut reg);
@@ -112,6 +119,28 @@ fn build_registry_inner(
     }
     #[cfg(feature = "script")]
     anymount_op_script::register_with_presets(&mut reg, Arc::clone(presets));
+    #[cfg(any(feature = "wasm", feature = "wasm-wasmi"))]
+    {
+        let mut plugin_dirs = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            plugin_dirs.push(exe_dir.join("plugins"));
+        }
+        if let Some(root) = home_dir {
+            plugin_dirs.push(root.join("plugins"));
+        }
+        let dir_refs: Vec<&Path> = plugin_dirs.iter().map(std::path::PathBuf::as_path).collect();
+        let (preg, errs) = anymount_op_wasm::WasmPluginRegistry::load_from_dirs(dir_refs);
+        for err in errs {
+            warn!(error = %err, "Skipping invalid external WASM plugin");
+        }
+        anymount_op_wasm::register_with_plugins_and_home(
+            &mut reg,
+            preg.into_arc(),
+            home_dir.map(Path::to_path_buf),
+        );
+    }
     #[cfg(feature = "webdav")]
     anymount_sink_webdav::register(&mut reg);
     #[cfg(feature = "dokany")]
@@ -144,6 +173,15 @@ pub fn compiled_features() -> Vec<&'static str> {
     list.push("cache");
     #[cfg(feature = "script")]
     list.push("script");
+    #[cfg(any(feature = "wasm", feature = "wasm-wasmi"))]
+    {
+        list.push("wasm");
+        if anymount_op_wasm::ACTIVE_WASM_BACKEND == "wasmtime" {
+            list.push("wasm-wasmtime");
+        } else {
+            list.push("wasm-wasmi");
+        }
+    }
     #[cfg(feature = "mimalloc")]
     list.push("mimalloc");
     list
@@ -410,7 +448,14 @@ pub fn sink_subgraph_fingerprint(
     home_dir: Option<&Path>,
     #[cfg(feature = "script")] presets: &LoadedScriptPresets,
 ) -> Option<String> {
-    #[cfg(not(any(feature = "zip", feature = "sevenz", feature = "rar", feature = "script")))]
+    #[cfg(not(any(
+        feature = "zip",
+        feature = "sevenz",
+        feature = "rar",
+        feature = "script",
+        feature = "wasm",
+        feature = "wasm-wasmi"
+    )))]
     let _ = home_dir;
     let sink = graph.config().sinks.get(sink_id)?;
     let mut visited = BTreeSet::new();
@@ -494,6 +539,87 @@ pub fn sink_subgraph_fingerprint(
                             && !pf.trim().is_empty()
                         {
                             hash_pw_file(&mut canonical, pf);
+                        }
+                    }
+                }
+            }
+            #[cfg(any(feature = "wasm", feature = "wasm-wasmi"))]
+            if node.kind == "wasm" {
+                use std::fmt::Write as _;
+                let hash_key_file = |out: &mut String, raw: &str| {
+                    let resolved = anymount_op_wasm::resolve_home_relative_path(raw.trim(), home_dir);
+                    if let Ok((_, hash)) = anymount_op_wasm::load_key_file(&resolved) {
+                        let _ = write!(out, "|key_file_hash={hash:016x}");
+                    }
+                };
+                let hash_plugin_file = |out: &mut String, raw: &str| {
+                    let resolved = anymount_op_wasm::resolve_home_relative_path(raw.trim(), home_dir);
+                    if std::fs::metadata(&resolved)
+                        .is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024 * 1024)
+                        && let Ok(bytes) = std::fs::read(&resolved)
+                    {
+                        let h = anymount_core::NodeKey::ROOT_SEED
+                            .derive_bytes(&bytes)
+                            .as_u64();
+                        let _ = write!(out, "|plugin_file_hash={h:016x}");
+                    }
+                };
+                let hash_user_plugin_id = |out: &mut String, pid: &str| {
+                    if let Ok(valid_id) = anymount_op_wasm::validate_plugin_id(pid) {
+                        let mut candidates = Vec::new();
+                        if let Some(root) = home_dir {
+                            candidates.push(root.join("plugins").join(format!("{valid_id}.wasm")));
+                        }
+                        if let Ok(exe) = std::env::current_exe()
+                            && let Some(exe_dir) = exe.parent()
+                        {
+                            candidates.push(exe_dir.join("plugins").join(format!("{valid_id}.wasm")));
+                        }
+                        for candidate in candidates {
+                            if std::fs::metadata(&candidate)
+                                .is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024 * 1024)
+                                && let Ok(bytes) = std::fs::read(&candidate)
+                            {
+                                let h = anymount_core::NodeKey::ROOT_SEED
+                                    .derive_bytes(&bytes)
+                                    .as_u64();
+                                let _ = write!(out, "|plugin_id_hash:{valid_id}={h:016x}");
+                                break;
+                            }
+                        }
+                    }
+                };
+                if let Some(pid) = node.params.get("plugin").and_then(|v| v.as_str())
+                    && !pid.trim().is_empty()
+                {
+                    hash_user_plugin_id(&mut canonical, pid);
+                }
+                if let Some(kf) = node.params.get("key_file").and_then(|v| v.as_str())
+                    && !kf.trim().is_empty()
+                {
+                    hash_key_file(&mut canonical, kf);
+                }
+                if let Some(pf) = node.params.get("plugin_file").and_then(|v| v.as_str())
+                    && !pf.trim().is_empty()
+                {
+                    hash_plugin_file(&mut canonical, pf);
+                }
+                if let Some(rules) = node.params.get("rules").and_then(|v| v.as_array()) {
+                    for rule in rules {
+                        if let Some(pid) = rule.get("plugin").and_then(|v| v.as_str())
+                            && !pid.trim().is_empty()
+                        {
+                            hash_user_plugin_id(&mut canonical, pid);
+                        }
+                        if let Some(kf) = rule.get("key_file").and_then(|v| v.as_str())
+                            && !kf.trim().is_empty()
+                        {
+                            hash_key_file(&mut canonical, kf);
+                        }
+                        if let Some(pf) = rule.get("plugin_file").and_then(|v| v.as_str())
+                            && !pf.trim().is_empty()
+                        {
+                            hash_plugin_file(&mut canonical, pf);
                         }
                     }
                 }

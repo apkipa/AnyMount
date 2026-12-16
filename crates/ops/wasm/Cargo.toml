@@ -1,0 +1,33 @@
+[package]
+name = "anymount-op-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "L2 sandboxed WebAssembly (wasmtime JIT / optional wasmi) File->File virtual transcoding operator for AnyMount"
+
+[features]
+default = ["graph", "backend-wasmtime"]
+graph = ["dep:anymount-graph", "anymount-core/serde"]
+backend-wasmtime = ["dep:wasmtime"]
+backend-wasmi = ["dep:wasmi"]
+
+[dependencies]
+anymount-core = { workspace = true, features = ["rules"] }
+anymount-graph = { workspace = true, optional = true }
+blocking.workspace = true
+futures-lite.workspace = true
+moka.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+wasmi = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true }
+
+[dev-dependencies]
+anymount-source-memfs = { workspace = true, features = ["graph"] }
+cridecoder = { version = "0.3.9", default-features = false }
+wat = "1"
+
+[lints]
+workspace = true

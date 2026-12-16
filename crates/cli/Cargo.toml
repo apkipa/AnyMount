@@ -10,7 +10,7 @@ name = "anymount"
 path = "src/main.rs"
 
 [features]
-default = ["daemon", "webui", "webdav", "dokany", "fuse", "zip", "sevenz", "rar", "cache", "script", "mimalloc"]
+default = ["daemon", "webui", "webdav", "dokany", "fuse", "zip", "sevenz", "rar", "cache", "script", "wasm", "mimalloc"]
 daemon = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:parking_lot", "dep:serde", "dep:serde_json"]
 webui = ["daemon", "dep:flate2"]
 webdav = ["dep:anymount-sink-webdav"]
@@ -21,6 +21,8 @@ sevenz = ["dep:anymount-archive", "dep:anymount-op-7z"]
 rar = ["dep:anymount-archive", "dep:anymount-op-rar"]
 cache = ["dep:anymount-op-cache"]
 script = ["dep:anymount-archive", "dep:anymount-op-script"]
+wasm = ["dep:anymount-op-wasm", "anymount-op-wasm/backend-wasmtime"]
+wasm-wasmi = ["dep:anymount-op-wasm", "anymount-op-wasm/backend-wasmi"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
@@ -31,6 +33,7 @@ anymount-op-7z = { workspace = true, optional = true }
 anymount-op-cache = { workspace = true, optional = true }
 anymount-op-rar = { workspace = true, optional = true }
 anymount-op-script = { workspace = true, optional = true }
+anymount-op-wasm = { workspace = true, default-features = false, features = ["graph"], optional = true }
 anymount-op-zip = { workspace = true, optional = true }
 anymount-ops.workspace = true
 anymount-sink-dokany = { workspace = true, optional = true }

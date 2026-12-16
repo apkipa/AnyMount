@@ -94,7 +94,7 @@ impl HomeDir {
         self.root.join("graphs")
     }
 
-    #[cfg(all(feature = "daemon", feature = "script"))]
+    #[cfg(feature = "daemon")]
     pub fn scripts_dir(&self) -> PathBuf {
         self.root.join("scripts")
     }

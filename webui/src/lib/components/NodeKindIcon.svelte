@@ -4,6 +4,7 @@
     Box,
     Clock,
     CornerDownRight,
+    Cpu,
     Database,
     FileCode2,
     Filter,
@@ -54,6 +55,8 @@
   <Archive class={cls} />
 {:else if kind === "unpack_script"}
   <FileCode2 class={cls} />
+{:else if kind === "wasm"}
+  <Cpu class={cls} />
 {:else if kind === "overlay"}
   <Layers class={cls} />
 {:else if kind === "combine"}

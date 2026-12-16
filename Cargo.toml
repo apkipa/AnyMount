@@ -37,6 +37,7 @@ anymount-op-zip = { path = "crates/ops/zip" }
 anymount-op-7z = { path = "crates/ops/sevenz" }
 anymount-op-rar = { path = "crates/ops/rar" }
 anymount-op-script = { path = "crates/ops/script" }
+anymount-op-wasm = { path = "crates/ops/wasm" }
 anymount-sink-webdav = { path = "crates/sinks/webdav" }
 anymount-sink-dokany = { path = "crates/sinks/dokany" }
 anymount-sink-fuse = { path = "crates/sinks/fuse" }
@@ -81,6 +82,8 @@ tokio-util = { version = "0.7", default-features = false }
 toml = "1.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate", "simd", "auto-dispatch"] }
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 weak-table = "0.4"
 widestring = "1.2"
 windows-sys = "0.61.2"

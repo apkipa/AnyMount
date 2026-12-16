@@ -1,4 +1,5 @@
 /target
+/plugins/*/target
 /webui/node_modules
 /webui/dist
 **/*.rs.bk

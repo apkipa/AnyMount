@@ -295,6 +295,15 @@ export function summarizeNodeParams(spec: RawNodeSpec): string {
       }
       return p.suffix ? `*${p.suffix}` : "Custom script";
     }
+    case "wasm": {
+      if (typeof p.plugin === "string" && p.plugin) {
+        return p.keep_original ? `wasm:${p.plugin} (+orig)` : `wasm:${p.plugin}`;
+      }
+      if (typeof p.plugin_file === "string" && p.plugin_file) {
+        return p.plugin_file;
+      }
+      return "WASM transcode";
+    }
     case "overlay": {
       const n = Array.isArray(p.layers) ? p.layers.length : 0;
       const up = typeof p.upper === "string" && p.upper ? " + upper" : "";

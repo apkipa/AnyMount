@@ -1,0 +1,507 @@
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use anymount_core::{
+    BlobExecutor, CancelToken, FsNode, IoCtx, SinkExecModel, VfsErrorKind, VfsPath, VfsPathRef,
+};
+use anymount_graph::{GraphRegistry, LogicalGraph, StatefulRegistry};
+use anymount_op_wasm::{
+    OutputNaming, WasmModule, WasmNode, WasmNodeOptions, WasmPluginEntry, WasmPluginOrigin,
+    WasmPluginRegistry, WasmPolicy, WasmProbePool, WasmSandboxLimits, load_wasm_file,
+};
+use anymount_source_memfs::{MemFs, MemFsState};
+use cridecoder::hca::{HcaDecoder, HcaEncoder, HcaEncoderConfig};
+
+/// Builds the external `plugins/hca-wav` crate once per test binary run (zero checked-in `.wasm`
+/// binaries!) and returns `(wasm_path, compiled_module)`.
+fn compiled_hca_wav_plugin() -> &'static (PathBuf, Arc<WasmModule>) {
+    static BUILT: OnceLock<(PathBuf, Arc<WasmModule>)> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let plugin_dir = crate_dir
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("hca-wav");
+        let manifest = plugin_dir.join("Cargo.toml");
+        // Separate target-dir per backend feature so +simd128 and scalar builds never collide.
+        let (target_subdir, rustflags) = if cfg!(feature = "backend-wasmtime") {
+            ("target-simd128", "-C target-feature=+simd128,+bulk-memory")
+        } else {
+            ("target-scalar", "")
+        };
+        let target_dir = plugin_dir.join("target").join(target_subdir);
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let mut cmd = Command::new(cargo);
+        cmd.args([
+            "build",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target_dir);
+        if !rustflags.is_empty() {
+            cmd.env("RUSTFLAGS", rustflags);
+        } else {
+            cmd.env_remove("RUSTFLAGS");
+        }
+        let status = cmd
+            .status()
+            .expect("failed to invoke cargo to build plugins/hca-wav");
+        assert!(
+            status.success(),
+            "building plugins/hca-wav failed (install target with: rustup target add wasm32-unknown-unknown)"
+        );
+        let wasm_path = target_dir
+            .join("wasm32-unknown-unknown")
+            .join("release")
+            .join("anymount_plugin_hca_wav.wasm");
+        let module = load_wasm_file("hca_wav", &wasm_path)
+            .expect("compiled plugins/hca-wav wasm must load cleanly");
+        (wasm_path, module)
+    })
+}
+
+fn registry_with_hca_wav() -> GraphRegistry {
+    let (wasm_path, module) = compiled_hca_wav_plugin();
+    let mut plugins = WasmPluginRegistry::new();
+    plugins.insert(WasmPluginEntry {
+        id: "hca_wav".to_string(),
+        module: Arc::clone(module),
+        origin: WasmPluginOrigin::File(wasm_path.clone()),
+    });
+    let mut reg = GraphRegistry::new();
+    anymount_source_memfs::register(&mut reg);
+    anymount_op_wasm::register_with_plugins_and_home(&mut reg, plugins.into_arc(), None);
+    reg
+}
+
+fn p(s: &str) -> VfsPathRef<'_> {
+    VfsPathRef::from_canonical(s).expect("valid canonical path")
+}
+
+/// Encodes a deterministic stereo 48 kHz sine wave into a real CRIWARE HCA bitstream
+/// (optionally looping and/or encrypted with Cipher Type 56 `key`).
+fn build_test_hca(sample_count: usize, looped: bool, key: Option<u64>) -> Vec<u8> {
+    let sample_rate = 48_000u32;
+    let channels = 2u32;
+    let mut pcm = Vec::with_capacity(sample_count * channels as usize);
+    for i in 0..sample_count {
+        let t = i as f32 / sample_rate as f32;
+        let l = (t * 440.0 * std::f32::consts::TAU).sin() * 0.5;
+        let r = (t * 660.0 * std::f32::consts::TAU).sin() * 0.5;
+        pcm.push(l);
+        pcm.push(r);
+    }
+
+    let mut cfg = HcaEncoderConfig::new(sample_rate, channels);
+    if looped {
+        cfg.loop_start = Some(1);
+        cfg.loop_end = Some((sample_count / 1024).saturating_sub(1).max(2) as u32);
+    }
+    if let Some(k) = key {
+        cfg = cfg.with_encryption(k);
+    }
+    let mut enc = HcaEncoder::new(cfg).expect("create HCA encoder");
+    let mut out = Cursor::new(Vec::new());
+    enc.encode(&pcm, &mut out).expect("encode test HCA");
+    out.into_inner()
+}
+
+#[test]
+fn hca_wav_wasm_decodes_real_hca_with_random_seeks_smpl_rules_collisions_and_keep_original() {
+    futures_lite::future::block_on(async {
+        let bgm_hca = build_test_hca(12_000, true, None);
+        let vo_hca = build_test_hca(8_000, true, None);
+
+        // Reference WAV decoded natively by cridecoder for bit-exact verification!
+        let mut ref_dec = HcaDecoder::from_reader(Cursor::new(bgm_hca.clone())).unwrap();
+        let mut ref_wav = Vec::new();
+        ref_dec.decode_to_wav(&mut ref_wav).unwrap();
+
+        let reg = registry_with_hca_wav();
+
+        let toml = r#"
+[nodes.mem]
+type = "memfs"
+
+[nodes.wav]
+type = "wasm"
+input = "mem"
+plugin = "hca_wav"
+[nodes.wav.params]
+emit_smpl = true
+
+[[nodes.wav.rules]]
+match = "**/VO_*.hca"
+[nodes.wav.rules.params]
+emit_smpl = false
+
+[[nodes.wav.rules]]
+match = "/raw/**"
+enabled = false
+"#;
+        let graph = LogicalGraph::from_toml_str(toml, &reg).expect("parse wasm TOML");
+        let state = StatefulRegistry::new();
+        let node = graph
+            .compile_node("wav", SinkExecModel::SyncThreadPool, &reg, &state)
+            .expect("compile wasm node");
+
+        let mem_state: Arc<MemFsState> = state.get_or_init_arc("mem", || unreachable!());
+        mem_state
+            .insert_file(p("Sounds/BGM_01.hca"), bgm_hca.clone())
+            .unwrap();
+        mem_state
+            .insert_file(p("Sounds/VO_01.hca"), vo_hca.clone())
+            .unwrap();
+        mem_state
+            .insert_file(p("Sounds/COL.hca"), bgm_hca.clone())
+            .unwrap();
+        mem_state
+            .insert_file(p("Sounds/COL.wav"), b"REAL_EXISTING_WAV".to_vec())
+            .unwrap();
+        mem_state
+            .insert_file(p("raw/stay.hca"), bgm_hca.clone())
+            .unwrap();
+        mem_state
+            .insert_file(p("Sounds/not_hca.hca"), b"NOT_AN_HCA_FILE_12345".to_vec())
+            .unwrap();
+
+        let ctx = IoCtx::default();
+
+        // 1. Directory list transforms BGM_01.hca -> BGM_01.wav, VO_01.hca -> VO_01.wav,
+        //    resolves collision COL.hca -> COL.hca.wav alongside real COL.wav,
+        //    and leaves invalid not_hca.hca untouched!
+        let sounds = node.list(&ctx, p("Sounds"), None).await.unwrap();
+        let mut names: Vec<String> = sounds
+            .iter()
+            .map(|m| m.canonical_name.to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["BGM_01.wav", "COL.hca.wav", "COL.wav", "VO_01.wav", "not_hca.hca"]
+        );
+
+        // 2. Direct O(1) lookup matches list() exactly and hides original .hca when keep_original=false
+        assert_eq!(
+            node.lookup(&ctx, p("Sounds/BGM_01.hca"))
+                .await
+                .unwrap_err()
+                .kind(),
+            VfsErrorKind::NotFound
+        );
+        let bgm_meta = node.lookup(&ctx, p("Sounds/BGM_01.wav")).await.unwrap();
+        assert_eq!(bgm_meta.blob_size(), Some(ref_wav.len() as u64));
+
+        // 3. Full sequential read matches cridecoder reference WAV (header + PCM + 68B smpl chunk)!
+        let (_, bgm_plan) = node.open_read(&ctx, p("Sounds/BGM_01.wav")).await.unwrap();
+        let full_got = BlobExecutor::read_owned(&bgm_plan, &ctx, 0, ref_wav.len())
+            .await
+            .unwrap();
+        assert_eq!(full_got.len(), ref_wav.len());
+        assert_eq!(&full_got[..44], &ref_wav[..44], "RIFF/WAVE header must match");
+        assert_eq!(
+            &full_got[44..ref_wav.len() - 68],
+            &ref_wav[44..ref_wav.len() - 68],
+            "decoded 16-bit PCM samples must be bit-exact"
+        );
+        assert_eq!(&full_got[ref_wav.len() - 68..ref_wav.len() - 64], b"smpl");
+
+        // 4. Random mid-file seeks (spanning block boundaries & preroll!) match full sequential output!
+        for &(off, len) in &[
+            (0usize, 100usize),
+            (44, 5000),
+            (13_333, 7_777),
+            (ref_wav.len() - 200, 200),
+            (25_001, 4_099),
+        ] {
+            let slice = BlobExecutor::read_owned(&bgm_plan, &ctx, off as u64, len)
+                .await
+                .unwrap();
+            assert_eq!(
+                &slice[..],
+                &full_got[off..off + len],
+                "random seek mismatch at off={off}, len={len}"
+            );
+        }
+
+        // 5. Per-path rule `**/VO_*.hca` sets `emit_smpl = false` -> exactly 68 bytes shorter, no `smpl`!
+        let mut vo_ref_dec = HcaDecoder::from_reader(Cursor::new(vo_hca)).unwrap();
+        let mut vo_ref_wav = Vec::new();
+        vo_ref_dec.decode_to_wav(&mut vo_ref_wav).unwrap();
+        let vo_meta = node.lookup(&ctx, p("Sounds/VO_01.wav")).await.unwrap();
+        assert_eq!(vo_meta.blob_size(), Some((vo_ref_wav.len() - 68) as u64));
+
+        // 6. Collision fallback: real COL.wav stays intact, transcoded COL.hca.wav is readable!
+        let (_, real_col) = node.open_read(&ctx, p("Sounds/COL.wav")).await.unwrap();
+        assert_eq!(
+            &BlobExecutor::read_owned(&real_col, &ctx, 0, 64).await.unwrap()[..],
+            b"REAL_EXISTING_WAV"
+        );
+        let (virt_col_meta, virt_col) = node
+            .open_read(&ctx, p("Sounds/COL.hca.wav"))
+            .await
+            .unwrap();
+        assert_eq!(virt_col_meta.blob_size(), Some(ref_wav.len() as u64));
+        let col_hdr = BlobExecutor::read_owned(&virt_col, &ctx, 0, 12)
+            .await
+            .unwrap();
+        assert_eq!(&col_hdr[..4], b"RIFF");
+        assert_eq!(&col_hdr[8..12], b"WAVE");
+
+        // 7. `/raw/**` has `enabled = false` -> stays original `.hca` passthrough!
+        let raw_list = node.list(&ctx, p("raw"), None).await.unwrap();
+        assert_eq!(raw_list.len(), 1);
+        assert_eq!(raw_list[0].canonical_name.as_ref(), "stay.hca");
+        assert_eq!(raw_list[0].blob_size(), Some(bgm_hca.len() as u64));
+    });
+}
+
+#[test]
+fn hca_wav_resolves_sidecar_hcakey_and_invalidates_cache_and_supports_keep_original() {
+    futures_lite::future::block_on(async {
+        let key: u64 = 0x0139_5C51_0000_0000;
+        let enc_hca = build_test_hca(6_000, false, Some(key));
+
+        // Expected reference PCM decoded with the real key
+        let mut ref_dec = HcaDecoder::from_reader(Cursor::new(enc_hca.clone())).unwrap();
+        ref_dec.set_encryption_key(key, 0);
+        let mut ref_wav = Vec::new();
+        ref_dec.decode_to_wav(&mut ref_wav).unwrap();
+
+        let mem = Arc::new(MemFs::new(0x4CA1));
+        mem.state()
+            .insert_file(p("enc/track.hca"), enc_hca.clone())
+            .unwrap();
+
+        let (_, hca_mod) = compiled_hca_wav_plugin();
+        let hca_mod = Arc::clone(hca_mod);
+        let base = WasmPolicy::new(true, Some(hca_mod), None, None, BTreeMap::new());
+        let node = WasmNode::try_new(
+            Arc::clone(&mem) as Arc<dyn FsNode>,
+            base,
+            Vec::new(),
+            WasmNodeOptions {
+                naming: OutputNaming::Replace,
+                keep_original: true,
+                match_case: false,
+            },
+            WasmProbePool::new(),
+            0x4CA2,
+        )
+        .unwrap();
+
+        let ctx = IoCtx::default();
+
+        // 1. Before `.hcakey` exists: keep_original exposes BOTH `track.hca` AND `track.wav`
+        let list1 = node.list(&ctx, p("enc"), None).await.unwrap();
+        let mut names1: Vec<String> = list1.iter().map(|m| m.canonical_name.to_string()).collect();
+        names1.sort();
+        assert_eq!(names1, vec!["track.hca", "track.wav"]);
+        let meta_before = node.lookup(&ctx, p("enc/track.wav")).await.unwrap();
+
+        // 2. Drop sidecar `.hcakey` next to `track.hca` -> ProbeCache MUST invalidate and
+        //    `transform_hash` MUST change, and decoded PCM MUST match reference!
+        mem.state()
+            .insert_file(
+                p("enc/.hcakey"),
+                format!("0x{key:016X}\n").into_bytes(),
+            )
+            .unwrap();
+        let (meta_after, plan_after) = node.open_read(&ctx, p("enc/track.wav")).await.unwrap();
+        assert_ne!(
+            meta_before.blob_fingerprint().unwrap().transform_hash,
+            meta_after.blob_fingerprint().unwrap().transform_hash,
+            "adding sidecar .hcakey must perturb transform_hash for BlockCache/ETag invalidation"
+        );
+        let got_wav = BlobExecutor::read_owned(&plan_after, &ctx, 0, ref_wav.len())
+            .await
+            .unwrap();
+        assert_eq!(&got_wav[..], &ref_wav[..]);
+
+        // Original `.hca` is still directly readable side-by-side when keep_original=true!
+        let (_, orig_plan) = node.open_read(&ctx, p("enc/track.hca")).await.unwrap();
+        let orig_bytes = BlobExecutor::read_owned(&orig_plan, &ctx, 0, enc_hca.len())
+            .await
+            .unwrap();
+        assert_eq!(&orig_bytes[..], &enc_hca[..]);
+    });
+}
+
+#[test]
+fn wasm_sandbox_enforces_execution_limit_and_cancellation() {
+    futures_lite::future::block_on(async {
+        // Minimal valid WAT plugin whose `anymount_probe` loops forever -> must trap cleanly
+        // via epoch timeout (wasmtime) or fuel exhaustion (wasmi), and abort on CancelToken!
+        let loop_wat = r#"
+        (module
+            (memory (export "memory") 1)
+            (func (export "anymount_abi_version") (result i32) i32.const 1)
+            (func (export "anymount_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "anymount_dealloc") (param i32 i32))
+            (func (export "anymount_probe") (param i32 i32) (result i64)
+                (loop $inf (br $inf))
+                i64.const 0
+            )
+            (func (export "anymount_read_range") (param i64 i32 i32 i32 i32) (result i32)
+                i32.const 0
+            )
+        )"#;
+        let wasm_bytes = wat::parse_str(loop_wat).expect("compile WAT");
+        let limits = WasmSandboxLimits {
+            probe_timeout: Duration::from_millis(120),
+            read_timeout: Duration::from_millis(120),
+            probe_fuel: 100_000,
+            read_fuel: 100_000,
+        };
+        let module = WasmModule::compile_with_limits("inf_loop", &wasm_bytes, limits)
+            .expect("load WAT module");
+
+        let mem = Arc::new(MemFs::new(0xFA11));
+        mem.state()
+            .insert_file(p("a.bin"), b"payload".to_vec())
+            .unwrap();
+        let base = WasmPolicy::new(
+            true,
+            Some(module),
+            Some(vec![".bin".to_string()]),
+            Some(".out".to_string()),
+            BTreeMap::new(),
+        );
+        let node = WasmNode::try_new(
+            mem,
+            base,
+            Vec::new(),
+            WasmNodeOptions::default(),
+            WasmProbePool::new(),
+            0xFA12,
+        )
+        .unwrap();
+
+        // 1. Pre-cancelled IoCtx returns Cancelled immediately
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let err_cancel = node
+            .lookup(&IoCtx::new(cancel), VfsPath::parse_posix("/a.out").unwrap().as_ref())
+            .await
+            .unwrap_err();
+        assert_eq!(err_cancel.kind(), VfsErrorKind::Cancelled);
+
+        // 2. Uncancelled infinite loop traps cleanly on timeout / fuel limit (does NOT hang!)
+        let err_limit = node
+            .lookup(&IoCtx::default(), p("a.out"))
+            .await
+            .unwrap_err();
+        assert_eq!(err_limit.kind(), VfsErrorKind::Io);
+
+        // 3. Mid-execution CancelToken interrupts a running infinite loop under epoch interruption!
+        #[cfg(feature = "backend-wasmtime")]
+        {
+            let slow_limits = WasmSandboxLimits {
+                probe_timeout: Duration::from_secs(10),
+                read_timeout: Duration::from_secs(10),
+                ..WasmSandboxLimits::default()
+            };
+            let slow_mod = WasmModule::compile_with_limits("inf_cancel", &wasm_bytes, slow_limits)
+                .expect("compile slow module");
+            let mem2 = Arc::new(MemFs::new(0xFA21));
+            mem2.state()
+                .insert_file(p("b.bin"), b"payload".to_vec())
+                .unwrap();
+            let node2 = WasmNode::try_new(
+                mem2,
+                WasmPolicy::new(
+                    true,
+                    Some(slow_mod),
+                    Some(vec![".bin".to_string()]),
+                    Some(".out".to_string()),
+                    BTreeMap::new(),
+                ),
+                Vec::new(),
+                WasmNodeOptions::default(),
+                WasmProbePool::new(),
+                0xFA22,
+            )
+            .unwrap();
+
+            let tok = CancelToken::new();
+            let tok_bg = tok.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                tok_bg.cancel();
+            });
+            let err_mid = node2
+                .lookup(&IoCtx::new(tok), p("b.out"))
+                .await
+                .unwrap_err();
+            assert_eq!(err_mid.kind(), VfsErrorKind::Cancelled);
+        }
+    });
+}
+
+#[test]
+fn hca_wav_probes_candidate_key_pool_via_keytest_and_handles_uppercase_ext() {
+    futures_lite::future::block_on(async {
+        let right_key: u64 = 0x0011_2233_4455_6677;
+        let enc_hca = build_test_hca(10_000, false, Some(right_key));
+
+        let mut ref_dec = HcaDecoder::from_reader(Cursor::new(enc_hca.clone())).unwrap();
+        ref_dec.set_encryption_key(right_key, 0);
+        let mut ref_wav = Vec::new();
+        ref_dec.decode_to_wav(&mut ref_wav).unwrap();
+
+        // Exercise external `plugin_file` loading directly (without pre-registering in registry!)
+        let (wasm_path, _) = compiled_hca_wav_plugin();
+        let mut reg = GraphRegistry::new();
+        anymount_source_memfs::register(&mut reg);
+        anymount_op_wasm::register(&mut reg);
+
+        let toml = format!(
+            r#"
+[nodes.mem]
+type = "memfs"
+
+[nodes.wav]
+type = "wasm"
+input = "mem"
+plugin_file = '{}'
+keys = [
+  "0xDEADBEEFCAFEBABE",
+  "0x0011223344556677",
+  "0x123456789ABCDEF0",
+]
+"#,
+            wasm_path.display()
+        );
+        let graph = LogicalGraph::from_toml_str(&toml, &reg).expect("parse wasm TOML");
+        let state = StatefulRegistry::new();
+        let node = graph
+            .compile_node("wav", SinkExecModel::SyncThreadPool, &reg, &state)
+            .expect("compile wasm node");
+
+        let mem_state: Arc<MemFsState> = state.get_or_init_arc("mem", || unreachable!());
+        // Uppercase `.HCA` extension on a case-sensitive upstream (`MemFs`)!
+        mem_state
+            .insert_file(p("BGM_UPPER.HCA"), enc_hca.clone())
+            .unwrap();
+
+        let ctx = IoCtx::default();
+        let (meta, plan) = node.open_read(&ctx, p("BGM_UPPER.wav")).await.unwrap();
+        assert_eq!(meta.canonical_name.as_ref(), "BGM_UPPER.wav");
+        assert_eq!(meta.blob_size(), Some(ref_wav.len() as u64));
+
+        let got = BlobExecutor::read_owned(&plan, &ctx, 0, ref_wav.len())
+            .await
+            .unwrap();
+        assert_eq!(&got[..], &ref_wav[..], "KeyTest candidate pool must select the right key");
+    });
+}

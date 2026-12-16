@@ -1,0 +1,21 @@
+[package]
+name = "anymount-plugin-hca-wav"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "CRIWARE HCA -> 16-bit PCM WAV (with smpl loop points) WASM plugin for AnyMount"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cridecoder = { version = "0.3.9", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
