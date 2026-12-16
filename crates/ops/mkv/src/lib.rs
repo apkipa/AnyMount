@@ -297,4 +297,117 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn mux_mkv_skips_non_video_archive_dirs_and_hides_collapsed_members_without_ancestor_walks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use anymount_core::{Capabilities, MaybeAsync, NodeMeta, VfsResult};
+
+        struct CountingFs {
+            inner: Arc<dyn FsNode>,
+            list_calls: Arc<AtomicUsize>,
+        }
+
+        impl FsNode for CountingFs {
+            fn capabilities(&self) -> Capabilities {
+                self.inner.capabilities()
+            }
+            fn lookup(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
+                self.inner.lookup(ctx, path)
+            }
+            fn list(
+                &self,
+                ctx: &IoCtx,
+                path: VfsPathRef<'_>,
+                limit: Option<usize>,
+            ) -> MaybeAsync<VfsResult<Vec<NodeMeta>>> {
+                self.list_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.list(ctx, path, limit)
+            }
+            fn open_read(
+                &self,
+                ctx: &IoCtx,
+                path: VfsPathRef<'_>,
+            ) -> MaybeAsync<VfsResult<(NodeMeta, anymount_core::BlobPlan)>> {
+                self.inner.open_read(ctx, path)
+            }
+        }
+
+        futures_lite::future::block_on(async {
+            let mem = Arc::new(MemFs::new(0xE301));
+            // 50 `.bundle` dirs (non-video archives) + 1 real `.usm` track bundle
+            for i in 0..50 {
+                let path_s = format!("aa/StandaloneWindows64/asset_{i:03}.bundle/CAB-001");
+                mem.state()
+                    .insert_file(p(&path_s), b"dummy".to_vec())
+                    .unwrap();
+            }
+            let kf = vec![0x80u8; 128];
+            let ivf = build_synthetic_ivf(640, 360, &[(&kf, 0)]);
+            mem.state()
+                .insert_file(p("Movie/opening.usm/video.ivf"), ivf)
+                .unwrap();
+
+            let list_calls = Arc::new(AtomicUsize::new(0));
+            let counting: Arc<dyn FsNode> = Arc::new(CountingFs {
+                inner: mem,
+                list_calls: Arc::clone(&list_calls),
+            });
+            let node = MuxMkvNode::new(
+                counting,
+                MuxMkvOptions::default(),
+                MkvIndexPool::new(16),
+                0xE302,
+            );
+            let ctx = IoCtx::default();
+
+            // 1. Listing `aa/StandaloneWindows64` (50 `.bundle` dirs) must do ONLY 1 upstream.list()!
+            // (Zero eager descent into `.bundle` dirs!)
+            list_calls.store(0, Ordering::Relaxed);
+            let entries = node.list(&ctx, p("aa/StandaloneWindows64"), None).await.unwrap();
+            assert_eq!(entries.len(), 50);
+            assert_eq!(
+                list_calls.load(Ordering::Relaxed),
+                1,
+                "listing 50 .bundle dirs must never descend into any .bundle dir"
+            );
+
+            // 2. Looking up a `.bundle` dir or a missing `desktop.ini` inside it must do ZERO upstream.list()!
+            list_calls.store(0, Ordering::Relaxed);
+            let bmeta = node
+                .lookup(&ctx, p("aa/StandaloneWindows64/asset_000.bundle"))
+                .await
+                .unwrap();
+            assert!(bmeta.is_dir());
+            assert_eq!(
+                node.lookup(&ctx, p("aa/StandaloneWindows64/asset_000.bundle/desktop.ini"))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                VfsErrorKind::NotFound
+            );
+            assert_eq!(
+                list_calls.load(Ordering::Relaxed),
+                0,
+                "lookup of .bundle dir and missing desktop.ini must do ZERO ancestor or child list() calls"
+            );
+
+            // 3. Collapsed bundle members (`Movie/opening.usm/video.ivf`) still return NotFound!
+            assert_eq!(
+                node.lookup(&ctx, p("Movie/opening.usm/video.ivf"))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                VfsErrorKind::NotFound
+            );
+            assert_eq!(
+                node.open_read(&ctx, p("Movie/opening.usm/video.ivf"))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                VfsErrorKind::NotFound
+            );
+            assert!(node.lookup(&ctx, p("Movie/opening.mkv")).await.is_ok());
+        });
+    }
 }

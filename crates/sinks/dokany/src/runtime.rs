@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anymount_core::{
     BlobPlan, CancelToken, CancelledFuture, CaseSemantics, FsNode, MaybeAsync, Mutability,
-    MutableBlobHandle, VfsError, VfsErrorKind, VfsPath, VfsResult,
+    MutableBlobHandle, NodeMeta, VfsError, VfsErrorKind, VfsPath, VfsResult,
 };
 use futures_lite::future;
 use parking_lot::{Condvar, Mutex};
@@ -107,6 +107,9 @@ pub(crate) struct DokanFileContext {
     pub(crate) path: Mutex<VfsPath>,
     pub(crate) is_dir: bool,
     pub(crate) data: Mutex<OpenData>,
+    /// Snapshot of [`NodeMeta`] captured during `cb_zw_create_file` on read-only mounts,
+    /// eliminating a redundant second `FsNode::lookup` on immediate `cb_get_file_information`.
+    pub(crate) cached_meta: Option<NodeMeta>,
 }
 
 impl DokanFileContext {
@@ -115,7 +118,13 @@ impl DokanFileContext {
             path: Mutex::new(path),
             is_dir,
             data: Mutex::new(data),
+            cached_meta: None,
         }
+    }
+
+    pub(crate) fn with_cached_meta(mut self, meta: Option<NodeMeta>) -> Self {
+        self.cached_meta = meta;
+        self
     }
 
     pub(crate) fn current_path(&self) -> VfsPath {

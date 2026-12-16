@@ -166,11 +166,13 @@ fn attach_dir_handle(
     state: &DokanyRuntimeState,
     dokan_file_info: *mut DOKAN_FILE_INFO,
     path: VfsPath,
+    cached_meta: Option<NodeMeta>,
 ) -> DokanResult<()> {
+    let cached = if state.read_only { cached_meta } else { None };
     attach_handle(
         state,
         dokan_file_info,
-        DokanFileContext::new(path, true, OpenData::None),
+        DokanFileContext::new(path, true, OpenData::None).with_cached_meta(cached),
         true,
     )
 }
@@ -258,6 +260,11 @@ unsafe fn query_meta(
     if let Some(ctx) = unsafe { ctx_from_info(state, info) } {
         if let Some(handle) = ctx.write_handle_cloned() {
             return Ok(drive_vfs(handle.current_meta(io_ctx), &state.cancel)?);
+        }
+        if state.read_only
+            && let Some(ref meta) = ctx.cached_meta
+        {
+            return Ok(meta.clone());
         }
         let p = ctx.current_path();
         return Ok(drive_vfs(state.root.lookup(io_ctx, p.as_ref()), &state.cancel)?);
@@ -430,7 +437,7 @@ unsafe extern "system" fn cb_zw_create_file(
             if create_disposition == FILE_CREATE {
                 return Err(STATUS_OBJECT_NAME_COLLISION.into());
             }
-            attach_dir_handle(state, dokan_file_info, path)?;
+            attach_dir_handle(state, dokan_file_info, path, None)?;
             return Ok(existing_open_status(create_disposition));
         }
 
@@ -443,14 +450,14 @@ unsafe extern "system" fn cb_zw_create_file(
                     if !meta.is_dir() {
                         return Err(STATUS_NOT_A_DIRECTORY.into());
                     }
-                    attach_dir_handle(state, dokan_file_info, path)?;
+                    attach_dir_handle(state, dokan_file_info, path, Some(meta))?;
                     return Ok(STATUS_OBJECT_NAME_COLLISION);
                 }
                 return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
             }
             match drive_vfs(state.root.create_dir(&io_ctx, path.as_ref()), &state.cancel) {
                 Ok(_) => {
-                    attach_dir_handle(state, dokan_file_info, path)?;
+                    attach_dir_handle(state, dokan_file_info, path, None)?;
                     return Ok(STATUS_SUCCESS);
                 }
                 Err(e)
@@ -461,7 +468,7 @@ unsafe extern "system" fn cb_zw_create_file(
                     if !meta.is_dir() {
                         return Err(STATUS_NOT_A_DIRECTORY.into());
                     }
-                    attach_dir_handle(state, dokan_file_info, path)?;
+                    attach_dir_handle(state, dokan_file_info, path, None)?;
                     return Ok(STATUS_OBJECT_NAME_COLLISION);
                 }
                 Err(e) => return Err(e.into()),
@@ -494,7 +501,7 @@ unsafe extern "system" fn cb_zw_create_file(
                     &state.cancel,
                 )?;
             }
-            attach_dir_handle(state, dokan_file_info, path)?;
+            attach_dir_handle(state, dokan_file_info, path, existing)?;
             return Ok(existing_open_status(create_disposition));
         }
 
@@ -535,7 +542,7 @@ unsafe extern "system" fn cb_zw_create_file(
             )?;
         }
 
-        let data = if needs_mutable {
+        let (data, open_meta) = if needs_mutable {
             let disp = match create_disposition {
                 FILE_CREATE => CreateDisposition::CreateNew,
                 FILE_OPEN_IF => CreateDisposition::OpenOrCreate,
@@ -547,19 +554,24 @@ unsafe extern "system" fn cb_zw_create_file(
                 state.root.open_mutable(&io_ctx, path.as_ref(), disp, true),
                 &state.cancel,
             )?;
-            OpenData::Mutable(Arc::from(handle))
+            (OpenData::Mutable(Arc::from(handle)), None)
         } else if wants_read {
-            let (_, plan) = drive_vfs(state.root.open_read(&io_ctx, path.as_ref()), &state.cancel)?;
-            OpenData::Read(plan)
+            let (meta, plan) = drive_vfs(state.root.open_read(&io_ctx, path.as_ref()), &state.cancel)?;
+            (OpenData::Read(plan), Some(meta))
         } else {
             // Attribute-only / DELETE / MoveFile open: skip opening data handle!
-            OpenData::None
+            (OpenData::None, None)
         };
 
+        let cached_meta = if state.read_only {
+            open_meta.or(existing)
+        } else {
+            None
+        };
         attach_handle(
             state,
             dokan_file_info,
-            DokanFileContext::new(path, false, data),
+            DokanFileContext::new(path, false, data).with_cached_meta(cached_meta),
             false,
         )?;
         Ok(if already_existed {

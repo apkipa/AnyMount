@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use anymount_core::{
     BlobExecutor, BlobMeta, BlobPlan, Capabilities, CaseSemantics, FsNode, IoCtx, MaybeAsync,
-    MergePolicy, Mutability, NodeKey, NodeKind, NodeMeta, PathRule, PathRuleSet, VfsError,
-    VfsErrorKind, VfsPath, VfsPathRef, VfsResult, VolumeSpace,
+    MergePolicy, Mutability, NodeAttrs, NodeKey, NodeKind, NodeMeta, PathRule, PathRuleSet,
+    VfsError, VfsErrorKind, VfsPath, VfsPathRef, VfsResult, VolumeSpace, node_attrs_from_pairs,
 };
 use path_charset::{CharsetPolicy, CrossEntropyDetector};
 
@@ -23,11 +23,16 @@ use crate::tree::{ArchiveEntryMeta, DetectMode, DuplicateEntryPolicy};
 const MAGIC_PROBE_BYTES: usize = 32;
 const MAX_NESTED_DEPTH: usize = 16;
 
-type DerivedFormatSuffixes = (Arc<[Vec<String>]>, Arc<[Arc<str>]>);
+type DerivedFormatSuffixes = (
+    Arc<[Vec<String>]>,
+    Arc<[Arc<str>]>,
+    Arc<[Option<NodeAttrs>]>,
+);
 
 fn derive_format_suffixes(formats: &[Arc<dyn ArchiveFormat>]) -> DerivedFormatSuffixes {
     let mut default_sufs = Vec::with_capacity(formats.len());
     let mut union_sufs: Vec<Arc<str>> = Vec::new();
+    let mut projected_attrs = Vec::with_capacity(formats.len());
     for f in formats {
         let sufs = f.default_suffixes();
         for s in &sufs {
@@ -39,8 +44,13 @@ fn derive_format_suffixes(formats: &[Arc<dyn ArchiveFormat>]) -> DerivedFormatSu
             }
         }
         default_sufs.push(sufs);
+        projected_attrs.push(node_attrs_from_pairs([("archive.projected", f.id())]));
     }
-    (Arc::from(default_sufs), Arc::from(union_sufs))
+    (
+        Arc::from(default_sufs),
+        Arc::from(union_sufs),
+        Arc::from(projected_attrs),
+    )
 }
 
 /// Effective per-path archive unpacking policy resolved by [`PathRuleSet`].
@@ -50,6 +60,10 @@ pub struct UnpackPolicy {
     pub formats: Arc<[Arc<dyn ArchiveFormat>]>,
     /// Per-format default suffixes (parallel with `formats`) for suffix fallback dispatch.
     format_default_suffixes: Arc<[Vec<String>]>,
+    /// Pre-built `archive.projected = <format_id>` metadata attrs (parallel with `formats`, zero-alloc clone).
+    format_projected_attrs: Arc<[Option<NodeAttrs>]>,
+    /// Fallback `archive.projected = "*"` attrs when custom `suffixes` override matches without a specific format id.
+    generic_projected_attrs: Option<NodeAttrs>,
     /// Active candidate suffixes checked in `DetectMode::Suffix`.
     suffixes: Arc<[Arc<str>]>,
     pub match_case: bool,
@@ -81,7 +95,9 @@ impl fmt::Debug for UnpackPolicy {
 
 impl UnpackPolicy {
     fn new(formats: Vec<Arc<dyn ArchiveFormat>>, pool: &Arc<ArchivePool>) -> Self {
-        let (format_default_suffixes, suffixes) = derive_format_suffixes(&formats);
+        let (format_default_suffixes, suffixes, format_projected_attrs) =
+            derive_format_suffixes(&formats);
+        let generic_projected_attrs = node_attrs_from_pairs([("archive.projected", "*")]);
         let parse_opts = ArchiveParseOpts {
             duplicate_policy: DuplicateEntryPolicy::LastWins,
             encoding: CharsetPolicy::Auto,
@@ -99,6 +115,8 @@ impl UnpackPolicy {
             enabled: true,
             formats,
             format_default_suffixes,
+            format_projected_attrs,
+            generic_projected_attrs,
             suffixes,
             match_case: false,
             recursive: true,
@@ -121,6 +139,24 @@ impl UnpackPolicy {
         self.suffixes
             .iter()
             .any(|s| ends_with_suffix(name, s.as_ref(), self.match_case))
+    }
+
+    #[inline]
+    fn projected_attrs_for_name(&self, name: &str) -> Option<NodeAttrs> {
+        for (idx, sufs) in self.format_default_suffixes.iter().enumerate() {
+            if sufs.iter().any(|s| ends_with_suffix(name, s, self.match_case)) {
+                return self.format_projected_attrs[idx].clone();
+            }
+        }
+        self.generic_projected_attrs.clone()
+    }
+
+    #[inline]
+    fn projected_attrs_for_magic(&self, header: &[u8]) -> Option<NodeAttrs> {
+        if let Some(idx) = self.formats.iter().position(|f| f.matches_magic(header)) {
+            return self.format_projected_attrs[idx].clone();
+        }
+        None
     }
 
     #[inline]
@@ -209,9 +245,10 @@ impl MergePolicy for UnpackPolicy {
             self.enabled = enabled;
         }
         if let Some(ref fmts) = patch.formats {
-            let (default_sufs, union_sufs) = derive_format_suffixes(fmts);
+            let (default_sufs, union_sufs, projected_attrs) = derive_format_suffixes(fmts);
             self.formats = Arc::clone(fmts);
             self.format_default_suffixes = default_sufs;
+            self.format_projected_attrs = projected_attrs;
             if patch.suffixes.is_none() {
                 self.suffixes = union_sufs;
             }
@@ -436,11 +473,11 @@ impl UnpackNode {
         m
     }
 
-    fn project_archive_root_meta(&self, mut m: NodeMeta) -> NodeMeta {
+    fn project_archive_root_meta(&self, mut m: NodeMeta, projected_attrs: Option<NodeAttrs>) -> NodeMeta {
         if m.is_blob() {
             m.kind = NodeKind::Tree;
             m.readonly_attr = true;
-            m.attrs = None;
+            m.attrs = projected_attrs;
         }
         m.key = self.entry_key(m.key, VfsPathRef::ROOT);
         m
@@ -1068,22 +1105,25 @@ fn entry_meta_to_node_meta(
     node: &UnpackNode,
     resolved: &ResolvedArchive,
     rec: &ArchiveEntryMeta,
-    project_as_nested_tree: bool,
+    nested_projected_attrs: Option<Option<NodeAttrs>>,
 ) -> NodeMeta {
     let base_th = resolved
         .archive_meta
         .blob_fingerprint()
         .map(|f| f.transform_hash)
         .unwrap_or(0);
-    let kind = if project_as_nested_tree {
-        NodeKind::Tree
+    let (kind, attrs) = if let Some(proj_attrs) = nested_projected_attrs {
+        (NodeKind::Tree, proj_attrs)
     } else {
-        NodeKind::Blob(derive_entry_blob_meta(
-            base_th,
-            resolved.policy.content_tag,
-            resolved.toc.sibling_deps_tag(),
-            rec.size,
-        ))
+        (
+            NodeKind::Blob(derive_entry_blob_meta(
+                base_th,
+                resolved.policy.content_tag,
+                resolved.toc.sibling_deps_tag(),
+                rec.size,
+            )),
+            rec.attrs.clone(),
+        )
     };
     NodeMeta {
         key: derive_entry_key(resolved.archive_meta.key, node.scope_tag, rec.path.as_ref()),
@@ -1091,11 +1131,7 @@ fn entry_meta_to_node_meta(
         kind,
         timestamps: rec.timestamps,
         readonly_attr: true,
-        attrs: if project_as_nested_tree {
-            None
-        } else {
-            rec.attrs.clone()
-        },
+        attrs,
     }
 }
 
@@ -1139,7 +1175,12 @@ impl FsNode for UnpackNode {
                 return self
                     .upstream
                     .lookup(ctx, archive_path.as_ref())
-                    .map(move |res| res.map(|m| this.project_archive_root_meta(m)));
+                    .map(move |res| {
+                        res.map(|m| {
+                            let attrs = policy.projected_attrs_for_name(&m.canonical_name);
+                            this.project_archive_root_meta(m, attrs)
+                        })
+                    });
             }
             let ctx = ctx.clone();
             return MaybeAsync::pending(async move {
@@ -1160,7 +1201,8 @@ impl FsNode for UnpackNode {
             };
             if inner_path.is_root() {
                 let m = this.upstream.lookup(&ctx, archive_path.as_ref()).await?;
-                return Ok(this.project_archive_root_meta(m));
+                let attrs = policy.projected_attrs_for_name(&m.canonical_name);
+                return Ok(this.project_archive_root_meta(m, attrs));
             }
             let resolved =
                 resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, true).await?;
@@ -1190,19 +1232,22 @@ impl FsNode for UnpackNode {
                     res.map(|mut v| {
                         for m in &mut v {
                             if m.is_blob() {
-                                let should_project = if let Some(ref parent) = parent_owned {
-                                    parent.join_segment(&m.canonical_name).ok().is_some_and(|cp| {
+                                let proj_attrs = if let Some(ref parent) = parent_owned {
+                                    parent.join_segment(&m.canonical_name).ok().and_then(|cp| {
                                         let r = this.rules.resolve(cp.as_ref());
                                         let p = r.as_ref();
-                                        p.enabled && p.matches_suffix(&m.canonical_name)
+                                        (p.enabled && p.matches_suffix(&m.canonical_name))
+                                            .then(|| p.projected_attrs_for_name(&m.canonical_name))
                                     })
                                 } else {
                                     let p = this.rules.base();
-                                    p.enabled && p.matches_suffix(&m.canonical_name)
+                                    (p.enabled && p.matches_suffix(&m.canonical_name))
+                                        .then(|| p.projected_attrs_for_name(&m.canonical_name))
                                 };
-                                if should_project {
+                                if let Some(attrs) = proj_attrs {
                                     m.kind = NodeKind::Tree;
                                     m.readonly_attr = true;
+                                    m.attrs = attrs;
                                 }
                             }
                             m.key = m.key.derive(this.scope_tag);
@@ -1234,23 +1279,26 @@ impl FsNode for UnpackNode {
                         let r = this.rules.resolve(child_path.as_ref());
                         let p = r.as_ref();
                         if p.enabled {
-                            let should_project = match p.detect_mode {
-                                DetectMode::Suffix => p.matches_suffix(&m.canonical_name),
+                            let proj_attrs = match p.detect_mode {
+                                DetectMode::Suffix => p
+                                    .matches_suffix(&m.canonical_name)
+                                    .then(|| p.projected_attrs_for_name(&m.canonical_name)),
                                 DetectMode::Magic => {
                                     if let Ok((_, plan)) =
                                         this.upstream.open_read(&ctx, child_path.as_ref()).await
                                         && let Ok(hdr) =
                                             probe_header(&plan, &ctx, m.blob_size()).await
                                     {
-                                        p.matches_any_magic(&hdr)
+                                        p.projected_attrs_for_magic(&hdr).map(Some)
                                     } else {
-                                        false
+                                        None
                                     }
                                 }
                             };
-                            if should_project {
+                            if let Some(attrs) = proj_attrs {
                                 m.kind = NodeKind::Tree;
                                 m.readonly_attr = true;
+                                m.attrs = attrs;
                             }
                         }
                     }
@@ -1322,33 +1370,33 @@ impl FsNode for UnpackNode {
     }
 }
 
-async fn is_nested_entry_archive(
+async fn nested_entry_projected_attrs(
     node: &UnpackNode,
     ctx: &IoCtx,
     resolved: &ResolvedArchive,
     rec: &ArchiveEntryMeta,
-) -> bool {
+) -> Option<Option<NodeAttrs>> {
     if !resolved.policy.recursive && !node.has_recursive_override {
-        return false;
+        return None;
     }
     let Ok(entry_virtual) = join_vfs_paths(&resolved.archive_virtual_path, rec.path.as_ref())
     else {
-        return false;
+        return None;
     };
     let r = node.rules.resolve(entry_virtual.as_ref());
     let policy = r.as_ref();
     if !policy.enabled || !policy.allows_nested_unpack(resolved.policy.recursive) {
-        return false;
+        return None;
     }
     match policy.detect_mode {
-        DetectMode::Suffix => rec
-            .path
-            .as_ref()
-            .file_name()
-            .is_some_and(|n| policy.matches_suffix(n)),
+        DetectMode::Suffix => rec.path.as_ref().file_name().and_then(|n| {
+            policy
+                .matches_suffix(n)
+                .then(|| policy.projected_attrs_for_name(n))
+        }),
         DetectMode::Magic => {
             if rec.size == 0 {
-                return false;
+                return None;
             }
             let Ok(entry_plan) = Arc::clone(&resolved.toc)
                 .open_entry_with_siblings(
@@ -1360,11 +1408,13 @@ async fn is_nested_entry_archive(
                 )
                 .await
             else {
-                return false;
+                return None;
             };
             probe_header(&entry_plan, ctx, Some(rec.size))
                 .await
-                .is_ok_and(|hdr| policy.matches_any_magic(&hdr))
+                .ok()
+                .and_then(|hdr| policy.projected_attrs_for_magic(&hdr))
+                .map(Some)
         }
     }
 }
@@ -1378,8 +1428,8 @@ async fn lookup_inside_resolved(
     let ci = node.is_case_insensitive();
     let tree = resolved.toc.tree();
     if let Some(rec) = tree.get_entry(inner, ci) {
-        let as_tree = is_nested_entry_archive(node, ctx, resolved, rec).await;
-        return Ok(entry_meta_to_node_meta(node, resolved, rec, as_tree));
+        let proj = nested_entry_projected_attrs(node, ctx, resolved, rec).await;
+        return Ok(entry_meta_to_node_meta(node, resolved, rec, proj));
     }
     if let Some((canonical_dir, _)) = tree.get_dir(inner, ci) {
         let name: Arc<str> = Arc::from(canonical_dir.as_ref().file_name().unwrap_or(""));
@@ -1422,8 +1472,8 @@ async fn list_inside_resolved(
             out.push(dir_node_meta(node, resolved, child_p.as_ref(), Arc::clone(name)));
         } else {
             let rec = &tree.entries[&child_p];
-            let as_tree = is_nested_entry_archive(node, ctx, resolved, rec).await;
-            out.push(entry_meta_to_node_meta(node, resolved, rec, as_tree));
+            let proj = nested_entry_projected_attrs(node, ctx, resolved, rec).await;
+            out.push(entry_meta_to_node_meta(node, resolved, rec, proj));
         }
     }
     Ok(out)
@@ -1454,14 +1504,17 @@ async fn open_inside_resolved(
             "entry not found in archive: {inner}"
         )));
     };
-    if is_nested_entry_archive(node, ctx, resolved, rec).await {
+    if nested_entry_projected_attrs(node, ctx, resolved, rec)
+        .await
+        .is_some()
+    {
         return Err(VfsError::new(
             VfsErrorKind::IsADirectory,
             "nested archive is projected as a directory",
         ));
     }
 
-    let meta = entry_meta_to_node_meta(node, resolved, rec, false);
+    let meta = entry_meta_to_node_meta(node, resolved, rec, None);
     let plan = Arc::clone(&resolved.toc)
         .open_entry_with_siblings(
             rec,
