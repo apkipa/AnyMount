@@ -18,8 +18,8 @@ use std::sync::{Arc, OnceLock};
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveToc, ArchiveTree,
-    ArchiveTreeBuilder, BlobPlanReadSeek, SiblingDep, SiblingResolver, open_sibling_blocking,
-    validate_sibling_name,
+    ArchiveTreeBuilder, BlobPlanReadSeek, DecodedEntryCache, DecodedEntryKey, FormatOptionChoice,
+    FormatOptionSpec, SiblingDep, SiblingResolver, open_sibling_blocking, validate_sibling_name,
 };
 use anymount_core::{
     BlobFingerprint, BlobPlan, Bytes, IoCtx, LogicalRange, MaybeAsync, NodeKey, VfsError,
@@ -32,6 +32,8 @@ use rabex::tpk::TpkTypeTreeBlob;
 use rabex::typetree::typetree_cache::sync::TypeTreeCache;
 use rabex::typetree::{TypeTreeNode, TypetreeNodeKind};
 use serde::Deserialize;
+
+use crate::texture::{UnityTextureBmpSpec, open_texture_as_bmp};
 
 const DOMAIN_UNITY_ASSETS: u64 = 0x554E_4954_5941_5353; // "UNITYASS"
 const DOMAIN_UNITY_SIBLINGS: u64 = 0x554E_4954_5953_4942; // "UNITYSIB"
@@ -55,11 +57,13 @@ enum UnityAssetEntry {
     ArchiveSlice {
         offset: u64,
         size: u64,
+        texture_bmp: Option<UnityTextureBmpSpec>,
     },
     SiblingSlice {
         sibling_name: Arc<str>,
         offset: u64,
         size: u64,
+        texture_bmp: Option<UnityTextureBmpSpec>,
     },
 }
 
@@ -69,6 +73,9 @@ struct UnityAssetsToc {
     inline_bytes_total: usize,
     sibling_deps: Arc<[SiblingDep]>,
     sibling_deps_tag: u64,
+    fingerprint: BlobFingerprint,
+    memory_limit_bytes: u64,
+    decode_pool: Arc<DecodedEntryCache>,
 }
 
 impl fmt::Debug for UnityAssetsToc {
@@ -120,18 +127,41 @@ impl ArchiveToc for UnityAssetsToc {
             UnityAssetEntry::InlineBytes(bytes) => {
                 MaybeAsync::ready(Ok(BlobPlan::from_memory(bytes.clone())))
             }
-            UnityAssetEntry::ArchiveSlice { offset, size } => {
+            UnityAssetEntry::ArchiveSlice {
+                offset,
+                size,
+                texture_bmp,
+            } => {
                 if offset.saturating_add(*size) > archive_size {
                     return MaybeAsync::ready(Err(VfsError::corrupt_archive(
                         "unity_assets slice exceeds serialized file size",
                     )));
                 }
-                MaybeAsync::ready(archive_plan.subrange(LogicalRange::exact(*offset, *size)))
+                let raw_plan = match archive_plan.subrange(LogicalRange::exact(*offset, *size)) {
+                    Ok(p) => p,
+                    Err(e) => return MaybeAsync::ready(Err(e)),
+                };
+                match texture_bmp {
+                    Some(spec) => open_texture_as_bmp(
+                        raw_plan,
+                        *size,
+                        *spec,
+                        DecodedEntryKey {
+                            fingerprint: self.fingerprint,
+                            entry_index: entry.entry_id,
+                        },
+                        Arc::clone(&self.decode_pool),
+                        self.memory_limit_bytes,
+                        ctx,
+                    ),
+                    None => MaybeAsync::ready(Ok(raw_plan)),
+                }
             }
             UnityAssetEntry::SiblingSlice {
                 sibling_name,
                 offset,
                 size,
+                texture_bmp,
             } => {
                 let Some(resolver) = siblings else {
                     return MaybeAsync::ready(Err(VfsError::not_found(format!(
@@ -141,6 +171,13 @@ impl ArchiveToc for UnityAssetsToc {
                 let sib_name = Arc::clone(sibling_name);
                 let off = *offset;
                 let sz = *size;
+                let bmp_spec = *texture_bmp;
+                let cache_key = DecodedEntryKey {
+                    fingerprint: self.fingerprint,
+                    entry_index: entry.entry_id,
+                };
+                let decode_pool = Arc::clone(&self.decode_pool);
+                let memory_limit_bytes = self.memory_limit_bytes;
                 let ctx_c = ctx.clone();
                 MaybeAsync::pending(async move {
                     let sib = resolver.open_sibling(&sib_name, &ctx_c).await?.ok_or_else(|| {
@@ -154,7 +191,22 @@ impl ArchiveToc for UnityAssetsToc {
                             sib.size
                         )));
                     }
-                    sib.plan.subrange(LogicalRange::exact(off, sz))
+                    let raw_plan = sib.plan.subrange(LogicalRange::exact(off, sz))?;
+                    match bmp_spec {
+                        Some(spec) => {
+                            open_texture_as_bmp(
+                                raw_plan,
+                                sz,
+                                spec,
+                                cache_key,
+                                decode_pool,
+                                memory_limit_bytes,
+                                &ctx_c,
+                            )
+                            .await
+                        }
+                        None => Ok(raw_plan),
+                    }
                 })
             }
         }
@@ -669,6 +721,42 @@ fn read_asset_bundle_container<R: Read + Seek>(
     map
 }
 
+fn extract_platform_blob_bytes(meta: &serde_json::Map<String, serde_json::Value>) -> Option<Vec<u8>> {
+    let val = meta.get("m_PlatformBlob")?;
+    let arr = match val {
+        serde_json::Value::Array(a) => a,
+        serde_json::Value::Object(map) => map.get("_preview")?.as_array()?,
+        _ => return None,
+    };
+    if arr.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(item.as_u64()? as u8);
+    }
+    Some(out)
+}
+
+fn try_build_texture_bmp_spec(
+    meta: &serde_json::Map<String, serde_json::Value>,
+    raw_blob_len: u64,
+    target_platform: i32,
+) -> Option<UnityTextureBmpSpec> {
+    let width = meta.get("m_Width")?.as_i64().and_then(|v| u32::try_from(v).ok())?;
+    let height = meta.get("m_Height")?.as_i64().and_then(|v| u32::try_from(v).ok())?;
+    let fmt_id = meta.get("m_TextureFormat")?.as_i64().and_then(|v| i32::try_from(v).ok())?;
+    let pblob = extract_platform_blob_bytes(meta);
+    UnityTextureBmpSpec::try_new(
+        width,
+        height,
+        fmt_id,
+        raw_blob_len,
+        target_platform,
+        pblob.as_deref(),
+    )
+}
+
 fn is_rich_media_class(cid: ClassId) -> bool {
     matches!(
         cid,
@@ -753,6 +841,26 @@ impl<'a> SiblingProbeMemo<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextureOutputMode {
+    Bmp,
+    Raw,
+}
+
+impl TextureOutputMode {
+    fn from_opts(opts: &ArchiveParseOpts) -> Self {
+        match opts
+            .format_options
+            .get("unity_assets", "texture")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("raw") => Self::Raw,
+            _ => Self::Bmp,
+        }
+    }
+}
+
 impl ArchiveFormat for UnityAssetsFormat {
     fn id(&self) -> &str {
         "unity_assets"
@@ -774,10 +882,49 @@ impl ArchiveFormat for UnityAssetsFormat {
         looks_like_serialized_file(header)
     }
 
+    fn format_option_specs(&self) -> Vec<FormatOptionSpec> {
+        vec![FormatOptionSpec {
+            key: "texture".to_string(),
+            label: "Texture2D output".to_string(),
+            description: "Decode supported Texture2D assets lazily to .bmp (8/24/32-bit) or expose original GPU .raw bytes.".to_string(),
+            default: "bmp".to_string(),
+            choices: vec![
+                FormatOptionChoice::new("bmp", "BMP (lazy decoded)"),
+                FormatOptionChoice::new("raw", "Raw GPU bytes (.raw)"),
+            ],
+        }]
+    }
+
+    fn validate_format_options(&self, opts: &BTreeMap<String, String>) -> Result<(), String> {
+        for (k, v) in opts {
+            match k.as_str() {
+                "texture" => {
+                    let norm = v.trim().to_ascii_lowercase();
+                    if norm != "bmp" && norm != "raw" {
+                        return Err(format!(
+                            "invalid unity_assets.texture '{v}' (expected 'bmp' or 'raw')"
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown unity_assets format option '{other}' (expected 'texture')"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn options_tag(&self, opts: &ArchiveParseOpts) -> u64 {
+        let tex_tag = match TextureOutputMode::from_opts(opts) {
+            TextureOutputMode::Bmp => 1u64,
+            TextureOutputMode::Raw => 2u64,
+        };
         NodeKey::ROOT_SEED
             .derive(DOMAIN_UNITY_ASSETS)
             .derive(opts.duplicate_policy.as_u64())
+            .derive(tex_tag)
             .as_u64()
     }
 
@@ -791,6 +938,9 @@ impl ArchiveFormat for UnityAssetsFormat {
             return MaybeAsync::ready(Err(e));
         }
         let dup_policy = opts.duplicate_policy;
+        let texture_mode = TextureOutputMode::from_opts(opts);
+        let memory_limit_bytes = opts.memory_limit_bytes;
+        let decode_pool = Arc::clone(&opts.decode_pool);
         let ctx_c = ctx.clone();
 
         MaybeAsync::pending(async move {
@@ -880,6 +1030,7 @@ impl ArchiveFormat for UnityAssetsFormat {
                             entries.push(UnityAssetEntry::ArchiveSlice {
                                 offset: script_off,
                                 size: script_len,
+                                texture_bmp: None,
                             });
                         }
                         continue;
@@ -896,37 +1047,67 @@ impl ArchiveFormat for UnityAssetsFormat {
                             .map(|s| sanitize_segment(s, &fallback_stem))
                             .unwrap_or(fallback_stem);
 
-                        // Expose raw binary stream (sibling `.resS`/`.resource` or inline blob)
+                        // Expose Texture2D as lazy `.bmp` when supported, else zero-copy raw slice
                         if let Some(sref) = &inspected.stream_ref {
                             if let Some(sib_base) = extract_sibling_basename(&sref.path)
                                 && let Some((_, sib_size)) = sib_memo.probe(sib_base)?
                                 && sref.offset.saturating_add(sref.size) <= sib_size
                             {
-                                let ext = raw_ext_for_class(obj.m_ClassID);
+                                let bmp_spec = if texture_mode == TextureOutputMode::Bmp
+                                    && obj.m_ClassID == ClassId::Texture2D
+                                {
+                                    try_build_texture_bmp_spec(
+                                        &inspected.meta,
+                                        sref.size,
+                                        file.m_TargetPlatform.unwrap_or(0),
+                                    )
+                                } else {
+                                    None
+                                };
+                                let (ext, out_size) = match &bmp_spec {
+                                    Some(spec) => (".bmp", spec.bmp_file_size()),
+                                    None => (raw_ext_for_class(obj.m_ClassID), sref.size),
+                                };
                                 let vpath = alloc_unique(&class_name, &stem, ext, obj.m_PathID);
                                 let eid = entries.len();
                                 if builder
-                                    .insert_file(&vpath, eid, sref.size, input.timestamps)?
+                                    .insert_file(&vpath, eid, out_size, input.timestamps)?
                                     .is_some()
                                 {
                                     entries.push(UnityAssetEntry::SiblingSlice {
                                         sibling_name: Arc::from(sib_base),
                                         offset: sref.offset,
                                         size: sref.size,
+                                        texture_bmp: bmp_spec,
                                     });
                                 }
                             }
                         } else if let Some((blob_off, blob_len)) = inspected.inline_blob {
-                            let ext = raw_ext_for_class(obj.m_ClassID);
+                            let bmp_spec = if texture_mode == TextureOutputMode::Bmp
+                                && obj.m_ClassID == ClassId::Texture2D
+                            {
+                                try_build_texture_bmp_spec(
+                                    &inspected.meta,
+                                    blob_len,
+                                    file.m_TargetPlatform.unwrap_or(0),
+                                )
+                            } else {
+                                None
+                            };
+                            let (ext, out_size) = match &bmp_spec {
+                                Some(spec) => (".bmp", spec.bmp_file_size()),
+                                None => (raw_ext_for_class(obj.m_ClassID), blob_len),
+                            };
                             let vpath = alloc_unique(&class_name, &stem, ext, obj.m_PathID);
                             let eid = entries.len();
                             if builder
-                                .insert_file(&vpath, eid, blob_len, input.timestamps)?
+                                .insert_file(&vpath, eid, out_size, input.timestamps)?
                                 .is_some()
                             {
                                 entries.push(UnityAssetEntry::ArchiveSlice {
                                     offset: blob_off,
                                     size: blob_len,
+                                    texture_bmp: bmp_spec,
                                 });
                             }
                         }
@@ -978,6 +1159,7 @@ impl ArchiveFormat for UnityAssetsFormat {
                         entries.push(UnityAssetEntry::ArchiveSlice {
                             offset: obj_off,
                             size: obj_sz,
+                            texture_bmp: None,
                         });
                     }
                 }
@@ -1029,6 +1211,9 @@ impl ArchiveFormat for UnityAssetsFormat {
                     inline_bytes_total,
                     sibling_deps,
                     sibling_deps_tag,
+                    fingerprint: input.fingerprint,
+                    memory_limit_bytes,
+                    decode_pool,
                 }) as Arc<dyn ArchiveToc>)
             })
             .await

@@ -17,8 +17,119 @@ use crate::cache::{
 use crate::tree::{ArchiveEntryMeta, ArchiveTree, DuplicateEntryPolicy};
 
 const DOMAIN_PASSWORD_LIST: u64 = 0x5041_5353_504F_4F4C; // "PASSPOOL"
+const DOMAIN_FORMAT_OPTIONS: u64 = 0x464D_544F_5054_5331; // "FMTOPTS1"
 const MAX_PASSWORD_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PASSWORD_CANDIDATES: usize = 10_000;
+
+/// One enumerated choice for a format-specific option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatOptionChoice {
+    pub value: String,
+    pub label: String,
+}
+
+impl FormatOptionChoice {
+    pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// Self-describing schema entry for a format-specific option exposed by an [`ArchiveFormat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatOptionSpec {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub default: String,
+    pub choices: Vec<FormatOptionChoice>,
+}
+
+/// Format-namespaced key/value option table (`format_id -> { key -> value }`).
+///
+/// Keeps `anymount-archive` format-agnostic while letting individual [`ArchiveFormat`] drivers
+/// accept typed per-format options at node or `[[rules]]` scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FormatOptionMap {
+    inner: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl FormatOptionMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_map(raw: BTreeMap<String, BTreeMap<String, String>>) -> Self {
+        let mut inner = BTreeMap::new();
+        for (fmt_id, kv) in raw {
+            if !kv.is_empty() {
+                inner.insert(fmt_id.to_ascii_lowercase(), kv);
+            }
+        }
+        Self { inner }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn insert(
+        &mut self,
+        format_id: impl Into<String>,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) {
+        self.inner
+            .entry(format_id.into().to_ascii_lowercase())
+            .or_default()
+            .insert(key.into(), value.into());
+    }
+
+    pub fn get(&self, format_id: &str, key: &str) -> Option<&str> {
+        self.inner
+            .get(&format_id.to_ascii_lowercase())
+            .and_then(|m| m.get(key))
+            .map(String::as_str)
+    }
+
+    pub fn for_format(&self, format_id: &str) -> Option<&BTreeMap<String, String>> {
+        self.inner.get(&format_id.to_ascii_lowercase())
+    }
+
+    /// Merges per-format option overrides from `patch` key-by-key on top of `self`.
+    pub fn merge_from(&mut self, patch: &Self) {
+        for (fmt_id, kv) in &patch.inner {
+            let entry = self.inner.entry(fmt_id.clone()).or_default();
+            for (k, v) in kv {
+                entry.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    /// Stable 64-bit hash of options configured for `format_id` (`0` when none are set).
+    pub fn hash_for_format(&self, format_id: &str) -> u64 {
+        let Some(kv) = self.for_format(format_id) else {
+            return 0;
+        };
+        if kv.is_empty() {
+            return 0;
+        }
+        let mut key = NodeKey::ROOT_SEED
+            .derive(DOMAIN_FORMAT_OPTIONS)
+            .derive_bytes(format_id.to_ascii_lowercase().as_bytes());
+        for (k, v) in kv {
+            key = key
+                .derive(k.len() as u64)
+                .derive_bytes(k.as_bytes())
+                .derive(v.len() as u64)
+                .derive_bytes(v.as_bytes());
+        }
+        key.as_u64()
+    }
+}
 
 /// Ordered, deduplicated password candidate list with a stable domain-separated hash.
 ///
@@ -351,6 +462,7 @@ pub struct ArchiveParseOpts {
     pub memory_limit_bytes: u64,
     pub solid_order_grace: Duration,
     pub decode_pool: Arc<DecodedEntryCache>,
+    pub format_options: Arc<FormatOptionMap>,
 }
 
 impl ArchiveParseOpts {
@@ -369,6 +481,7 @@ impl fmt::Debug for ArchiveParseOpts {
             .field("passwords_count", &self.passwords.len())
             .field("memory_limit_bytes", &self.memory_limit_bytes)
             .field("solid_order_grace", &self.solid_order_grace)
+            .field("format_options", &self.format_options)
             .finish()
     }
 }
@@ -468,6 +581,22 @@ pub trait ArchiveFormat: Send + Sync + fmt::Debug {
     /// archive metadata (e.g. SFX ZIP located via EOF EOCD).
     fn can_have_preamble(&self) -> bool {
         false
+    }
+
+    /// Optional format-specific option descriptors surfaced in schema/WebUI.
+    fn format_option_specs(&self) -> Vec<FormatOptionSpec> {
+        Vec::new()
+    }
+
+    /// Validates format-specific key/value options under `format_options.<id>`.
+    fn validate_format_options(&self, opts: &BTreeMap<String, String>) -> Result<(), String> {
+        if let Some(first_key) = opts.keys().next() {
+            return Err(format!(
+                "format '{}' does not accept format_options (unexpected key '{first_key}')",
+                self.id()
+            ));
+        }
+        Ok(())
     }
 
     /// Stable 64-bit tag mixing format ID + format-relevant options so cache keys & downstream

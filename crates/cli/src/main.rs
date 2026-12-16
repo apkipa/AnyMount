@@ -1180,6 +1180,40 @@ fn print_schema_overview(factories: &GraphRegistry) {
 fn print_kind_schema(factories: &GraphRegistry, kind: &str) -> Result<(), String> {
     if let Some(node) = factories.node_descriptor(kind) {
         print_node_descriptor(&node);
+        if kind == "unpack" {
+            let formats_with_opts: Vec<_> = factories
+                .archive_formats()
+                .iter()
+                .filter(|f| !f.params.is_empty())
+                .collect();
+            if !formats_with_opts.is_empty() {
+                println!("\n=== Format Options ([nodes.<id>.format_options.<format>]) ===");
+                for f in formats_with_opts {
+                    println!("  format_options.{}", f.id);
+                    for p in &f.params {
+                        let choices = p
+                            .options
+                            .iter()
+                            .map(|o| o.value.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        let def = p
+                            .default
+                            .as_ref()
+                            .map(|v| format!("{v}"))
+                            .unwrap_or_else(|| "optional".to_string());
+                        println!(
+                            "    {:<16} {:<10} default={:<8} [{}] — {}",
+                            p.key,
+                            format!("{:?}", p.kind).to_lowercase(),
+                            def,
+                            choices,
+                            p.description.as_deref().unwrap_or("")
+                        );
+                    }
+                }
+            }
+        }
         #[cfg(feature = "script")]
         if kind == "unpack_script" {
             println!("\n=== Rhai Script API Quick Reference ===");

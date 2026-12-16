@@ -363,6 +363,8 @@ pub struct ArchiveFormatInfo {
     pub default_suffixes: Vec<String>,
     #[serde(default = "default_true")]
     pub default_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ParamDescriptor>,
 }
 
 /// Complete schema snapshot of a [`crate::GraphRegistry`].

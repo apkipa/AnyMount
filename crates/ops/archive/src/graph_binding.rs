@@ -1,5 +1,6 @@
 //! `anymount-graph` factory registration for the fused `"unpack"` operator.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,8 +17,8 @@ use serde::Deserialize;
 use crate::{
     ArchiveFormat, ArchivePool, ArchiveRegistry, DEFAULT_DECODE_BUDGET,
     DEFAULT_DECODE_MEMORY_LIMIT, DEFAULT_SOLID_ORDER_GRACE_MS, DEFAULT_TOC_BUDGET, DetectMode,
-    DuplicateEntryPolicy, MAX_SOLID_ORDER_GRACE_MS, PasswordList, UnpackNode, UnpackPolicyPatch,
-    load_password_file, resolve_password_file_path,
+    DuplicateEntryPolicy, FormatOptionMap, MAX_SOLID_ORDER_GRACE_MS, PasswordList, UnpackNode,
+    UnpackPolicyPatch, load_password_file, resolve_password_file_path,
 };
 
 impl NodeMetrics for ArchivePool {
@@ -96,6 +97,26 @@ fn default_solid_order_grace_ms() -> u64 {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum FormatOptionScalar {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+}
+
+impl FormatOptionScalar {
+    fn into_string(self) -> String {
+        match self {
+            Self::Str(s) => s,
+            Self::Bool(b) => b.to_string(),
+            Self::Int(n) => n.to_string(),
+        }
+    }
+}
+
+type RawFormatOptionsTable = BTreeMap<String, BTreeMap<String, FormatOptionScalar>>;
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnpackRuleParams {
     #[serde(default, rename = "match")]
@@ -126,6 +147,8 @@ struct UnpackRuleParams {
     passwords: Option<Vec<String>>,
     #[serde(default)]
     password_file: Option<String>,
+    #[serde(default)]
+    format_options: RawFormatOptionsTable,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +186,8 @@ struct UnpackParams {
     #[serde(default = "default_solid_order_grace_ms")]
     solid_order_grace_ms: u64,
     #[serde(default)]
+    format_options: RawFormatOptionsTable,
+    #[serde(default)]
     rules: Vec<UnpackRuleParams>,
 }
 
@@ -171,10 +196,43 @@ struct ParsedUnpack {
     formats: Vec<Arc<dyn ArchiveFormat>>,
     encoding: CharsetPolicy,
     passwords: PasswordList,
+    format_options: FormatOptionMap,
     rules: Vec<PathRule<UnpackPolicyPatch>>,
     toc_budget: usize,
     decode_budget: usize,
     memory_limit_bytes: u64,
+}
+
+fn parse_and_validate_format_options(
+    node_id: &str,
+    archives: &ArchiveRegistry,
+    raw: RawFormatOptionsTable,
+    field_prefix: &str,
+) -> Result<FormatOptionMap, GraphError> {
+    let mut normalized = BTreeMap::new();
+    for (fmt_id, kv) in raw {
+        if kv.is_empty() {
+            continue;
+        }
+        let Some(driver) = archives.get(&fmt_id) else {
+            return Err(GraphError::invalid_param(
+                node_id,
+                format!(
+                    "{field_prefix}.{fmt_id}: unknown or disabled archive format '{fmt_id}' (registered: {})",
+                    archives.format_ids().join(", ")
+                ),
+            ));
+        };
+        let str_kv: BTreeMap<String, String> = kv
+            .into_iter()
+            .map(|(k, v)| (k, v.into_string()))
+            .collect();
+        driver.validate_format_options(&str_kv).map_err(|e| {
+            GraphError::invalid_param(node_id, format!("{field_prefix}.{fmt_id}: {e}"))
+        })?;
+        normalized.insert(driver.id().to_string(), str_kv);
+    }
+    Ok(FormatOptionMap::from_map(normalized))
 }
 
 fn parse_opt_size(id: &str, raw: Option<&str>, default: u64) -> Result<u64, GraphError> {
@@ -253,11 +311,27 @@ pub fn register_with_home(
     let mut format_infos: Vec<ArchiveFormatInfo> = archives
         .all_formats()
         .into_iter()
-        .map(|f| ArchiveFormatInfo {
-            id: f.id().to_string(),
-            display_name: Some(f.display_name().to_string()),
-            default_suffixes: f.default_suffixes(),
-            default_enabled: f.default_enabled(),
+        .map(|f| {
+            let params = f
+                .format_option_specs()
+                .into_iter()
+                .map(|spec| {
+                    let choices = spec
+                        .choices
+                        .into_iter()
+                        .map(|c| ParamOption::new(c.value, c.label))
+                        .collect();
+                    ParamDescriptor::enum_param(spec.key, spec.label, spec.default, choices)
+                        .description(spec.description)
+                })
+                .collect();
+            ArchiveFormatInfo {
+                id: f.id().to_string(),
+                display_name: Some(f.display_name().to_string()),
+                default_suffixes: f.default_suffixes(),
+                default_enabled: f.default_enabled(),
+                params,
+            }
         })
         .collect();
     // Show built-in default formats (zip/7z/rar) first, then opt-in script presets alphabetically.
@@ -348,6 +422,14 @@ pub fn register_with_home(
                     ));
                 }
 
+                let raw_format_options = std::mem::take(&mut p.format_options);
+                let format_options = parse_and_validate_format_options(
+                    id,
+                    &archives,
+                    raw_format_options,
+                    "format_options",
+                )?;
+
                 let raw_rules = std::mem::take(&mut p.rules);
                 let mut rules = Vec::with_capacity(raw_rules.len());
                 for (idx, r) in raw_rules.into_iter().enumerate() {
@@ -406,6 +488,17 @@ pub fn register_with_home(
                         None
                     };
 
+                    let r_format_options = if r.format_options.is_empty() {
+                        None
+                    } else {
+                        Some(parse_and_validate_format_options(
+                            id,
+                            &archives,
+                            r.format_options,
+                            &format!("rules[{idx}].format_options"),
+                        )?)
+                    };
+
                     rules.push(PathRule {
                         matcher,
                         patch: UnpackPolicyPatch {
@@ -418,6 +511,7 @@ pub fn register_with_home(
                             duplicate_policy: r.duplicate_entry,
                             encoding: r_encoding,
                             passwords: r_passwords,
+                            format_options: r_format_options,
                         },
                     });
                 }
@@ -430,6 +524,7 @@ pub fn register_with_home(
                         formats,
                         encoding,
                         passwords,
+                        format_options,
                         rules,
                         toc_budget,
                         decode_budget,
@@ -457,6 +552,9 @@ pub fn register_with_home(
                 .with_passwords(parsed.passwords)
                 .with_memory_limit_bytes(parsed.memory_limit_bytes)
                 .with_solid_order_grace(Duration::from_millis(p.solid_order_grace_ms));
+                if !parsed.format_options.is_empty() {
+                    node = node.with_format_options(parsed.format_options);
+                }
                 if let Some(sufs) = p.suffixes {
                     node = node.with_suffixes(sufs);
                 }

@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use anymount_archive::{ArchiveFormat, ArchivePool, DetectMode, UnpackNode};
-use anymount_core::{BlobExecutor, FsNode, IoCtx, VfsPathRef};
+use anymount_archive::{
+    ArchiveFormat, ArchivePool, DetectMode, FormatOptionMap, UnpackNode, UnpackPolicyPatch,
+};
+use anymount_core::{BlobExecutor, FsNode, IoCtx, PathMatcherSpec, PathRule, VfsPathRef};
 use anymount_op_unity::{UnityAssetsFormat, UnityFsFormat};
 use anymount_source_memfs::MemFs;
 use rabex::files::bundlefile::{BundleFileBuilder, CompressionType};
@@ -329,5 +332,241 @@ fn unity_nested_unityfs_and_stripped_serialized_file_with_companion_ress() {
                 &resource_blob[audio_off as usize..(audio_off + audio_len) as usize]
             );
         }
+    });
+}
+
+#[derive(Serialize)]
+#[allow(non_snake_case)]
+struct UnityGlTextureSettings {
+    m_FilterMode: i32,
+    m_Aniso: i32,
+    m_MipBias: f32,
+    m_WrapU: i32,
+    m_WrapV: i32,
+    m_WrapW: i32,
+}
+
+#[derive(Serialize)]
+#[allow(non_snake_case)]
+struct UnityStreamingInfo {
+    offset: u64,
+    size: u32,
+    path: String,
+}
+
+#[derive(Serialize)]
+#[allow(non_snake_case)]
+struct UnityTexture2D {
+    m_Name: String,
+    m_ForcedFallbackFormat: i32,
+    m_DownscaleFallback: bool,
+    m_IsAlphaChannelOptional: bool,
+    m_Width: i32,
+    m_Height: i32,
+    m_CompleteImageSize: u32,
+    m_MipsStripped: i32,
+    m_TextureFormat: i32,
+    m_MipCount: i32,
+    m_IsReadable: bool,
+    m_IsPreProcessed: bool,
+    m_IgnoreMasterTextureLimit: bool,
+    m_StreamingMipmaps: bool,
+    m_StreamingMipmapsPriority: i32,
+    m_ImageCount: i32,
+    m_TextureDimension: i32,
+    m_TextureSettings: UnityGlTextureSettings,
+    m_LightmapFormat: i32,
+    m_ColorSpace: i32,
+    m_PlatformBlob: Vec<u8>,
+    #[serde(rename = "image data")]
+    image_data: Vec<u8>,
+    m_StreamData: UnityStreamingInfo,
+}
+
+impl ClassIdType for UnityTexture2D {
+    const CLASS_ID: ClassId = ClassId::Texture2D;
+}
+
+#[test]
+fn unity_assets_texture_bmp_and_raw_format_options() {
+    // 1. Validate format_options enforcement
+    let fmt = UnityAssetsFormat;
+    assert!(fmt.validate_format_options(&BTreeMap::from([("texture".into(), "bmp".into())])).is_ok());
+    assert!(fmt.validate_format_options(&BTreeMap::from([("texture".into(), "raw".into())])).is_ok());
+    assert!(fmt.validate_format_options(&BTreeMap::from([("texture".into(), "jpg".into())])).is_err());
+    assert!(fmt.validate_format_options(&BTreeMap::from([("unknown".into(), "1".into())])).is_err());
+
+    futures_lite::future::block_on(async {
+        // 2x2 RGBA32 raw pixels (bottom-up)
+        let rgba: Vec<u8> = vec![
+            10, 20, 30, 255, 40, 50, 60, 128,
+            70, 80, 90, 64, 100, 110, 120, 255,
+        ];
+        let unity_version = "2020.3.30f1".parse().unwrap();
+        let tpk = TypeTreeCache::embedded();
+        let common_offset_map = build_common_offset_map(&tpk.inner, &unity_version);
+        let mut sf =
+            SerializedFileBuilder::new(&unity_version, &tpk, &common_offset_map, false);
+        sf.add_object(&UnityTexture2D {
+            m_Name: "icon_demo".to_string(),
+            m_ForcedFallbackFormat: 4,
+            m_DownscaleFallback: false,
+            m_IsAlphaChannelOptional: false,
+            m_Width: 2,
+            m_Height: 2,
+            m_CompleteImageSize: rgba.len() as u32,
+            m_MipsStripped: 0,
+            m_TextureFormat: 4, // RGBA32
+            m_MipCount: 1,
+            m_IsReadable: true,
+            m_IsPreProcessed: false,
+            m_IgnoreMasterTextureLimit: false,
+            m_StreamingMipmaps: false,
+            m_StreamingMipmapsPriority: 0,
+            m_ImageCount: 1,
+            m_TextureDimension: 2,
+            m_TextureSettings: UnityGlTextureSettings {
+                m_FilterMode: 1,
+                m_Aniso: 1,
+                m_MipBias: 0.0,
+                m_WrapU: 1,
+                m_WrapV: 1,
+                m_WrapW: 1,
+            },
+            m_LightmapFormat: 0,
+            m_ColorSpace: 1,
+            m_PlatformBlob: Vec::new(),
+            image_data: rgba.clone(),
+            m_StreamData: UnityStreamingInfo {
+                offset: 0,
+                size: 0,
+                path: String::new(),
+            },
+        })
+        .expect("add Texture2D");
+        let mut out = Cursor::new(Vec::new());
+        sf.write(&mut out).expect("write serialized file");
+
+        let mem = Arc::new(MemFs::new(0x301));
+        mem.state().insert_file(p("tex.assets"), out.into_inner()).unwrap();
+
+        // Share ONE ArchivePool between bmp and raw nodes to confirm options_tag isolates TOCs!
+        let shared_pool = ArchivePool::new(8 * 1024 * 1024, 16 * 1024 * 1024);
+        let formats: Vec<Arc<dyn ArchiveFormat>> = vec![Arc::new(UnityAssetsFormat)];
+
+        let bmp_node = UnpackNode::new(
+            Arc::clone(&mem) as Arc<dyn FsNode>,
+            formats.clone(),
+            Arc::clone(&shared_pool),
+            0x302,
+        );
+
+        let mut raw_opts = FormatOptionMap::new();
+        raw_opts.insert("unity_assets", "texture", "raw");
+        let raw_node = UnpackNode::new(
+            mem as Arc<dyn FsNode>,
+            formats,
+            shared_pool,
+            0x303,
+        )
+        .with_format_options(raw_opts);
+
+        let ctx = IoCtx::default();
+
+        // Default node exposes `.bmp` (122B V4 header + 16B BGRA)
+        let (_, bmp_plan) = bmp_node
+            .open_read(&ctx, p("tex.assets/Texture2D/icon_demo.bmp"))
+            .await
+            .unwrap();
+        let bmp = BlobExecutor::read_owned(&bmp_plan, &ctx, 0, 1024)
+            .await
+            .unwrap();
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(bmp.len(), 122 + 16);
+        assert_eq!(&bmp[122..130], &[30, 20, 10, 255, 60, 50, 40, 128]);
+
+        // Raw-mode node exposes `.raw` with exact untouched RGBA bytes
+        let (_, raw_plan) = raw_node
+            .open_read(&ctx, p("tex.assets/Texture2D/icon_demo.raw"))
+            .await
+            .unwrap();
+        let raw = BlobExecutor::read_owned(&raw_plan, &ctx, 0, 1024)
+            .await
+            .unwrap();
+        assert_eq!(&raw[..], &rgba[..]);
+        assert!(raw_node.lookup(&ctx, p("tex.assets/Texture2D/icon_demo.bmp")).await.is_err());
+    });
+}
+
+#[test]
+fn unity_inner_path_rule_overrides_global_recursive_setting() {
+    futures_lite::future::block_on(async {
+        let resource_blob = b"PREFIX__FSB5_FAKE_AUDIO_STREAM_PAYLOAD_12345__SUFFIX".to_vec();
+        let cab_bytes = build_synthetic_serialized_file(false, "CAB-demo.resource", 8, 36);
+        let bundle = build_unityfs_bundle(
+            CompressionType::Lz4,
+            &[("CAB-demo", &cab_bytes), ("CAB-demo.resource", &resource_blob)],
+        );
+
+        let mem = Arc::new(MemFs::new(0x401));
+        mem.state().insert_file(p("sub/pack.bundle"), bundle).unwrap();
+
+        let formats: Vec<Arc<dyn ArchiveFormat>> =
+            vec![Arc::new(UnityFsFormat), Arc::new(UnityAssetsFormat)];
+        let ctx = IoCtx::default();
+
+        // 1. Global recursive=false, single inner rule `**/*.bundle/**` with detect=magic + recursive=true
+        let node_enable = UnpackNode::new(
+            Arc::clone(&mem) as Arc<dyn FsNode>,
+            formats.clone(),
+            ArchivePool::new(8 * 1024 * 1024, 16 * 1024 * 1024),
+            0x402,
+        )
+        .with_recursive(false)
+        .with_rules(vec![PathRule {
+            matcher: PathMatcherSpec::from_globs(["**/*.bundle/**"]),
+            patch: UnpackPolicyPatch {
+                detect_mode: Some(DetectMode::Magic),
+                recursive: Some(true),
+                ..Default::default()
+            },
+        }])
+        .unwrap();
+
+        let cab_meta = node_enable
+            .lookup(&ctx, p("sub/pack.bundle/CAB-demo"))
+            .await
+            .unwrap();
+        assert!(cab_meta.is_dir(), "inner rule recursive=true must expand nested CAB-*");
+        let (_, txt_plan) = node_enable
+            .open_read(&ctx, p("sub/pack.bundle/CAB-demo/TextAsset/dialogue_ja.txt"))
+            .await
+            .unwrap();
+        let txt = BlobExecutor::read_owned(&txt_plan, &ctx, 0, 4096).await.unwrap();
+        assert!(std::str::from_utf8(&txt).unwrap().contains("东方咒术泡泡"));
+
+        // 2. Global recursive=true, single inner rule `**/*.bundle/**` with recursive=false blocks nesting
+        let node_block = UnpackNode::new(
+            mem as Arc<dyn FsNode>,
+            formats,
+            ArchivePool::new(8 * 1024 * 1024, 16 * 1024 * 1024),
+            0x403,
+        )
+        .with_recursive(true)
+        .with_rules(vec![PathRule {
+            matcher: PathMatcherSpec::from_globs(["**/*.bundle/**"]),
+            patch: UnpackPolicyPatch {
+                detect_mode: Some(DetectMode::Magic),
+                recursive: Some(false),
+                ..Default::default()
+            },
+        }])
+        .unwrap();
+
+        let cab_file = node_block
+            .lookup(&ctx, p("sub/pack.bundle/CAB-demo"))
+            .await
+            .unwrap();
+        assert!(cab_file.is_blob(), "inner rule recursive=false must keep nested CAB-* as file");
     });
 }

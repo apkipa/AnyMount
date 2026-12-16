@@ -15,6 +15,8 @@ parking_lot.workspace = true
 rabex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tegra_swizzle.workspace = true
+texture2ddecoder.workspace = true
 
 [dev-dependencies]
 anymount-source-memfs.workspace = true

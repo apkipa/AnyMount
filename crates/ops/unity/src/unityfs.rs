@@ -17,7 +17,6 @@ use std::sync::Arc;
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveToc, ArchiveTree,
     ArchiveTreeBuilder, BlobPlanReadSeek, DecodedEntryCache, DecodedEntryKey, probe_password_pool,
-    read_plan_blocking,
 };
 use anymount_core::{
     BlobFingerprint, BlobPlan, BlobReader, Bytes, IoCtx, LogicalRange, MaybeAsync, NodeKey,
@@ -25,6 +24,8 @@ use anymount_core::{
 };
 use parking_lot::Mutex;
 use rabex::files::bundlefile::{BundleFileReader, ExtractionConfig, FallbackUnityVersion};
+
+use crate::read_exact_from_plan;
 
 const DOMAIN_UNITYFS_FORMAT: u64 = 0x554E_4954_5946_5331; // "UNITYFS1"
 const MAX_SINGLE_BLOCK_BYTES: usize = 64 * 1024 * 1024;
@@ -418,38 +419,6 @@ fn find_block_range(blocks: &[BlockSpan], start: u64, len: u64) -> Option<(usize
     Some((first, last))
 }
 
-fn read_exact_from_plan(
-    plan: &BlobPlan,
-    ctx: &IoCtx,
-    offset: u64,
-    len: usize,
-) -> VfsResult<Vec<u8>> {
-    let mut raw = vec![0u8; len];
-    let mut filled = 0usize;
-    while filled < len {
-        ctx.cancel.check()?;
-        let n = read_plan_blocking(plan, ctx, offset + filled as u64, &mut raw[filled..]).map_err(
-            |e| {
-                if ctx.cancel.is_cancelled() {
-                    VfsError::cancelled()
-                } else {
-                    VfsError::new(VfsErrorKind::Io, format!("UnityFS block read failed: {e}"))
-                }
-            },
-        )?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    if filled < len {
-        return Err(VfsError::corrupt_archive(format!(
-            "UnityFS block truncated ({filled} < {len})"
-        )));
-    }
-    Ok(raw)
-}
-
 struct UnityFsBlockReader {
     archive_plan: BlobPlan,
     data_offset: u64,
@@ -485,6 +454,7 @@ impl UnityFsBlockReader {
             ctx,
             phys_off,
             blk.compressed_size as usize,
+            "UnityFS block",
         )?;
         let decoded = Bytes::from(decompress_raw_block(
             blk.compression,
@@ -720,6 +690,7 @@ impl ArchiveToc for UnityFsToc {
                         &ctx_c,
                         phys_off,
                         blk.compressed_size as usize,
+                        "UnityFS block",
                     )?;
                     let dec = decompress_raw_block(
                         blk.compression,

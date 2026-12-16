@@ -54,6 +54,8 @@ pub struct UnpackPolicy {
     suffixes: Arc<[Arc<str>]>,
     pub match_case: bool,
     pub recursive: bool,
+    /// True when a matched [`PathRule`] explicitly overrode `recursive`.
+    recursive_overridden: bool,
     pub detect_mode: DetectMode,
     pub parse_opts: ArchiveParseOpts,
     /// Content-affecting tag (formats + duplicate policy + encoding + passwords) mixed into
@@ -89,6 +91,7 @@ impl UnpackPolicy {
             memory_limit_bytes: DEFAULT_DECODE_MEMORY_LIMIT,
             solid_order_grace: Duration::from_millis(DEFAULT_SOLID_ORDER_GRACE_MS),
             decode_pool: Arc::clone(pool.decoded()),
+            format_options: Arc::new(crate::FormatOptionMap::new()),
         };
         let formats: Arc<[Arc<dyn ArchiveFormat>]> = Arc::from(formats);
         let (content_tag, toc_cache_tag) = compute_node_tags(&formats, &parse_opts);
@@ -99,6 +102,7 @@ impl UnpackPolicy {
             suffixes,
             match_case: false,
             recursive: true,
+            recursive_overridden: false,
             detect_mode: DetectMode::Suffix,
             parse_opts,
             content_tag,
@@ -122,6 +126,18 @@ impl UnpackPolicy {
     #[inline]
     fn matches_any_magic(&self, header: &[u8]) -> bool {
         self.formats.iter().any(|f| f.matches_magic(header))
+    }
+
+    /// Whether a nested entry inside an outer archive (`outer_recursive`) may itself be unpacked.
+    /// An explicit `recursive` override on a rule matching the nested entry takes precedence over
+    /// the outer archive's `recursive` setting; otherwise it inherits `outer_recursive`.
+    #[inline]
+    fn allows_nested_unpack(&self, outer_recursive: bool) -> bool {
+        if self.recursive_overridden {
+            self.recursive
+        } else {
+            outer_recursive
+        }
     }
 
     /// Selects format driver:
@@ -161,6 +177,7 @@ pub struct UnpackPolicyPatch {
     pub duplicate_policy: Option<DuplicateEntryPolicy>,
     pub encoding: Option<CharsetPolicy>,
     pub passwords: Option<PasswordList>,
+    pub format_options: Option<crate::FormatOptionMap>,
 }
 
 impl fmt::Debug for UnpackPolicyPatch {
@@ -179,6 +196,7 @@ impl fmt::Debug for UnpackPolicyPatch {
             .field("duplicate_policy", &self.duplicate_policy)
             .field("encoding", &self.encoding)
             .field("passwords", &self.passwords)
+            .field("format_options", &self.format_options)
             .finish()
     }
 }
@@ -206,6 +224,7 @@ impl MergePolicy for UnpackPolicy {
         }
         if let Some(rec) = patch.recursive {
             self.recursive = rec;
+            self.recursive_overridden = true;
         }
         if let Some(dm) = patch.detect_mode {
             self.detect_mode = dm;
@@ -218,6 +237,13 @@ impl MergePolicy for UnpackPolicy {
         }
         if let Some(ref pws) = patch.passwords {
             self.parse_opts.passwords = pws.clone();
+        }
+        if let Some(ref fopts) = patch.format_options
+            && !fopts.is_empty()
+        {
+            let mut merged = (*self.parse_opts.format_options).clone();
+            merged.merge_from(fopts);
+            self.parse_opts.format_options = Arc::new(merged);
         }
         self.refresh_tags();
     }
@@ -237,6 +263,8 @@ pub struct UnpackNode {
     rules: PathRuleSet<UnpackPolicy>,
     /// True if base policy or any rule uses [`DetectMode::Magic`].
     has_magic: bool,
+    /// True if any rule explicitly sets `recursive = true`.
+    has_recursive_override: bool,
     pool: Arc<ArchivePool>,
     scope_tag: u64,
 }
@@ -263,6 +291,7 @@ impl UnpackNode {
             upstream,
             rules: PathRuleSet::base_only(base),
             has_magic: false,
+            has_recursive_override: false,
             pool,
             scope_tag,
         }
@@ -282,6 +311,7 @@ impl UnpackNode {
             || self
                 .rules
                 .any_rule(|p| p.detect_mode == Some(DetectMode::Magic));
+        self.has_recursive_override = self.rules.any_rule(|p| p.recursive == Some(true));
     }
 
     pub fn with_enabled(mut self, enabled: bool) -> Self {
@@ -353,6 +383,13 @@ impl UnpackNode {
     pub fn with_solid_order_grace(mut self, grace: Duration) -> Self {
         let base = self.rules.base_mut();
         base.parse_opts.solid_order_grace = grace;
+        base.refresh_tags();
+        self
+    }
+
+    pub fn with_format_options(mut self, opts: crate::FormatOptionMap) -> Self {
+        let base = self.rules.base_mut();
+        base.parse_opts.format_options = Arc::new(opts);
         base.refresh_tags();
         self
     }
@@ -822,11 +859,12 @@ async fn resolve_archive_chain(
 
     let ci = node.is_case_insensitive();
     let mut depth = 0usize;
-    while cur_policy.recursive && !rem.is_root() {
+    while (cur_policy.recursive || node.has_recursive_override) && !rem.is_root() {
         let next_split = find_nested_split(
             node,
             ctx,
             &cur_virtual_path,
+            cur_policy.recursive,
             &cur_toc,
             &cur_plan,
             cur_size,
@@ -931,6 +969,7 @@ async fn find_nested_split(
     node: &UnpackNode,
     ctx: &IoCtx,
     outer_virtual_path: &VfsPath,
+    outer_recursive: bool,
     toc: &Arc<dyn ArchiveToc>,
     archive_plan: &BlobPlan,
     archive_size: u64,
@@ -947,7 +986,7 @@ async fn find_nested_split(
         if let Some(rec) = toc.tree().get_entry(&prefix, case_insensitive) {
             let resolved = node.rules.resolve(virtual_prefix.as_ref());
             let policy = resolved.as_ref();
-            if !policy.enabled {
+            if !policy.enabled || !policy.allows_nested_unpack(outer_recursive) {
                 return Ok(None);
             }
             let matched = match policy.detect_mode {
@@ -1281,7 +1320,7 @@ async fn is_nested_entry_archive(
     resolved: &ResolvedArchive,
     rec: &ArchiveEntryMeta,
 ) -> bool {
-    if !resolved.policy.recursive {
+    if !resolved.policy.recursive && !node.has_recursive_override {
         return false;
     }
     let Ok(entry_virtual) = join_vfs_paths(&resolved.archive_virtual_path, rec.path.as_ref())
@@ -1290,7 +1329,7 @@ async fn is_nested_entry_archive(
     };
     let r = node.rules.resolve(entry_virtual.as_ref());
     let policy = r.as_ref();
-    if !policy.enabled {
+    if !policy.enabled || !policy.allows_nested_unpack(resolved.policy.recursive) {
         return false;
     }
     match policy.detect_mode {

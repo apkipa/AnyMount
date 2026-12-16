@@ -39,9 +39,10 @@ pub use cache::SeekIndexKey;
 #[cfg(feature = "flate")]
 pub use flate::{DeflateSeekIndex, FlateKind, FlateStreamReader, decompress_flate_bytes};
 pub use format::{
-    ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc, PasswordList,
-    SiblingBlob, SiblingDep, SiblingResolver, load_password_file, open_sibling_blocking,
-    probe_password_pool, resolve_password_file_path, validate_sibling_name,
+    ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc, FormatOptionChoice,
+    FormatOptionMap, FormatOptionSpec, PasswordList, SiblingBlob, SiblingDep, SiblingResolver,
+    load_password_file, open_sibling_blocking, probe_password_pool, resolve_password_file_path,
+    validate_sibling_name,
 };
 #[cfg(feature = "graph")]
 pub use graph_binding::{duplicate_entry_param_descriptor, register, register_with_home};

@@ -81,6 +81,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
 sevenz-turbo = { version = "0.31.4", default-features = false, features = ["aes256", "native-crypto", "bzip2-permissive", "deflate", "lz4", "mzstd", "nt-time", "ppmd"] }
 sharded-slab = "0.1.7"
+tegra_swizzle = { version = "0.4.0", default-features = false }
+texture2ddecoder = "0.1.2"
 tokio = "1.53.1"
 tokio-util = { version = "0.7", default-features = false }
 toml = "1.2"
