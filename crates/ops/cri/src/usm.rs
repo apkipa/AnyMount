@@ -427,9 +427,117 @@ struct TrackAccum {
     /// Sampled first 0x200 bytes of up to 64 VP9 keyframes (`plen >= 0x400`, skipping chunk 0)
     /// for 50-sigma encrypted-vs-plain detection and pure-analytical 56-bit USM key recovery.
     vp9_kf_samples: Vec<[u8; 0x200]>,
+    /// Sampled `(stream_offset, first_1536_bytes)` of up to 8 `@SFA` chunks with `plen > 0x140`
+    /// so `AudioDecryptMode::Auto` inspects actual `[0x140..]` payload bytes (not plaintext chunk 0).
+    sfa_probe_chunks: Vec<(u64, Vec<u8>)>,
 }
 
 const MAX_USM_KF_SAMPLES: usize = 64;
+const MAX_SFA_PROBE_CHUNKS: usize = 8;
+const SFA_PROBE_BYTES: usize = 0x600;
+
+/// Determines whether `@SFA` payload bytes `[0x140..]` are XOR-encrypted with `masks.audio_mask`.
+fn detect_audio_encrypted(
+    sample_raw: &[u8],
+    sfa_chunks: &[(u64, Vec<u8>)],
+    masks: &UsmMasks,
+) -> bool {
+    if sfa_chunks.is_empty() {
+        return false;
+    }
+
+    // 1. ADX: check top 3 bits of every 18-byte block scale in `[0x140..]` (must be 0 for valid ADX)
+    if looks_like_adx(sample_raw) {
+        let data_off = u64::from(u16::from_be_bytes([sample_raw[2], sample_raw[3]])) + 4;
+        let bsz = usize::from(sample_raw[5]);
+        if (3..=64).contains(&bsz) {
+            let mut raw_ok = 0usize;
+            let mut dec_ok = 0usize;
+            let mut total = 0usize;
+            for (stream_off, chunk) in sfa_chunks {
+                if chunk.len() <= 0x140 + bsz || *stream_off + 0x140 < data_off {
+                    continue;
+                }
+                let rem = ((*stream_off + 0x140 - data_off) % bsz as u64) as usize;
+                let start = 0x140 + ((bsz - rem) % bsz);
+                let mut off = start;
+                while off + 2 <= chunk.len() {
+                    let r_sc = u16::from_be_bytes([chunk[off], chunk[off + 1]]);
+                    let d0 = chunk[off] ^ masks.audio_mask[(off - 0x140) & 0x1F];
+                    let d1 = chunk[off + 1] ^ masks.audio_mask[(off + 1 - 0x140) & 0x1F];
+                    let d_sc = u16::from_be_bytes([d0, d1]);
+                    total += 1;
+                    if (r_sc & 0xE000) == 0 {
+                        raw_ok += 1;
+                    }
+                    if (d_sc & 0xE000) == 0 {
+                        dec_ok += 1;
+                    }
+                    off += bsz;
+                }
+            }
+            if total > 0 {
+                return dec_ok > raw_ok && dec_ok * 4 >= total * 3;
+            }
+        }
+    }
+
+    // 2. HCA: check `0xFFFF` frame sync words inside `[0x140..]` (preserved by HCA cipher, scrambled by USM mask)
+    if looks_like_hca(sample_raw) && sample_raw.len() >= 24 {
+        let hdr_size = u64::from(u16::from_be_bytes([sample_raw[6], sample_raw[7]]));
+        let mut frame_size = 0usize;
+        let mut pos = 8usize;
+        while pos + 8 <= sample_raw.len() {
+            let tag = [
+                sample_raw[pos] & 0x7F,
+                sample_raw[pos + 1] & 0x7F,
+                sample_raw[pos + 2] & 0x7F,
+                sample_raw[pos + 3] & 0x7F,
+            ];
+            if (&tag == b"comp" || &tag == b"dec\0") && pos + 6 <= sample_raw.len() {
+                frame_size = u16::from_be_bytes([sample_raw[pos + 4], sample_raw[pos + 5]]) as usize;
+                break;
+            }
+            pos += match &tag {
+                b"fmt\0" => 16,
+                b"vbr\0" => 8,
+                b"ath\0" | b"ciph" => 6,
+                b"loop" => 16,
+                b"rva\0" => 8,
+                _ => 4,
+            };
+        }
+        if frame_size >= 8 {
+            let mut raw_sync = 0usize;
+            let mut dec_sync = 0usize;
+            for (stream_off, chunk) in sfa_chunks {
+                if chunk.len() <= 0x140 + 2 || *stream_off + 0x140 < hdr_size {
+                    continue;
+                }
+                let rem = ((*stream_off + 0x140 - hdr_size) % frame_size as u64) as usize;
+                let start = 0x140 + ((frame_size - rem) % frame_size);
+                let mut off = start;
+                while off + 2 <= chunk.len() {
+                    if chunk[off] == 0xFF && chunk[off + 1] == 0xFF {
+                        raw_sync += 1;
+                    }
+                    let d0 = chunk[off] ^ masks.audio_mask[(off - 0x140) & 0x1F];
+                    let d1 = chunk[off + 1] ^ masks.audio_mask[(off + 1 - 0x140) & 0x1F];
+                    if d0 == 0xFF && d1 == 0xFF {
+                        dec_sync += 1;
+                    }
+                    off += frame_size;
+                }
+            }
+            if raw_sync != dec_sync {
+                return dec_sync > raw_sync;
+            }
+        }
+    }
+
+    // Fallback when `[0x140..]` cannot be probed conclusively: avoid mangling recognized ADX/HCA
+    !looks_like_adx(sample_raw) && !looks_like_hca(sample_raw)
+}
 
 /// Detects whether sampled VP9 keyframes are CRI Sofdec2 USM-encrypted by comparing 1-bit excess
 /// in the VP9 probability header `[0x40..0x80]` (raw vs key-independent Sofdec2 pre-decrypt).
@@ -839,9 +947,17 @@ fn parse_usm_toc(input: ArchiveInput, opts: &ArchiveParseOpts, ctx: &IoCtx) -> V
                 }
             } else if data_type == 0 && payload_len > 0 {
                 if acc.first_chunk_sample.is_none() {
-                    let want = payload_len.min(0x300) as usize;
+                    let cap = if kind == StreamKind::Audio {
+                        SFA_PROBE_BYTES
+                    } else {
+                        0x300
+                    };
+                    let want = payload_len.min(cap as u64) as usize;
                     let mut sample = vec![0u8; want];
                     if scanner.read_exact_at(payload_off, &mut sample)? {
+                        if kind == StreamKind::Audio && sample.len() > 0x140 + 36 {
+                            acc.sfa_probe_chunks.push((acc.total_size, sample.clone()));
+                        }
                         acc.first_chunk_sample = Some(sample);
                     }
                 } else if kind == StreamKind::Video
@@ -855,6 +971,15 @@ fn parse_usm_toc(input: ArchiveInput, opts: &ArchiveParseOpts, ctx: &IoCtx) -> V
                         && (kf_buf[12] & 0xC4) == 0x80
                     {
                         acc.vp9_kf_samples.push(kf_buf);
+                    }
+                } else if kind == StreamKind::Audio
+                    && payload_len > 0x140 + 36
+                    && acc.sfa_probe_chunks.len() < MAX_SFA_PROBE_CHUNKS
+                {
+                    let want = payload_len.min(SFA_PROBE_BYTES as u64) as usize;
+                    let mut buf = vec![0u8; want];
+                    if scanner.read_exact_at(payload_off, &mut buf)? {
+                        acc.sfa_probe_chunks.push((acc.total_size, buf));
                     }
                 }
                 let Some(new_total) = acc.total_size.checked_add(payload_len) else {
@@ -908,12 +1033,12 @@ fn parse_usm_toc(input: ArchiveInput, opts: &ArchiveParseOpts, ctx: &IoCtx) -> V
                     (ChunkDecrypt::Audio(m), dec)
                 }
                 AudioDecryptMode::Auto => {
-                    if looks_like_adx(sample_raw) || looks_like_hca(sample_raw) {
-                        (ChunkDecrypt::None, sample_raw.to_vec())
-                    } else {
+                    if detect_audio_encrypted(sample_raw, &acc.sfa_probe_chunks, &m) {
                         let mut dec = sample_raw.to_vec();
                         m.decrypt_audio_chunk(&mut dec);
                         (ChunkDecrypt::Audio(m), dec)
+                    } else {
+                        (ChunkDecrypt::None, sample_raw.to_vec())
                     }
                 }
             },
@@ -1044,7 +1169,7 @@ impl ArchiveFormat for CriUsmFormat {
             FormatOptionSpec {
                 key: "decrypt_audio".to_string(),
                 label: "Decrypt USM audio".to_string(),
-                description: "Whether to apply USM audio XOR mask to @SFA chunks when a key is set (auto detects plaintext ADX/HCA headers).".to_string(),
+                description: "Whether to apply USM audio XOR mask to @SFA chunks when a key is active (auto inspects @SFA payloads past 0x140 to distinguish encrypted vs plaintext ADX/HCA).".to_string(),
                 default: "auto".to_string(),
                 choices: vec![
                     FormatOptionChoice::new("auto", "Auto-detect (recommended)"),
@@ -1351,5 +1476,92 @@ mod tests {
         // Encrypted VP9 must recover the EXACT 56-bit key!
         assert!(is_vp9_usm_encrypted(&enc_kfs));
         assert_eq!(recover_vp9_usm_key(&enc_kfs), Some(secret_key));
+
+        // Verify ADX `@SFA` audio encryption detector distinguishes encrypted vs plaintext `[0x140..]`
+        let mut adx_hdr = vec![0u8; 288];
+        adx_hdr[0..2].copy_from_slice(&[0x80, 0x00]);
+        adx_hdr[2..4].copy_from_slice(&284u16.to_be_bytes()); // data_off = 288
+        adx_hdr[4] = 3;
+        adx_hdr[5] = 18;
+        adx_hdr[6] = 4;
+        adx_hdr[7] = 2;
+        adx_hdr[282..288].copy_from_slice(b"(c)CRI");
+
+        // Plaintext 1800-byte @SFA chunk (100 valid 18-byte ADX blocks, scales < 0x2000)
+        let mut plain_sfa = vec![0u8; 1800];
+        for blk in 0..100 {
+            let off = blk * 18;
+            let sc = (0x0100u16 + blk as u16).to_be_bytes();
+            plain_sfa[off] = sc[0];
+            plain_sfa[off + 1] = sc[1];
+        }
+        let mut enc_sfa = plain_sfa.clone();
+        masks.decrypt_audio_chunk(&mut enc_sfa); // symmetric XOR
+
+        assert!(!detect_audio_encrypted(
+            &adx_hdr,
+            &[(288, plain_sfa[..0x300].to_vec())],
+            &masks
+        ));
+        assert!(detect_audio_encrypted(
+            &adx_hdr,
+            &[(288, enc_sfa[..0x300].to_vec())],
+            &masks
+        ));
+
+        // End-to-end UnpackNode test: zero-config encrypted VP9 + encrypted ADX @SFA
+        // (288-byte plaintext ADX header chunk + 1800-byte encrypted payload chunk),
+        // including random mid-chunk seeks straddling the 0x140 encryption boundary.
+        futures_lite::future::block_on(async {
+            let mut ivf_hdr = b"DKIF\x00\x00\x20\x00VP90".to_vec();
+            ivf_hdr.resize(32, 0);
+
+            let mut usm = Vec::new();
+            push_usm_chunk(&mut usm, b"CRID", 0, 1, 0, b"CRID_HDR");
+            push_usm_chunk(&mut usm, b"@SFV", 0, 0, 3000, &ivf_hdr);
+            push_usm_chunk(&mut usm, b"@SFA", 0, 0, 0, &adx_hdr);
+            for (i, plain_kf) in plain_kfs.iter().enumerate() {
+                let mut kf_chunk = [0u8; 0x400];
+                kf_chunk[..0x200].copy_from_slice(plain_kf);
+                encrypt_video_chunk_for_test(&masks, &mut kf_chunk);
+                push_usm_chunk(&mut usm, b"@SFV", 0, 0, 3000, &kf_chunk);
+                if i < 2 {
+                    push_usm_chunk(&mut usm, b"@SFA", 0, 0, 0, &enc_sfa);
+                }
+            }
+
+            let mut expected_adx = adx_hdr.clone();
+            expected_adx.extend_from_slice(&plain_sfa);
+            expected_adx.extend_from_slice(&plain_sfa);
+
+            let mem = Arc::new(MemFs::new(0xC011));
+            mem.state()
+                .insert_file(VfsPathRef::from_canonical("opening.usm").unwrap(), usm)
+                .unwrap();
+
+            let unpack = UnpackNode::new(
+                mem,
+                vec![Arc::new(CriUsmFormat) as Arc<dyn ArchiveFormat>],
+                ArchivePool::new(16 * 1024 * 1024, 16 * 1024 * 1024),
+                0xC012,
+            );
+            let ctx = IoCtx::default();
+            let (_, aud_plan) = unpack
+                .open_read(&ctx, VfsPathRef::from_canonical("opening.usm/audio_0.adx").unwrap())
+                .await
+                .unwrap();
+
+            let full = BlobExecutor::read_owned(&aud_plan, &ctx, 0, expected_adx.len())
+                .await
+                .unwrap();
+            assert_eq!(&full[..], &expected_adx[..]);
+
+            // Random seek right across 288 + 0x140 (the plaintext-to-masked boundary inside @SFA #1)
+            let mid_off = 288 + 0x130;
+            let mid = BlobExecutor::read_owned(&aud_plan, &ctx, mid_off as u64, 0x40)
+                .await
+                .unwrap();
+            assert_eq!(&mid[..], &expected_adx[mid_off..mid_off + 0x40]);
+        });
     }
 }
