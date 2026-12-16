@@ -1,0 +1,24 @@
+[package]
+name = "anymount-op-unity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unity AssetBundle (UnityFS) and SerializedFile (.assets) format drivers for AnyMount unpack"
+
+[dependencies]
+anymount-archive.workspace = true
+anymount-core.workspace = true
+blocking.workspace = true
+lz4_flex.workspace = true
+lzma-rs.workspace = true
+parking_lot.workspace = true
+rabex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+anymount-source-memfs.workspace = true
+futures-lite.workspace = true
+
+[lints]
+workspace = true

@@ -94,6 +94,7 @@ fn build_registry_inner(
         feature = "sevenz",
         feature = "rar",
         feature = "script",
+        feature = "unity",
         feature = "wasm",
         feature = "wasm-wasmi"
     )))]
@@ -104,7 +105,13 @@ fn build_registry_inner(
     anymount_ops::register(&mut reg);
     #[cfg(feature = "cache")]
     anymount_op_cache::register(&mut reg);
-    #[cfg(any(feature = "zip", feature = "sevenz", feature = "rar", feature = "script"))]
+    #[cfg(any(
+        feature = "zip",
+        feature = "sevenz",
+        feature = "rar",
+        feature = "script",
+        feature = "unity"
+    ))]
     {
         let mut archives = anymount_archive::ArchiveRegistry::new();
         #[cfg(feature = "zip")]
@@ -115,6 +122,8 @@ fn build_registry_inner(
         anymount_op_rar::register_format(&mut archives);
         #[cfg(feature = "script")]
         presets.register_archive_formats(&mut archives);
+        #[cfg(feature = "unity")]
+        anymount_op_unity::register_formats(&mut archives);
         anymount_archive::register_with_home(&mut reg, archives, home_dir.map(Path::to_path_buf));
     }
     #[cfg(feature = "script")]
@@ -173,6 +182,8 @@ pub fn compiled_features() -> Vec<&'static str> {
     list.push("cache");
     #[cfg(feature = "script")]
     list.push("script");
+    #[cfg(feature = "unity")]
+    list.push("unity");
     #[cfg(any(feature = "wasm", feature = "wasm-wasmi"))]
     {
         list.push("wasm");
@@ -453,6 +464,7 @@ pub fn sink_subgraph_fingerprint(
         feature = "sevenz",
         feature = "rar",
         feature = "script",
+        feature = "unity",
         feature = "wasm",
         feature = "wasm-wasmi"
     )))]
@@ -519,7 +531,13 @@ pub fn sink_subgraph_fingerprint(
                     }
                 }
             }
-            #[cfg(any(feature = "zip", feature = "sevenz", feature = "rar", feature = "script"))]
+            #[cfg(any(
+                feature = "zip",
+                feature = "sevenz",
+                feature = "rar",
+                feature = "script",
+                feature = "unity"
+            ))]
             if node.kind == "unpack" {
                 use std::fmt::Write as _;
                 let hash_pw_file = |out: &mut String, raw: &str| {

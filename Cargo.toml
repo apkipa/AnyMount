@@ -37,6 +37,7 @@ anymount-op-zip = { path = "crates/ops/zip" }
 anymount-op-7z = { path = "crates/ops/sevenz" }
 anymount-op-rar = { path = "crates/ops/rar" }
 anymount-op-script = { path = "crates/ops/script" }
+anymount-op-unity = { path = "crates/ops/unity" }
 anymount-op-wasm = { path = "crates/ops/wasm" }
 anymount-sink-webdav = { path = "crates/sinks/webdav" }
 anymount-sink-dokany = { path = "crates/sinks/dokany" }
@@ -64,10 +65,13 @@ hyper = { version = "1.11.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 libloading = "0.9"
 libz-rs-sys = "0.6"
+lz4_flex = { version = "0.13", default-features = false, features = ["std"] }
+lzma-rs = "0.3.0"
 mimalloc = "0.1.52"
 moka = { version = "0.12", features = ["sync"] }
 oem_cp = "2.1"
 parking_lot = "0.13"
+rabex = { version = "0.3.3", default-features = false, features = ["embed-tpk", "compression-lz4", "compression-lzma", "unitycn"] }
 rawzip = "0.5.3"
 rars = { version = "0.13.4", default-features = false, features = ["encryption"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
