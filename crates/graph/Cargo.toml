@@ -3,6 +3,7 @@ name = "anymount-graph"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Open-registry declarative TOML graph DSL, DAG/exclusivity validator, generic StatefulRegistry, and per-Sink compiler for AnyMount"
 
 [dependencies]

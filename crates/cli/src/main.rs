@@ -1457,6 +1457,7 @@ type = "block_cache"
 input = "mc"
 budget = "4 MiB"
 block_size = "4 KiB"
+cache_passthrough = true
 "#;
         let graph = LogicalGraph::from_toml_str(toml, &reg).unwrap();
         let state_reg = StatefulRegistry::new();

@@ -3,6 +3,7 @@ name = "anymount-op-mkv"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Zero-copy virtual Matroska (.mkv) remux operator (mux_mkv) for AnyMount VFS pipelines"
 
 [features]

@@ -570,3 +570,194 @@ fn unity_inner_path_rule_overrides_global_recursive_setting() {
         assert!(cab_file.is_blob(), "inner rule recursive=false must keep nested CAB-* as file");
     });
 }
+
+#[test]
+fn unityfs_unpacks_nested_cab_via_flags_format_hint_without_magic_or_data_reads() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use anymount_core::{BlobPlan, BlobReader, Bytes, Capabilities, LogicalRange, MaybeAsync, NodeMeta, ReadIntoOut, VfsResult};
+
+    struct MaxOffsetTracker {
+        inner: BlobPlan,
+        max_read_end: Arc<AtomicU64>,
+    }
+
+    impl BlobReader for MaxOffsetTracker {
+        fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
+            let res = anymount_core::BlobExecutor::read_into(&self.inner, ctx, offset, dst)?;
+            if let ReadIntoOut::Filled(n) = res {
+                self.max_read_end
+                    .fetch_max(offset.saturating_add(n as u64), Ordering::Relaxed);
+            }
+            Ok(res)
+        }
+
+        fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
+            let tracker = Arc::clone(&self.max_read_end);
+            let plan = self.inner.clone();
+            let ctx = ctx.clone();
+            MaybeAsync::pending(async move {
+                let b = anymount_core::BlobExecutor::read_owned(&plan, &ctx, offset, len).await?;
+                tracker.fetch_max(offset.saturating_add(b.len() as u64), Ordering::Relaxed);
+                Ok(b)
+            })
+        }
+    }
+
+    struct TrackingFs {
+        inner: Arc<dyn FsNode>,
+        max_read_end: Arc<AtomicU64>,
+    }
+
+    impl FsNode for TrackingFs {
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+
+        fn lookup(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
+            self.inner.lookup(ctx, path)
+        }
+
+        fn list(
+            &self,
+            ctx: &IoCtx,
+            path: VfsPathRef<'_>,
+            limit: Option<usize>,
+        ) -> MaybeAsync<VfsResult<Vec<NodeMeta>>> {
+            self.inner.list(ctx, path, limit)
+        }
+
+        fn open_read(
+            &self,
+            ctx: &IoCtx,
+            path: VfsPathRef<'_>,
+        ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
+            let tracker = Arc::clone(&self.max_read_end);
+            self.inner.open_read(ctx, path).map(move |res| {
+                res.map(|(meta, plan)| {
+                    let sz = meta.blob_size().unwrap_or(0);
+                    let wrapped = BlobPlan::from_reader(
+                        Arc::new(MaxOffsetTracker {
+                            inner: plan,
+                            max_read_end: tracker,
+                        }),
+                        LogicalRange::exact(0, sz),
+                    );
+                    (meta, wrapped)
+                })
+            })
+        }
+
+        fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+            self.inner.volume_space_hint(ctx)
+        }
+    }
+
+    futures_lite::future::block_on(async {
+        // Pseudo-random incompressible 256 KiB `.resS` payload so the LZ4 bundle exceeds the
+        // 64 KiB `BlobPlanReadSeek` read-ahead window and proves `list()` never touches `.resS` blocks.
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut resource_blob = vec![0u8; 256 * 1024];
+        for b in &mut resource_blob {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (rng >> 33) as u8;
+        }
+        let payload = b"FSB5_STREAM_PAYLOAD_ZERO_MAGIC_TEST!";
+        resource_blob[8..8 + payload.len()].copy_from_slice(payload);
+
+        let cab_bytes =
+            build_synthetic_serialized_file(false, "CAB-demo.resS", 8, payload.len() as u64);
+
+        // Realistic UnityFS directory flags: CAB-demo has FLAG_SERIALIZEDFILE (0x4),
+        // CAB-demo.resS has flags = 0x0, and bogus_flagged.resource intentionally has flags = 0x4
+        // to verify raw companion suffixes are never misprojected as SerializedFile directories.
+        let mut builder = BundleFileBuilder::unityfs(7, &"2020.3.30f1".parse().unwrap());
+        builder
+            .add_file_with_flags("CAB-demo", Cursor::new(&cab_bytes), 0x4)
+            .unwrap();
+        builder
+            .add_file_with_flags("CAB-demo.resS", Cursor::new(&resource_blob), 0x0)
+            .unwrap();
+        builder
+            .add_file_with_flags("bogus_flagged.resource", Cursor::new(b"RAW"), 0x4)
+            .unwrap();
+        let mut out = Cursor::new(Vec::new());
+        builder.write(&mut out, CompressionType::Lz4).unwrap();
+        let bundle = out.into_inner();
+        let bundle_len = bundle.len() as u64;
+
+        let mem = Arc::new(MemFs::new(0x501));
+        mem.state().insert_file(p("pack.bundle"), bundle).unwrap();
+
+        let max_read_end = Arc::new(AtomicU64::new(0));
+        let tracked = Arc::new(TrackingFs {
+            inner: Arc::clone(&mem) as Arc<dyn FsNode>,
+            max_read_end: Arc::clone(&max_read_end),
+        });
+
+        // Default DetectMode::Suffix (NO detect = "magic" anywhere!)
+        let formats: Vec<Arc<dyn ArchiveFormat>> =
+            vec![Arc::new(UnityFsFormat), Arc::new(UnityAssetsFormat)];
+        let node = UnpackNode::new(
+            tracked as Arc<dyn FsNode>,
+            formats,
+            ArchivePool::new(8 * 1024 * 1024, 16 * 1024 * 1024),
+            0x502,
+        );
+
+        let ctx = IoCtx::default();
+
+        // 1. Listing `pack.bundle` projects CAB-demo as dir via flags & 0x4 WITHOUT reading
+        //    compressed storage blocks for CAB-demo or the 256 KiB `.resS` companion!
+        let entries = node.list(&ctx, p("pack.bundle"), None).await.unwrap();
+        let cab_entry = entries
+            .iter()
+            .find(|m| m.canonical_name.as_ref() == "CAB-demo")
+            .unwrap();
+        let ress_entry = entries
+            .iter()
+            .find(|m| m.canonical_name.as_ref() == "CAB-demo.resS")
+            .unwrap();
+        let bogus_entry = entries
+            .iter()
+            .find(|m| m.canonical_name.as_ref() == "bogus_flagged.resource")
+            .unwrap();
+        assert!(cab_entry.is_dir(), "CAB-demo (flags=0x4) must project as dir in suffix mode");
+        assert!(ress_entry.is_blob(), "CAB-demo.resS (flags=0x0) must remain a blob");
+        assert!(
+            bogus_entry.is_blob(),
+            ".resource must remain a blob even if flags=0x4"
+        );
+
+        let read_after_list = max_read_end.load(Ordering::Relaxed);
+        assert!(
+            read_after_list < bundle_len / 4,
+            "listing pack.bundle must read only header+blocks_info, not decompress data blocks (read up to {read_after_list} of {bundle_len} bytes)"
+        );
+
+        // 2. Reading assets inside CAB-demo (including sibling slice from `.resS`) works cleanly!
+        let (_, audio_plan) = node
+            .open_read(&ctx, p("pack.bundle/CAB-demo/AudioClip/se_click.fsb"))
+            .await
+            .unwrap();
+        let audio = BlobExecutor::read_owned(&audio_plan, &ctx, 0, payload.len())
+            .await
+            .unwrap();
+        assert_eq!(&audio[..], payload);
+
+        // 3. When `unity_assets` format is NOT enabled, `CAB-demo` stays a regular file blob!
+        let fs_only = UnpackNode::new(
+            mem as Arc<dyn FsNode>,
+            vec![Arc::new(UnityFsFormat) as Arc<dyn ArchiveFormat>],
+            ArchivePool::new(8 * 1024 * 1024, 16 * 1024 * 1024),
+            0x503,
+        );
+        let cab_blob = fs_only
+            .lookup(&ctx, p("pack.bundle/CAB-demo"))
+            .await
+            .unwrap();
+        assert!(
+            cab_blob.is_blob(),
+            "CAB-demo must stay a blob when unity_assets format is disabled"
+        );
+    });
+}

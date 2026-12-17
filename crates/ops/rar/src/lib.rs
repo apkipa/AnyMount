@@ -155,7 +155,7 @@ impl fmt::Debug for RarToc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RarToc")
             .field("fingerprint", &self.fingerprint)
-            .field("entries", &self.tree.entries.len())
+            .field("entries", &self.tree.entry_count())
             .field("is_solid", &self.is_solid)
             .field("streams", &self.streams)
             .field("approx_bytes", &self.approx_bytes)
@@ -675,8 +675,8 @@ fn parse_rar_toc(
     let (decoded_names, _) = resolve_paths(&raw_descs, encoding_policy, detector)
         .map_err(|e| VfsError::corrupt_archive(e.to_string()))?;
 
-    let mut builder = ArchiveTreeBuilder::new(dup_policy);
-    let mut records = Vec::new();
+    let mut builder = ArchiveTreeBuilder::with_capacity(dup_policy, staged.len());
+    let mut records = Vec::with_capacity(staged.len());
     let mut payload_members: Vec<(usize, u64, bool)> = Vec::new();
 
     for (member, decoded_name) in staged.into_iter().zip(decoded_names) {
@@ -695,10 +695,7 @@ fn parse_rar_toc(
             continue;
         }
         let rec_idx = records.len();
-        if builder
-            .insert_file(&decoded_name, rec_idx, member.unpacked_size, member.timestamps)?
-            .is_some()
-        {
+        if builder.insert_file(&decoded_name, rec_idx, member.unpacked_size, member.timestamps)? {
             records.push(RarEntryRecord {
                 member_index: member.member_index,
                 unpacked_size: member.unpacked_size,
@@ -711,9 +708,8 @@ fn parse_rar_toc(
 
     let tree = builder.finish();
     let valid_members: HashSet<usize> = tree
-        .entries
-        .values()
-        .map(|meta| records[meta.entry_id].member_index)
+        .entry_ids()
+        .map(|entry_id| records[entry_id].member_index)
         .collect();
 
     let mut solid_segments = Vec::new();

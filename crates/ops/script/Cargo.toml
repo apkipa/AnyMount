@@ -3,6 +3,7 @@ name = "anymount-op-script"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "QuickBMS-model cold-path sandboxed Rhai script archive format driver emitting native zero-copy BlobPlans for AnyMount"
 
 [features]

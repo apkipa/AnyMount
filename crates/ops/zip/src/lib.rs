@@ -68,7 +68,7 @@ struct ZipToc {
 impl fmt::Debug for ZipToc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ZipToc")
-            .field("entries", &self.tree.entries.len())
+            .field("entries", &self.tree.entry_count())
             .field("approx_bytes", &self.approx_bytes)
             .finish()
     }
@@ -359,7 +359,7 @@ async fn parse_zip_toc(
     let (decoded_names, _) = resolve_paths(&raw_descs, opts.encoding, opts.detector.as_ref())
         .map_err(|e| VfsError::corrupt_archive(e.to_string()))?;
 
-    let mut builder = ArchiveTreeBuilder::new(opts.duplicate_policy);
+    let mut builder = ArchiveTreeBuilder::with_capacity(opts.duplicate_policy, staged.len());
     let mut records = Vec::with_capacity(staged.len());
     for (raw_entry, decoded_name) in staged.into_iter().zip(decoded_names) {
         if decoded_name.ends_with('/') || decoded_name.ends_with('\\') {
@@ -367,15 +367,12 @@ async fn parse_zip_toc(
             continue;
         }
         let rec_idx = records.len();
-        if builder
-            .insert_file(
-                &decoded_name,
-                rec_idx,
-                raw_entry.uncompressed_size,
-                input.timestamps,
-            )?
-            .is_some()
-        {
+        if builder.insert_file(
+            &decoded_name,
+            rec_idx,
+            raw_entry.uncompressed_size,
+            input.timestamps,
+        )? {
             records.push(ZipEntryRecord {
                 method: raw_entry.method,
                 wayfinder: raw_entry.wayfinder,

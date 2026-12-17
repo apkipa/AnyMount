@@ -537,8 +537,8 @@ mod graph_binding {
                     duplicate_entry_param_descriptor().advanced(),
                     ParamDescriptor::byte_size("toc_budget", "TOC budget")
                         .advanced()
-                        .default_str("64 MiB")
-                        .placeholder("64 MiB"),
+                        .default_str("256 MiB")
+                        .placeholder("256 MiB"),
                     ParamDescriptor::byte_size("decode_budget", "Decode / seek budget")
                         .advanced()
                         .default_str("128 MiB")

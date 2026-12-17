@@ -3,6 +3,7 @@ name = "anymount-op-wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "L2 sandboxed WebAssembly (wasmtime JIT / optional wasmi) File->File virtual transcoding operator for AnyMount"
 
 [features]

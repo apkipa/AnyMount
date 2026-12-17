@@ -3,6 +3,7 @@ name = "anymount-source-memfs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure-Rust zero-unsafe in-memory VFS source (MemFs) for AnyMount"
 
 [features]

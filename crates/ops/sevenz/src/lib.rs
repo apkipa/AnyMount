@@ -3,7 +3,6 @@
 //! LZMA/LZMA2/BZip2/Deflate/PPMd/LZ4/Zstd/BCJ/Delta/AES-256, zero-copy `subrange` for unencrypted
 //! single-stream `COPY` blocks, and adaptive solid-block caching via the shared [`DecodedEntryCache`].
 
-use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -36,6 +35,19 @@ const MAX_CONTIGUOUS_CURSOR_GAP: u64 = 1024 * 1024;
 /// Upper bound on packed block size scanned synchronously for LZMA2 Reset-Chunk framing headers.
 const MAX_LZMA2_SCAN_PACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const LZMA2_SCAN_BUF_BYTES: usize = 512 * 1024;
+/// Structural 7z header ceiling for multi-million-file archives.
+const SEVENZ_MAX_ENTRIES: u64 = 16_000_000;
+const SEVENZ_MIN_HEADER_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
+fn build_sevenz_limits(memory_limit_bytes: u64) -> ArchiveLimits {
+    let mut limits = ArchiveLimits::memory(memory_limit_bytes);
+    let header_cap = memory_limit_bytes.max(SEVENZ_MIN_HEADER_BUDGET_BYTES);
+    limits.max_entries = SEVENZ_MAX_ENTRIES;
+    limits.max_total_coders = SEVENZ_MAX_ENTRIES;
+    limits.max_header_unpacked_bytes = header_cap;
+    limits.max_total_name_bytes = header_cap;
+    limits
+}
 
 /// Stateless positional [`ReadAt`] adapter over any random-access [`BlobPlan`] for
 /// [`PositionalLzma2Folder`] Reset-Chunk scanning and decoding.
@@ -259,7 +271,7 @@ impl fmt::Debug for SevenzToc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SevenzToc")
             .field("fingerprint", &self.fingerprint)
-            .field("entries", &self.tree.entries.len())
+            .field("entries", &self.tree.entry_count())
             .field("is_solid", &self.archive.is_solid)
             .field("block_streams", &self.block_streams)
             .field("approx_bytes", &self.approx_bytes)
@@ -347,7 +359,7 @@ fn verify_7z_block_password(
     ctx.cancel.check()?;
     let pw = make_password(password);
     let mut src = BlobPlanReadSeek::new(archive_plan.clone(), ctx.clone(), archive_size);
-    let limits = ArchiveLimits::memory(memory_limit_bytes);
+    let limits = build_sevenz_limits(memory_limit_bytes);
     let mut dec = BlockDecoder::with_limits(1, block_index, archive, &pw, &mut src, limits);
     dec.set_input_complete(true);
     const MAX_PROBE_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
@@ -403,7 +415,7 @@ fn open_sevenz_block_stream(
             let mut src = BlobPlanReadSeek::new(archive_plan, stream_ctx, archive_size);
             let pw = make_password(resolved_pw.as_deref());
 
-            let limits = ArchiveLimits::memory(toc.memory_limit_bytes);
+            let limits = build_sevenz_limits(toc.memory_limit_bytes);
             let threads = std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(1)
@@ -680,6 +692,10 @@ fn map_sevenz_err(err: sevenz_turbo::Error) -> VfsError {
         sevenz_turbo::Error::Io(ref io_err, _) if io_err.kind() == io::ErrorKind::Interrupted => {
             VfsError::cancelled()
         }
+        sevenz_turbo::Error::LimitExceeded { .. } => VfsError::new(
+            VfsErrorKind::OutOfSpace,
+            format!("7z exceeds configured memory_limit / structural limit: {err}"),
+        ),
         other => VfsError::corrupt_archive(format!("7z error: {other}")),
     }
 }
@@ -703,8 +719,8 @@ fn parse_7z_toc(
     }
     ctx.cancel.check()?;
 
-    let limits = ArchiveLimits::memory(memory_limit_bytes);
-    let (archive, matched_header_pw) =
+    let limits = build_sevenz_limits(memory_limit_bytes);
+    let (mut archive, matched_header_pw) =
         probe_password_pool(fp, &passwords, &password_cache, &ctx, true, |cand| {
             let mut src = BlobPlanReadSeek::new(plan.clone(), ctx.clone(), archive_size);
             let pw = make_password(cand);
@@ -721,8 +737,8 @@ fn parse_7z_toc(
         }
     }
 
-    let mut builder = ArchiveTreeBuilder::new(dup_policy);
-    let mut records = Vec::new();
+    let mut builder = ArchiveTreeBuilder::with_capacity(dup_policy, archive.files.len());
+    let mut records = Vec::with_capacity(archive.files.len());
 
     for (file_index, entry) in archive.files.iter().enumerate() {
         if entry.is_anti_item {
@@ -735,10 +751,7 @@ fn parse_7z_toc(
 
         let rec_idx = records.len();
         let ts = entry_timestamps(entry, fallback_ts);
-        if builder
-            .insert_file(&entry.name, rec_idx, entry.size, ts)?
-            .is_some()
-        {
+        if builder.insert_file(&entry.name, rec_idx, entry.size, ts)? {
             let block_index = archive
                 .stream_map
                 .file_block_index
@@ -764,11 +777,16 @@ fn parse_7z_toc(
     }
 
     let tree = builder.finish();
-    let valid_file_indices: HashSet<usize> = tree
-        .entries
-        .values()
-        .map(|meta| records[meta.entry_id].file_index)
-        .collect();
+    let mut valid_file_indices = vec![false; archive.files.len()];
+    for entry_id in tree.entry_ids() {
+        valid_file_indices[records[entry_id].file_index] = true;
+    }
+
+    // All paths now live inside the compact Arena `ArchiveTree`; release `sevenz-turbo`'s
+    // redundant per-entry `String` buffers immediately (`BlockDecoder` never reads `entry.name`).
+    for entry in &mut archive.files {
+        entry.name = String::new();
+    }
 
     let mut file_to_seg = vec![None; archive.files.len()];
     let mut block_segments = vec![Vec::new(); archive.blocks.len()];
@@ -786,7 +804,7 @@ fn parse_7z_toc(
                 entry_index: file_index,
                 stream_offset,
                 size: entry.size,
-                cacheable: valid_file_indices.contains(&file_index),
+                cacheable: valid_file_indices[file_index],
             });
             block_offsets[*bidx] = stream_offset.saturating_add(entry.size);
         }
@@ -827,7 +845,11 @@ fn parse_7z_toc(
         })
         .collect();
 
-    let approx_bytes = tree.approx_bytes() + archive.files.len() * 96 + records.len() * 56;
+    let seg_count: usize = block_segments.iter().map(Vec::len).sum();
+    let approx_bytes = tree.approx_bytes()
+        + archive.files.len() * std::mem::size_of::<sevenz_turbo::ArchiveEntry>()
+        + records.len() * std::mem::size_of::<SevenzEntryRecord>()
+        + seg_count * std::mem::size_of::<SolidStreamSegment>();
 
     let initial_resolved = matched_header_pw.map(Some);
     Ok(SevenzToc {

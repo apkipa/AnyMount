@@ -3,6 +3,7 @@ name = "dokan2-dl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure dynamic-loading FFI bindings for Windows Dokany 2.x (dokan2.dll) via libloading"
 
 [target.'cfg(windows)'.dependencies]

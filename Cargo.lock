@@ -155,11 +155,14 @@ version = "0.1.0"
 dependencies = [
  "anymount-core",
  "anymount-graph",
+ "async-lock",
  "flate-seek",
  "futures-lite",
+ "hashbrown 0.17.2",
  "moka",
  "parking_lot 0.13.0",
  "path-charset",
+ "rustc-hash",
  "serde",
  "tracing",
 ]

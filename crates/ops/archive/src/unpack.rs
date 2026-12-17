@@ -13,12 +13,12 @@ use anymount_core::{
 use path_charset::{CharsetPolicy, CrossEntropyDetector};
 
 use crate::{DEFAULT_DECODE_MEMORY_LIMIT, DEFAULT_SOLID_ORDER_GRACE_MS};
-use crate::cache::{ArchivePool, TocCacheKey, ends_with_suffix};
+use crate::cache::{ArchivePool, TocCacheKey, TocLoadGuard, ends_with_suffix};
 use crate::format::{
     ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveRegistry, ArchiveToc, PasswordList,
     SiblingBlob, SiblingResolver, validate_sibling_name,
 };
-use crate::tree::{ArchiveEntryMeta, DetectMode, DuplicateEntryPolicy};
+use crate::tree::{ArchiveDirChild, ArchiveEntryMeta, DetectMode, DuplicateEntryPolicy};
 
 const MAGIC_PROBE_BYTES: usize = 32;
 const MAX_NESTED_DEPTH: usize = 16;
@@ -126,6 +126,14 @@ impl UnpackPolicy {
     #[inline]
     fn matches_any_magic(&self, header: &[u8]) -> bool {
         self.formats.iter().any(|f| f.matches_magic(header))
+    }
+
+    #[inline]
+    fn find_format_by_id(&self, id: &str) -> Option<Arc<dyn ArchiveFormat>> {
+        self.formats
+            .iter()
+            .find(|f| f.id().eq_ignore_ascii_case(id))
+            .cloned()
     }
 
     /// Whether a nested entry inside an outer archive (`outer_recursive`) may itself be unpacked.
@@ -677,7 +685,6 @@ impl SiblingResolver for NestedSiblingResolver {
             .outer_toc
             .tree()
             .get_entry(&target, self.case_insensitive)
-            .cloned()
         else {
             return MaybeAsync::ready(Ok(None));
         };
@@ -724,7 +731,7 @@ impl SiblingResolver for NestedSiblingResolver {
             .outer_toc
             .tree()
             .get_entry(&target, self.case_insensitive)
-            .map(|rec| self.entry_fingerprint(rec));
+            .map(|rec| self.entry_fingerprint(&rec));
         MaybeAsync::ready(Ok(fp))
     }
 }
@@ -822,16 +829,22 @@ async fn parse_and_cache_toc(
     archive_size: u64,
     cache_key: TocCacheKey,
     siblings: Option<Arc<dyn SiblingResolver>>,
+    format_hint: Option<&'static str>,
 ) -> VfsResult<(u64, Arc<dyn ArchiveToc>)> {
-    let header = probe_header(archive_plan, ctx, Some(archive_size)).await?;
-    let format = policy
-        .select_format(&archive_meta.canonical_name, &header)
-        .ok_or_else(|| {
-            VfsError::corrupt_archive(format!(
-                "no registered archive format matched '{}'",
-                archive_meta.canonical_name
-            ))
-        })?;
+    let format = match format_hint.and_then(|id| policy.find_format_by_id(id)) {
+        Some(hinted) => hinted,
+        None => {
+            let header = probe_header(archive_plan, ctx, Some(archive_size)).await?;
+            policy
+                .select_format(&archive_meta.canonical_name, &header)
+                .ok_or_else(|| {
+                    VfsError::corrupt_archive(format!(
+                        "no registered archive format matched '{}'",
+                        archive_meta.canonical_name
+                    ))
+                })?
+        }
+    };
 
     let toc = format
         .parse_toc(
@@ -851,6 +864,32 @@ async fn parse_and_cache_toc(
     Ok((archive_size, toc))
 }
 
+enum TocLoadGate {
+    Hit(Arc<dyn ArchiveToc>),
+    Load(Option<TocLoadGuard>),
+}
+
+/// Acquires the per-key single-flight gate (when TOC caching is enabled) and re-checks the cache
+/// once the lock is held so concurrent cold misses on a large archive parse the TOC only once.
+async fn acquire_toc_load_gate(
+    node: &UnpackNode,
+    ctx: &IoCtx,
+    cache_key: TocCacheKey,
+    siblings: Option<&Arc<dyn SiblingResolver>>,
+) -> VfsResult<TocLoadGate> {
+    if node.pool.toc_budget_bytes() == 0 {
+        return Ok(TocLoadGate::Load(None));
+    }
+    let guard = node.pool.lock_toc_load(cache_key, ctx).await?;
+    if let Some(toc) = node.pool.peek_toc(cache_key)
+        && sibling_deps_valid(&toc, siblings, ctx).await?
+    {
+        return Ok(TocLoadGate::Hit(toc));
+    }
+    Ok(TocLoadGate::Load(Some(guard)))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn load_toc_for_blob(
     node: &UnpackNode,
     ctx: &IoCtx,
@@ -858,12 +897,17 @@ async fn load_toc_for_blob(
     archive_meta: &NodeMeta,
     archive_plan: &BlobPlan,
     siblings: Option<Arc<dyn SiblingResolver>>,
+    format_hint: Option<&'static str>,
 ) -> VfsResult<(u64, Arc<dyn ArchiveToc>)> {
     let (fp, archive_size, cache_key, cached) =
         try_cached_toc_for_meta(node, ctx, policy, archive_meta, siblings.as_ref()).await?;
     if let Some(toc) = cached {
         return Ok((archive_size, toc));
     }
+    let _load_guard = match acquire_toc_load_gate(node, ctx, cache_key, siblings.as_ref()).await? {
+        TocLoadGate::Hit(toc) => return Ok((archive_size, toc)),
+        TocLoadGate::Load(guard) => guard,
+    };
     parse_and_cache_toc(
         node,
         ctx,
@@ -874,6 +918,7 @@ async fn load_toc_for_blob(
         archive_size,
         cache_key,
         siblings,
+        format_hint,
     )
     .await
 }
@@ -916,6 +961,7 @@ async fn resolve_archive_chain(
             &matched.meta,
             &plan,
             cur_siblings.clone(),
+            None,
         )
         .await?;
         (matched.meta, Some(plan), size, toc)
@@ -933,48 +979,58 @@ async fn resolve_archive_chain(
         if let Some(toc) = cached {
             (matched.meta, None, size, toc)
         } else {
-            let (opened_meta, plan) = node
-                .upstream
-                .open_read(ctx, cur_virtual_path.as_ref())
-                .await?;
-            let opened_fp = opened_meta.blob_fingerprint().ok_or_else(|| {
-                VfsError::new(
-                    VfsErrorKind::NotADirectory,
-                    "matched archive path is not a Blob",
-                )
-            })?;
-            let opened_size = opened_meta
-                .blob_size()
-                .ok_or_else(|| VfsError::corrupt_archive("unpack requires known archive size"))?;
-            let opened_key = TocCacheKey {
-                fingerprint: opened_fp,
-                options_tag: cur_policy.toc_cache_tag,
-            };
-            let (final_size, toc) = if opened_key == missed_key {
-                parse_and_cache_toc(
-                    node,
-                    ctx,
-                    &cur_policy,
-                    &opened_meta,
-                    &plan,
-                    opened_fp,
-                    opened_size,
-                    opened_key,
-                    cur_siblings.clone(),
-                )
-                .await?
-            } else {
-                load_toc_for_blob(
-                    node,
-                    ctx,
-                    &cur_policy,
-                    &opened_meta,
-                    &plan,
-                    cur_siblings.clone(),
-                )
-                .await?
-            };
-            (opened_meta, Some(plan), final_size, toc)
+            // Single-flight gate prevents concurrent requests on a cold large archive from
+            // parsing the same TOC in parallel.
+            match acquire_toc_load_gate(node, ctx, missed_key, cur_siblings.as_ref()).await? {
+                TocLoadGate::Hit(toc) => (matched.meta, None, size, toc),
+                TocLoadGate::Load(load_guard) => {
+                    let (opened_meta, plan) = node
+                        .upstream
+                        .open_read(ctx, cur_virtual_path.as_ref())
+                        .await?;
+                    let opened_fp = opened_meta.blob_fingerprint().ok_or_else(|| {
+                        VfsError::new(
+                            VfsErrorKind::NotADirectory,
+                            "matched archive path is not a Blob",
+                        )
+                    })?;
+                    let opened_size = opened_meta.blob_size().ok_or_else(|| {
+                        VfsError::corrupt_archive("unpack requires known archive size")
+                    })?;
+                    let opened_key = TocCacheKey {
+                        fingerprint: opened_fp,
+                        options_tag: cur_policy.toc_cache_tag,
+                    };
+                    let (final_size, toc) = if opened_key == missed_key {
+                        parse_and_cache_toc(
+                            node,
+                            ctx,
+                            &cur_policy,
+                            &opened_meta,
+                            &plan,
+                            opened_fp,
+                            opened_size,
+                            opened_key,
+                            cur_siblings.clone(),
+                            None,
+                        )
+                        .await?
+                    } else {
+                        drop(load_guard);
+                        load_toc_for_blob(
+                            node,
+                            ctx,
+                            &cur_policy,
+                            &opened_meta,
+                            &plan,
+                            cur_siblings.clone(),
+                            None,
+                        )
+                        .await?
+                    };
+                    (opened_meta, Some(plan), final_size, toc)
+                }
+            }
         }
     };
     let mut rem = matched.inner_path;
@@ -1072,6 +1128,7 @@ async fn resolve_archive_chain(
             &next_meta,
             &next_plan,
             next_siblings.clone(),
+            rec.format_hint,
         )
         .await?;
         cur_meta = next_meta;
@@ -1121,39 +1178,46 @@ async fn find_nested_split(
             if !policy.enabled || !policy.allows_nested_unpack(outer_recursive) {
                 return Ok(None);
             }
-            let matched = match policy.detect_mode {
-                DetectMode::Suffix => policy.matches_suffix(seg),
-                DetectMode::Magic => {
-                    if rec.size == 0 {
-                        false
-                    } else {
-                        if archive_plan.is_none() {
-                            let (_, opened_plan) = node
-                                .upstream
-                                .open_read(ctx, outer_virtual_path.as_ref())
+            let matched = if rec
+                .format_hint
+                .is_some_and(|hint| policy.find_format_by_id(hint).is_some())
+            {
+                true
+            } else {
+                match policy.detect_mode {
+                    DetectMode::Suffix => policy.matches_suffix(seg),
+                    DetectMode::Magic => {
+                        if rec.size == 0 {
+                            false
+                        } else {
+                            if archive_plan.is_none() {
+                                let (_, opened_plan) = node
+                                    .upstream
+                                    .open_read(ctx, outer_virtual_path.as_ref())
+                                    .await?;
+                                *archive_plan = Some(opened_plan);
+                            }
+                            let plan_ref = archive_plan
+                                .as_ref()
+                                .expect("archive_plan initialized above");
+                            let entry_plan = Arc::clone(toc)
+                                .open_entry_with_siblings(
+                                    &rec,
+                                    plan_ref.clone(),
+                                    archive_size,
+                                    siblings.cloned(),
+                                    ctx,
+                                )
                                 .await?;
-                            *archive_plan = Some(opened_plan);
+                            let hdr = probe_header(&entry_plan, ctx, Some(rec.size)).await?;
+                            policy.matches_any_magic(&hdr)
                         }
-                        let plan_ref = archive_plan
-                            .as_ref()
-                            .expect("archive_plan initialized above");
-                        let entry_plan = Arc::clone(toc)
-                            .open_entry_with_siblings(
-                                rec,
-                                plan_ref.clone(),
-                                archive_size,
-                                siblings.cloned(),
-                                ctx,
-                            )
-                            .await?;
-                        let hdr = probe_header(&entry_plan, ctx, Some(rec.size)).await?;
-                        policy.matches_any_magic(&hdr)
                     }
                 }
             };
             return if matched {
                 Ok(Some((
-                    rec.clone(),
+                    rec,
                     join_remaining(iter)?,
                     virtual_prefix,
                     policy.clone(),
@@ -1512,6 +1576,12 @@ async fn is_nested_entry_archive(
     if !policy.enabled || !policy.allows_nested_unpack(resolved.policy.recursive) {
         return false;
     }
+    if rec
+        .format_hint
+        .is_some_and(|hint| policy.find_format_by_id(hint).is_some())
+    {
+        return true;
+    }
     match policy.detect_mode {
         DetectMode::Suffix => rec
             .path
@@ -1554,10 +1624,11 @@ async fn lookup_inside_resolved(
     let toc = Arc::clone(&resolved.toc);
     let tree = toc.tree();
     if let Some(rec) = tree.get_entry(&resolved.inner_path, ci) {
-        let as_tree = is_nested_entry_archive(node, ctx, resolved, rec).await;
-        return Ok(entry_meta_to_node_meta(node, resolved, rec, as_tree));
+        let as_tree = is_nested_entry_archive(node, ctx, resolved, &rec).await;
+        return Ok(entry_meta_to_node_meta(node, resolved, &rec, as_tree));
     }
-    if let Some((canonical_dir, _)) = tree.get_dir(&resolved.inner_path, ci) {
+    if let Some(dir) = tree.get_dir(&resolved.inner_path, ci) {
+        let canonical_dir = dir.canonical_path();
         let name: Arc<str> = Arc::from(canonical_dir.as_ref().file_name().unwrap_or(""));
         return Ok(dir_node_meta(node, resolved, canonical_dir.as_ref(), name));
     }
@@ -1576,7 +1647,7 @@ async fn list_inside_resolved(
     let ci = node.is_case_insensitive();
     let toc = Arc::clone(&resolved.toc);
     let tree = toc.tree();
-    let Some((canonical_dir, children)) = tree.get_dir(&resolved.inner_path, ci) else {
+    let Some(dir) = tree.get_dir(&resolved.inner_path, ci) else {
         if tree.get_entry(&resolved.inner_path, ci).is_some() {
             return Err(VfsError::new(
                 VfsErrorKind::NotADirectory,
@@ -1591,20 +1662,24 @@ async fn list_inside_resolved(
             resolved.inner_path
         )));
     };
+    let canonical_dir = dir.canonical_path();
     let cap = limit.unwrap_or(usize::MAX);
-    let mut out = Vec::with_capacity(children.len().min(cap));
-    for (name, &is_dir) in children {
+    let mut out = Vec::with_capacity(dir.len().min(cap));
+    for child in dir.children() {
         if out.len() >= cap {
             break;
         }
         ctx.cancel.check()?;
-        let child_p = canonical_dir.join_segment(name)?;
-        if is_dir {
-            out.push(dir_node_meta(node, resolved, child_p.as_ref(), Arc::clone(name)));
-        } else {
-            let rec = &tree.entries[&child_p];
-            let as_tree = is_nested_entry_archive(node, ctx, resolved, rec).await;
-            out.push(entry_meta_to_node_meta(node, resolved, rec, as_tree));
+        match child {
+            ArchiveDirChild::Dir { name } => {
+                let child_p = canonical_dir.join_segment(name)?;
+                out.push(dir_node_meta(node, resolved, child_p.as_ref(), Arc::from(name)));
+            }
+            ArchiveDirChild::File { file_idx } => {
+                let rec = dir.file_meta(file_idx, &canonical_dir)?;
+                let as_tree = is_nested_entry_archive(node, ctx, resolved, &rec).await;
+                out.push(entry_meta_to_node_meta(node, resolved, &rec, as_tree));
+            }
         }
     }
     Ok(out)
@@ -1636,7 +1711,7 @@ async fn open_inside_resolved(
             resolved.inner_path
         )));
     };
-    if is_nested_entry_archive(node, ctx, resolved, rec).await {
+    if is_nested_entry_archive(node, ctx, resolved, &rec).await {
         return Err(VfsError::new(
             VfsErrorKind::IsADirectory,
             "nested archive is projected as a directory",
@@ -1644,10 +1719,10 @@ async fn open_inside_resolved(
     }
 
     let archive_plan = ensure_archive_plan(node, ctx, resolved).await?.clone();
-    let meta = entry_meta_to_node_meta(node, resolved, rec, false);
+    let meta = entry_meta_to_node_meta(node, resolved, &rec, false);
     let plan = Arc::clone(&resolved.toc)
         .open_entry_with_siblings(
-            rec,
+            &rec,
             archive_plan,
             resolved.archive_size,
             resolved.siblings.clone(),

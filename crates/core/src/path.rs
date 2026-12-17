@@ -272,7 +272,11 @@ fn parse_with_pred(raw: &str, is_sep: impl Fn(char) -> bool) -> VfsResult<VfsPat
     if raw.bytes().any(|b| b == 0) {
         return Err(VfsError::invalid_path("path contains NUL byte"));
     }
-    let mut out = String::new();
+    if raw.is_empty() {
+        return Ok(VfsPath::root());
+    }
+
+    let mut out = String::with_capacity(raw.len());
     for seg in raw.split(&is_sep) {
         if seg.is_empty() || seg == "." {
             continue;

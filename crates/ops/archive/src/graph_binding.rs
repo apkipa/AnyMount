@@ -645,16 +645,16 @@ pub fn register_with_home(
                 duplicate_entry_param_descriptor().advanced(),
                 ParamDescriptor::byte_size("toc_budget", "TOC budget")
                     .advanced()
-                    .default_str("64 MiB")
-                    .placeholder("64 MiB"),
+                    .default_str("256 MiB")
+                    .placeholder("256 MiB"),
                 ParamDescriptor::byte_size("decode_budget", "Decode budget")
                     .advanced()
                     .default_str("128 MiB")
                     .placeholder("128 MiB"),
                 ParamDescriptor::byte_size("memory_limit", "Memory limit")
                     .advanced()
-                    .default_str("256 MiB")
-                    .placeholder("256 MiB"),
+                    .default_str("1 GiB")
+                    .placeholder("1 GiB"),
                 ParamDescriptor::integer("solid_order_grace_ms", "Solid read coalesce grace (ms)")
                     .advanced()
                     .default_int(DEFAULT_SOLID_ORDER_GRACE_MS as i64)

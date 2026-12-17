@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use anymount_archive::{
     ArchiveEntryMeta, ArchiveFormat, ArchiveInput, ArchiveParseOpts, ArchiveToc, ArchiveTree,
-    ArchiveTreeBuilder, BlobPlanReadSeek, DecodedEntryCache, DecodedEntryKey, probe_password_pool,
+    ArchiveTreeBuilder, BlobPlanReadSeek, DecodedEntryCache, DecodedEntryKey, ends_with_suffix,
+    probe_password_pool,
 };
 use anymount_core::{
     BlobFingerprint, BlobPlan, BlobReader, Bytes, IoCtx, LogicalRange, MaybeAsync, NodeKey,
@@ -36,6 +37,18 @@ const BLOCK_INFO_NEED_PADDING_AT_START_FLAG: u32 = 0x200;
 const ARCHIVE_UNITYCN_NEW_FLAG: u32 = 0x400;
 const ARCHIVE_UNITYCN_OLD_FLAG: u32 = 0x200;
 const BLOCK_ENCRYPTED_FLAG: u32 = 0x100;
+/// UnityFS `DirectoryInfo.flags` bit marking an inner entry as a Unity `SerializedFile`.
+const NODE_FLAG_SERIALIZED_FILE: u32 = 0x4;
+
+/// Returns `true` when UnityFS `DirectoryInfo` explicitly marks this entry as a `SerializedFile`
+/// (excluding raw streamed resource companions `.resS` / `.resource` even if a third-party packer
+/// mistakenly set the flag bit).
+#[inline]
+fn is_serialized_file_node(path: &str, flags: u32) -> bool {
+    (flags & NODE_FLAG_SERIALIZED_FILE) != 0
+        && !ends_with_suffix(path, ".resS", false)
+        && !ends_with_suffix(path, ".resource", false)
+}
 
 /// Layer 1 UnityFS AssetBundle container format (`"unityfs"`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -240,7 +253,7 @@ fn align_reader<R: Seek>(r: &mut R, align: u64) -> VfsResult<()> {
     Ok(())
 }
 
-type ParsedBundleMeta = (u64, Vec<BlockSpan>, Vec<(String, u64, u64)>);
+type ParsedBundleMeta = (u64, Vec<BlockSpan>, Vec<(String, u64, u64, u32)>);
 
 /// Directly parses standard unencrypted UnityFS v6/v7/v8 bundles (returning `PermissionDenied`
 /// if UnityCN archive encryption flags are set so the caller falls back to `rabex` + key pool).
@@ -354,10 +367,10 @@ fn parse_standard_unityfs<R: Read + Seek>(r: &mut R) -> VfsResult<ParsedBundleMe
     for _ in 0..node_count {
         let offset = read_be_i64(&mut cur)?;
         let size = read_be_i64(&mut cur)?;
-        let _nflags = read_be_u32(&mut cur)?;
+        let nflags = read_be_u32(&mut cur)?;
         let path = read_cstr(&mut cur, 4096)?;
         if offset >= 0 && size >= 0 {
-            files.push((path, offset as u64, size as u64));
+            files.push((path, offset as u64, size as u64, nflags));
         }
     }
 
@@ -852,10 +865,10 @@ impl ArchiveFormat for UnityFsFormat {
                             stored_off = stored_off.saturating_add(b.compressed_size as u64);
                             uncomp_off = uncomp_off.saturating_add(b.uncompressed_size as u64);
                         }
-                        let files: Vec<(String, u64, u64)> = reader
+                        let files: Vec<(String, u64, u64, u32)> = reader
                             .files()
                             .iter()
-                            .map(|f| (f.path.clone(), f.offset as u64, f.size as u64))
+                            .map(|f| (f.path.clone(), f.offset as u64, f.size as u64, f.flags))
                             .collect();
                         Ok((data_offset, blocks, files))
                     },
@@ -864,9 +877,9 @@ impl ArchiveFormat for UnityFsFormat {
                 let (data_offset, blocks, files) = parsed;
                 let unitycn_key = matched_pw.as_deref().and_then(parse_unitycn_key);
 
-                let mut builder = ArchiveTreeBuilder::new(opts_c.duplicate_policy);
+                let mut builder = ArchiveTreeBuilder::with_capacity(opts_c.duplicate_policy, files.len());
                 let mut entries = Vec::with_capacity(files.len());
-                for (raw_path, offset, size) in files {
+                for (raw_path, offset, size, nflags) in files {
                     ctx_c.cancel.check()?;
                     let entry_id = entries.len();
                     let normalized = raw_path.trim_start_matches(['/', '\\']);
@@ -875,10 +888,15 @@ impl ArchiveFormat for UnityFsFormat {
                     } else {
                         normalized.to_string()
                     };
-                    if builder
-                        .insert_file(&display_path, entry_id, size, input.timestamps)?
-                        .is_some()
-                    {
+                    let format_hint =
+                        is_serialized_file_node(&display_path, nflags).then_some("unity_assets");
+                    if builder.insert_file_with_format_hint(
+                        &display_path,
+                        entry_id,
+                        size,
+                        input.timestamps,
+                        format_hint,
+                    )? {
                         entries.push(UnityFsEntry {
                             raw_path,
                             offset,

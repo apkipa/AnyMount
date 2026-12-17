@@ -3,6 +3,7 @@ name = "anymount-archive"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
@@ -16,9 +17,12 @@ graph = ["dep:anymount-graph", "dep:serde", "anymount-core/serde"]
 anymount-core = { workspace = true, features = ["rules"] }
 path-charset.workspace = true
 anymount-graph = { workspace = true, optional = true }
+async-lock.workspace = true
 flate-seek = { workspace = true, optional = true }
 futures-lite.workspace = true
+hashbrown.workspace = true
 moka.workspace = true
 parking_lot.workspace = true
+rustc-hash.workspace = true
 serde = { workspace = true, optional = true }
 tracing.workspace = true

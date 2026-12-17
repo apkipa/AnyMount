@@ -3,6 +3,7 @@ name = "anymount-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Thin Windows desktop launcher and system-tray remote controller for the AnyMount daemon"
 
 [[bin]]

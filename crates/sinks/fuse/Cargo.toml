@@ -3,6 +3,7 @@ name = "anymount-sink-fuse"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Async Linux FUSE3 mount sink powered by fuse3 (Tokio + unprivileged fusermount3) for AnyMount"
 
 [features]

@@ -3,6 +3,7 @@ name = "anymount-op-zip"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Streaming ZIP/ZIP64/SFX archive format driver powered by rawzip and flate2/zlib-rs for AnyMount"
 
 [dependencies]

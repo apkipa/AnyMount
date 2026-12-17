@@ -3,6 +3,7 @@ name = "anymount-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Core pure-Rust types, traits, BlobPlan IR, L1-tiled KernelChain, and BlobExecutor for AnyMount"
 
 [features]

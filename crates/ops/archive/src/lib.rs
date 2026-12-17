@@ -9,9 +9,9 @@
 //! optional header-magic detection for extensionless archives, shared cache budgets, and
 //! arbitrary-order recursive archive nesting (e.g. `outer.7z/inner.zip/deep.rar/file.txt`).
 
-pub const DEFAULT_TOC_BUDGET: usize = 64 * 1024 * 1024;
+pub const DEFAULT_TOC_BUDGET: usize = 256 * 1024 * 1024;
 pub const DEFAULT_DECODE_BUDGET: usize = 128 * 1024 * 1024;
-pub const DEFAULT_DECODE_MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_DECODE_MEMORY_LIMIT: u64 = 1024 * 1024 * 1024;
 /// Default grace window (ms) for coalescing out-of-order overlapped mid-entry reads on solid
 /// streams (covers microsecond-to-low-millisecond `CopyFileEx` / `block_cache` tile gaps without
 /// penalizing genuine random seeks).
@@ -51,6 +51,7 @@ pub use stream::{
     SolidStreamSegment, read_plan_blocking, slice_bytes,
 };
 pub use tree::{
-    ArchiveEntryMeta, ArchiveTree, ArchiveTreeBuilder, DetectMode, DuplicateEntryPolicy,
+    ArchiveDirChild, ArchiveDirView, ArchiveEntryMeta, ArchiveTree, ArchiveTreeBuilder, DetectMode,
+    DuplicateEntryPolicy,
 };
 pub use unpack::{UnpackNode, UnpackPolicy, UnpackPolicyPatch};

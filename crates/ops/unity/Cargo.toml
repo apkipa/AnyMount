@@ -3,6 +3,7 @@ name = "anymount-op-unity"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Unity AssetBundle (UnityFS) and SerializedFile (.assets) format drivers for AnyMount unpack"
 
 [dependencies]

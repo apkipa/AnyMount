@@ -3,6 +3,7 @@ name = "anymount-source-local"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Native OS local filesystem source (Windows NT/IOCP and Linux/Unix rustix/openat2) for AnyMount"
 
 [features]

@@ -3,6 +3,7 @@ name = "anymount-sink-webdav"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Async WebDAV RFC 4918 mount sink powered by dav-server and hyper for AnyMount"
 
 [features]

@@ -3,6 +3,7 @@ name = "anymount-op-rar"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure-Rust Apache-2.0 RAR (RAR 1.3-5/7, solid, AES) archive format driver powered by rars for AnyMount"
 
 [dependencies]

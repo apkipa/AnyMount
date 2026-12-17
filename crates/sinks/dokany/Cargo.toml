@@ -3,6 +3,7 @@ name = "anymount-sink-dokany"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Windows Dokany 2.x (dokan2.dll) virtual drive mount sink for AnyMount"
 
 [features]

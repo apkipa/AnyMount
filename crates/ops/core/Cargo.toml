@@ -3,6 +3,7 @@ name = "anymount-ops"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Core pure-Rust VFS operators (read_only, sub_tree, sub_range, xor, filter, combine, overlay, name_sanitizer) for AnyMount"
 
 [features]

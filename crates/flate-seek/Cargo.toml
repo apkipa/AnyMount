@@ -3,6 +3,7 @@ name = "flate-seek"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Safe Sans-I/O seekable DEFLATE/Zlib inflate primitives with zran block-boundary checkpoints and inflateCopy fallback powered by zlib-rs"
 
 [dependencies]

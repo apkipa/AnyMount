@@ -1124,10 +1124,7 @@ impl ArchiveFormat for UnityAssetsFormat {
                         let ext = if is_utf8 { ".txt" } else { ".bytes" };
                         let vpath = alloc_unique("TextAsset", &stem, ext, obj.m_PathID);
                         let eid = entries.len();
-                        if builder
-                            .insert_file(&vpath, eid, script_len, input.timestamps)?
-                            .is_some()
-                        {
+                        if builder.insert_file(&vpath, eid, script_len, input.timestamps)? {
                             entries.push(UnityAssetEntry::ArchiveSlice {
                                 offset: script_off,
                                 size: script_len,
@@ -1179,10 +1176,7 @@ impl ArchiveFormat for UnityAssetsFormat {
                                 };
                                 let vpath = alloc_unique(&class_name, &stem, ext, obj.m_PathID);
                                 let eid = entries.len();
-                                if builder
-                                    .insert_file(&vpath, eid, out_size, input.timestamps)?
-                                    .is_some()
-                                {
+                                if builder.insert_file(&vpath, eid, out_size, input.timestamps)? {
                                     entries.push(UnityAssetEntry::SiblingSlice {
                                         sibling_name: Arc::from(sib_base),
                                         offset: sref.offset,
@@ -1217,10 +1211,7 @@ impl ArchiveFormat for UnityAssetsFormat {
                             };
                             let vpath = alloc_unique(&class_name, &stem, ext, obj.m_PathID);
                             let eid = entries.len();
-                            if builder
-                                .insert_file(&vpath, eid, out_size, input.timestamps)?
-                                .is_some()
-                            {
+                            if builder.insert_file(&vpath, eid, out_size, input.timestamps)? {
                                 entries.push(UnityAssetEntry::ArchiveSlice {
                                     offset: blob_off,
                                     size: blob_len,
@@ -1248,10 +1239,12 @@ impl ArchiveFormat for UnityAssetsFormat {
                                     let vpath =
                                         alloc_unique(&class_name, &stem, ".meta.json", obj.m_PathID);
                                     let eid = entries.len();
-                                    if builder
-                                        .insert_file(&vpath, eid, json_len as u64, input.timestamps)?
-                                        .is_some()
-                                    {
+                                    if builder.insert_file(
+                                        &vpath,
+                                        eid,
+                                        json_len as u64,
+                                        input.timestamps,
+                                    )? {
                                         inline_bytes_total += json_len;
                                         entries.push(UnityAssetEntry::InlineBytes(Bytes::from(
                                             json_vec,
@@ -1269,10 +1262,7 @@ impl ArchiveFormat for UnityAssetsFormat {
                         .unwrap_or(fallback_stem);
                     let vpath = format!("{class_name}/{stem}__{}.bin", obj.m_PathID);
                     let eid = entries.len();
-                    if builder
-                        .insert_file(&vpath, eid, obj_sz, input.timestamps)?
-                        .is_some()
-                    {
+                    if builder.insert_file(&vpath, eid, obj_sz, input.timestamps)? {
                         entries.push(UnityAssetEntry::ArchiveSlice {
                             offset: obj_off,
                             size: obj_sz,
@@ -1315,10 +1305,12 @@ impl ArchiveFormat for UnityAssetsFormat {
                 );
                 let manifest_len = manifest_bytes.len();
                 let mid = entries.len();
-                if builder
-                    .insert_file("_manifest.json", mid, manifest_len as u64, input.timestamps)?
-                    .is_some()
-                {
+                if builder.insert_file(
+                    "_manifest.json",
+                    mid,
+                    manifest_len as u64,
+                    input.timestamps,
+                )? {
                     inline_bytes_total += manifest_len;
                     entries.push(UnityAssetEntry::InlineBytes(manifest_bytes));
                 }

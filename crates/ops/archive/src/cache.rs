@@ -1,12 +1,15 @@
 //! Bounded pure-memory TOC and decoded-entry `moka` cache pools plus deterministic cache-key helpers.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
-use anymount_core::{BlobFingerprint, Bytes, NodeKey};
+use anymount_core::{BlobFingerprint, Bytes, IoCtx, NodeKey, VfsError, VfsResult};
+use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
+use parking_lot::Mutex;
 use path_charset::CharsetPolicy;
+use rustc_hash::FxHashMap;
 
 #[cfg(feature = "flate")]
 use crate::flate::DeflateSeekIndex;
@@ -76,6 +79,7 @@ impl DecodedEntryCache {
     pub fn new(budget_bytes: usize) -> Arc<Self> {
         let cache = Cache::builder()
             .max_capacity(budget_bytes as u64)
+            .eviction_policy(EvictionPolicy::lru())
             .weigher(|_k: &CacheItemKey, v: &CacheItemValue| v.weight_bytes())
             .build();
         Arc::new(Self {
@@ -307,10 +311,27 @@ impl PasswordProbeCache {
 pub struct ArchivePool {
     toc_budget_bytes: usize,
     tocs: Cache<TocCacheKey, Arc<dyn ArchiveToc>>,
+    /// Per-key single-flight gates coalescing concurrent cold TOC parses (e.g. Explorer opening
+    /// multiple handles into a large `.7z` simultaneously). Entries auto-prune when unreferenced.
+    in_flight_tocs: Mutex<FxHashMap<TocCacheKey, Weak<async_lock::Mutex<()>>>>,
     decoded: Arc<DecodedEntryCache>,
     passwords: Arc<PasswordProbeCache>,
     toc_hits: AtomicU64,
     toc_misses: AtomicU64,
+}
+
+/// RAII guard holding the per-key single-flight TOC parse lock; cleans up its map slot on drop.
+pub(crate) struct TocLoadGuard {
+    pool: Arc<ArchivePool>,
+    key: TocCacheKey,
+    lock: Option<async_lock::MutexGuardArc<()>>,
+}
+
+impl Drop for TocLoadGuard {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        self.pool.prune_in_flight_slot(self.key);
+    }
 }
 
 impl fmt::Debug for ArchivePool {
@@ -324,15 +345,25 @@ impl fmt::Debug for ArchivePool {
 
 impl ArchivePool {
     pub fn new(toc_budget_bytes: usize, decode_budget_bytes: usize) -> Arc<Self> {
+        // Clamp per-entry weigher to `toc_budget_bytes` (when > 0) so a single legitimate giant
+        // archive (e.g. a million-entry `.7z`) stays cached as the sole active TOC instead of
+        // being rejected on every insert and re-parsed from scratch on every VFS call, while LRU
+        // immediately evicts it once another archive is opened.
+        // Always use `EvictionPolicy::lru()` rather than `moka`'s default TinyLFU: in variable-
+        // weight caches, TinyLFU caps candidate frequency at 15 while summing victim frequencies,
+        // permanently rejecting large TOCs whenever many small archives are already cached.
+        let max_weight = toc_budget_bytes.clamp(1, u32::MAX as usize);
         let tocs = Cache::builder()
             .max_capacity(toc_budget_bytes as u64)
-            .weigher(|_k: &TocCacheKey, toc: &Arc<dyn ArchiveToc>| {
-                toc.approx_bytes().max(1).min(u32::MAX as usize) as u32
+            .eviction_policy(EvictionPolicy::lru())
+            .weigher(move |_k: &TocCacheKey, toc: &Arc<dyn ArchiveToc>| {
+                toc.approx_bytes().clamp(1, max_weight) as u32
             })
             .build();
         Arc::new(Self {
             toc_budget_bytes,
             tocs,
+            in_flight_tocs: Mutex::new(FxHashMap::default()),
             decoded: DecodedEntryCache::new(decode_budget_bytes),
             passwords: PasswordProbeCache::new(),
             toc_hits: AtomicU64::new(0),
@@ -382,6 +413,71 @@ impl ArchivePool {
         self.decoded.seek_hits()
     }
 
+    fn prune_in_flight_slot(&self, key: TocCacheKey) {
+        let mut map = self.in_flight_tocs.lock();
+        if map.get(&key).is_some_and(|w| w.strong_count() == 0) {
+            map.remove(&key);
+        }
+    }
+
+    /// Acquires a per-key async single-flight gate so concurrent cold misses for the same
+    /// `(BlobFingerprint, options_tag)` parse the TOC once instead of stampeding. Cancellation-
+    /// safe: a cancelled waiter leaves immediately and never blocks or poisons sibling waiters.
+    pub(crate) async fn lock_toc_load(
+        self: &Arc<Self>,
+        key: TocCacheKey,
+        ctx: &IoCtx,
+    ) -> VfsResult<TocLoadGuard> {
+        ctx.cancel.check()?;
+        let mu = {
+            let mut map = self.in_flight_tocs.lock();
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(async_lock::Mutex::new(()));
+                map.insert(key, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+
+        // Ensure `in_flight_tocs` is pruned even if this future is dropped while awaiting the lock.
+        struct CancelCleanup<'a> {
+            pool: &'a ArchivePool,
+            key: TocCacheKey,
+            mu: Option<Arc<async_lock::Mutex<()>>>,
+        }
+        impl Drop for CancelCleanup<'_> {
+            fn drop(&mut self) {
+                if let Some(mu) = self.mu.take() {
+                    drop(mu);
+                    self.pool.prune_in_flight_slot(self.key);
+                }
+            }
+        }
+
+        let mut cleanup = CancelCleanup {
+            pool: self,
+            key,
+            mu: Some(mu),
+        };
+        let lock_fut = Arc::clone(cleanup.mu.as_ref().expect("mu present")).lock_arc();
+        let cancel_fut = ctx.cancel.cancelled();
+        let guard = futures_lite::future::or(async move { Ok(lock_fut.await) }, async move {
+            cancel_fut.await;
+            Err(VfsError::cancelled())
+        })
+        .await?;
+
+        // Disarm `CancelCleanup`: `guard` owns its own `Arc<Mutex<()>>`, and `TocLoadGuard::drop`
+        // will prune the map slot once the lock is released.
+        cleanup.mu = None;
+        Ok(TocLoadGuard {
+            pool: Arc::clone(self),
+            key,
+            lock: Some(guard),
+        })
+    }
+
     pub(crate) fn get_toc(&self, key: TocCacheKey) -> Option<Arc<dyn ArchiveToc>> {
         if self.toc_budget_bytes == 0 {
             return None;
@@ -398,8 +494,19 @@ impl ArchivePool {
         }
     }
 
+    /// Re-checks the TOC cache without double-counting misses (used after acquiring the single-
+    /// flight load lock).
+    pub(crate) fn peek_toc(&self, key: TocCacheKey) -> Option<Arc<dyn ArchiveToc>> {
+        if self.toc_budget_bytes == 0 {
+            return None;
+        }
+        let hit = self.tocs.get(&key)?;
+        self.toc_hits.fetch_add(1, Ordering::Relaxed);
+        Some(hit)
+    }
+
     pub(crate) fn insert_toc(&self, key: TocCacheKey, toc: Arc<dyn ArchiveToc>) {
-        if self.toc_budget_bytes == 0 || toc.approx_bytes() > self.toc_budget_bytes {
+        if self.toc_budget_bytes == 0 {
             return;
         }
         self.tocs.insert(key, toc);
@@ -433,5 +540,139 @@ pub fn ends_with_suffix(name: &str, suffix: &str, match_case: bool) -> bool {
         let nb = name.as_bytes();
         let sb = suffix.as_bytes();
         nb.len() >= sb.len() && nb[nb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use anymount_core::{BlobPlan, CancelToken, MaybeAsync};
+
+    use super::*;
+    use crate::tree::{ArchiveEntryMeta, ArchiveTree, ArchiveTreeBuilder, DuplicateEntryPolicy};
+
+    #[derive(Debug)]
+    struct DummyToc {
+        tree: ArchiveTree,
+        bytes: usize,
+    }
+
+    impl DummyToc {
+        fn with_weight(bytes: usize) -> Arc<dyn ArchiveToc> {
+            Arc::new(Self {
+                tree: ArchiveTreeBuilder::new(DuplicateEntryPolicy::LastWins).finish(),
+                bytes,
+            })
+        }
+    }
+
+    impl ArchiveToc for DummyToc {
+        fn tree(&self) -> &ArchiveTree {
+            &self.tree
+        }
+
+        fn approx_bytes(&self) -> usize {
+            self.bytes
+        }
+
+        fn open_entry(
+            self: Arc<Self>,
+            _entry: &ArchiveEntryMeta,
+            _archive_plan: BlobPlan,
+            _archive_size: u64,
+            _ctx: &IoCtx,
+        ) -> MaybeAsync<VfsResult<BlobPlan>> {
+            MaybeAsync::ready(Ok(BlobPlan::from_memory(Bytes::new())))
+        }
+    }
+
+    fn key(id: u64) -> TocCacheKey {
+        TocCacheKey {
+            fingerprint: BlobFingerprint {
+                key: NodeKey::ROOT_SEED.derive(id),
+                size: Some(id),
+                modified: None,
+                changed: None,
+                transform_hash: 0,
+            },
+            options_tag: 1,
+        }
+    }
+
+    #[test]
+    fn lru_admits_heavy_toc_even_with_many_hot_small_tocs_and_retains_oversized_single_toc() {
+        let budget = 64 * 1024;
+        let pool = ArchivePool::new(budget, 0);
+
+        // Fill with 50 hot small TOCs (each hit 20x). Under TinyLFU, a subsequent heavy entry
+        // would be rejected because candidate freq (<=15) cannot beat the sum of victim freqs.
+        for i in 1..=50u64 {
+            let k = key(i);
+            pool.insert_toc(k, DummyToc::with_weight(1024));
+            for _ in 0..20 {
+                assert!(pool.get_toc(k).is_some());
+            }
+        }
+        let _ = pool.toc_usage();
+
+        // Heavy 40 KiB TOC must be admitted and survive housekeeping (`toc_usage`).
+        let heavy = key(1000);
+        pool.insert_toc(heavy, DummyToc::with_weight(40 * 1024));
+        let _ = pool.toc_usage();
+        assert!(
+            pool.get_toc(heavy).is_some(),
+            "LRU pool must retain heavy TOC after housekeeping"
+        );
+
+        // Single oversized TOC (> budget) stays cached as the active archive instead of thrashing,
+        // and is cleanly evicted when another archive is later opened.
+        let giant = key(2000);
+        pool.insert_toc(giant, DummyToc::with_weight(200 * 1024));
+        let (entries, _) = pool.toc_usage();
+        assert_eq!(entries, 1);
+        assert!(pool.get_toc(giant).is_some());
+
+        let next = key(2001);
+        pool.insert_toc(next, DummyToc::with_weight(4 * 1024));
+        let _ = pool.toc_usage();
+        assert!(pool.get_toc(next).is_some());
+        assert!(
+            pool.get_toc(giant).is_none(),
+            "oversized TOC must be evicted by LRU once another archive enters"
+        );
+    }
+
+    #[test]
+    fn toc_load_lock_coalesces_waiters_and_cleans_up_on_cancel() {
+        futures_lite::future::block_on(async {
+            let pool = ArchivePool::new(64 * 1024, 0);
+            let k = key(42);
+            let ctx = IoCtx::default();
+
+            let leader = pool.lock_toc_load(k, &ctx).await.unwrap();
+
+            // A cancelled waiter exits promptly without poisoning or leaking the slot.
+            let cancel_tok = CancelToken::new();
+            let waiter_ctx = IoCtx::new(cancel_tok.clone());
+            cancel_tok.cancel();
+            let err = pool.lock_toc_load(k, &waiter_ctx).await.err().unwrap();
+            assert_eq!(err.kind(), anymount_core::VfsErrorKind::Cancelled);
+
+            // Leader populates cache and drops lock; map slot must be pruned once unreferenced.
+            let parse_count = AtomicUsize::new(1);
+            pool.insert_toc(k, DummyToc::with_weight(1024));
+            drop(leader);
+            assert!(pool.in_flight_tocs.lock().is_empty());
+
+            // Follower acquires lock, sees cached TOC immediately, and skips parsing.
+            let follower = pool.lock_toc_load(k, &ctx).await.unwrap();
+            if pool.peek_toc(k).is_none() {
+                parse_count.fetch_add(1, Ordering::Relaxed);
+            }
+            drop(follower);
+            assert_eq!(parse_count.load(Ordering::Relaxed), 1);
+            assert!(pool.in_flight_tocs.lock().is_empty());
+        });
     }
 }

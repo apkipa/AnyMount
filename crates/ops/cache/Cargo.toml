@@ -3,6 +3,7 @@ name = "anymount-op-cache"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "LRU BlockCache and TTL MetaCache operators powered by moka for AnyMount"
 
 [features]

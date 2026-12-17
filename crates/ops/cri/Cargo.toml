@@ -3,6 +3,7 @@ name = "anymount-op-cri"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "CRIWARE native container drivers (cri_usm Sofdec2 zero-copy demuxer) for AnyMount unpack"
 
 [dependencies]

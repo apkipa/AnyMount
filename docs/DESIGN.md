@@ -432,7 +432,7 @@ pub trait MutableBlobHandle: Send + Sync {
 #### ③ 维度变换算子（Container Operators：`FsNode → FsNode`）
 | 节点类型 | 行为（`FsNode` 树内归档投影） | 读写性影响 | 核心职责 | 目标版本 |
 | :--- | :--- | :--- | :--- | :--- |
-| `unpack` | 单一融合归档算子（`anymount-archive::UnpackNode`）：按 `detect = "suffix" \| "magic"` 惰性将匹配归档投影为子 `Tree`，支持 `recursive = true` 任意顺序递归解包 | 降为 `ReadOnly` | **可插拔格式驱动层（`ArchiveFormat` / `ArchiveRegistry`，驱动不是 `FsNode`）**，单个算子统一分发已注册格式并共享一份 `ArchivePool`（`toc_budget` + `decode_budget`）与统一解码内存上限 `memory_limit`（默认 `256MB`），支持魔数优先识别（改名 `.pak` / 错后缀仍正确分发）与跨格式任意嵌套（如 `outer.7z/inner.zip/deep.rar`）：<br/>• `zip`（`anymount-op-zip`：`rawzip` + 共享 Sans-I/O `FlateStreamReader`/`DeflateSeekIndex`，ZIP/ZIP64/SFX、`0x7075` + Bit 11 + `0x5C` 安全编码检测、Store 零拷贝 `subrange`）；<br/>• `7z`（`anymount-op-7z`：`sevenz-turbo` Apache-2.0，纯 Rust 许可后端 + 多线程 LZMA2 解码 + Reset-Chunk 零字典跳点 + AES-256/固实块缓存 + `COPY` 零拷贝）；<br/>• `rar`（`anymount-op-rar`：`rars` Apache-2.0，RAR 1.3–5/7、固实批量缓存 + `ReadCancellation` 实时取消 + AES + 旧版编码检测 + Store 零拷贝）。每个格式驱动保持独立可选 Cargo feature 裁剪。 | v0.1 |
+| `unpack` | 单一融合归档算子（`anymount-archive::UnpackNode`）：按 `detect = "suffix" \| "magic"` 惰性将匹配归档投影为子 `Tree`，支持 `recursive = true` 任意顺序递归解包 | 降为 `ReadOnly` | **可插拔格式驱动层（`ArchiveFormat` / `ArchiveRegistry`，驱动不是 `FsNode`）**，单个算子统一分发已注册格式并共享一份 `ArchivePool`（`toc_budget` + `decode_budget`）与统一解码内存上限 `memory_limit`（默认 `1 GiB`），支持魔数优先识别（改名 `.pak` / 错后缀仍正确分发）与跨格式任意嵌套（如 `outer.7z/inner.zip/deep.rar`）：<br/>• `zip`（`anymount-op-zip`：`rawzip` + 共享 Sans-I/O `FlateStreamReader`/`DeflateSeekIndex`，ZIP/ZIP64/SFX、`0x7075` + Bit 11 + `0x5C` 安全编码检测、Store 零拷贝 `subrange`）；<br/>• `7z`（`anymount-op-7z`：`sevenz-turbo` Apache-2.0，纯 Rust 许可后端 + 多线程 LZMA2 解码 + Reset-Chunk 零字典跳点 + AES-256/固实块缓存 + `COPY` 零拷贝）；<br/>• `rar`（`anymount-op-rar`：`rars` Apache-2.0，RAR 1.3–5/7、固实批量缓存 + `ReadCancellation` 实时取消 + AES + 旧版编码检测 + Store 零拷贝）。每个格式驱动保持独立可选 Cargo feature 裁剪。 | v0.1 |
 | `unpack_script` | `anymount-op-script` 图工厂直接用 `ScriptFormat: ArchiveFormat` 装配 `UnpackNode`，按 `suffix` 惰性投影任意私有二进制封包为子 `Tree` | 降为 `ReadOnly` | **QuickBMS 模型冷路径沙箱脚本解包器（Rhai）**：复用 `anymount-archive` 的路径安全校验（Zip Slip / Windows 盘符前缀拒收）、`BlobPlanReadSeek`、`FlateStreamReader`/`DeflateSeekIndex`、树构建与 `ArchivePool`；仅首次展开时于 `blocking::unblock` 执行一次脚本，内置 `BinaryReader`、`mem_reader`（`MEMORY_FILE`）、`xor_bytes`/`inflate_bytes`/`zlib_bytes`/`crc32`、`detect_encoding`/`decode_bytes`，输出原生零拷贝 **`BlobPlan`**，受 `max_ops` 与 `CancelToken` 双重沙箱护栏约束 | v0.1 |
 | `pack` | 输入 `Tree` → 输出单个虚拟 `Blob`（如 `.tar` / `.iso`） | 降为 `ReadOnly` | 反向实时虚拟打包 | v0.3 |
 
@@ -551,10 +551,11 @@ pub trait MutableBlobHandle: Send + Sync {
        - **Linux 桌面支持**：在 `crates/app` 补齐 Unix 守护进程拉起与 `xdg-open` 启动器、`.desktop` 模板，并按需以纯 Rust `ksni 0.3`（`zbus` 零 `libdbus`/GTK 依赖）提供 StatusNotifierItem 托盘（检测到无托盘宿主如原生 GNOME/无头环境时自动降级为打开 WebUI 后退出）；
        - **极致体积优化**：当前 `crates/app` 为免引入第二套构建链先以 Rust `std` + `windows-sys` + `serde_json` 实现（零 `anymount-*` 引擎与 `tokio`/`hyper` 依赖）；后续若追求几十 KB 级极致体积，可评估移除 `std` unwinding/格式化与 `serde_json` 开销（如 `panic = "abort"` + `build-std` / `#![no_std]` 裸 Win32 入口，或纯 C/WinHTTP 薄壳）；
      * 7z 后端采用 `sevenz-turbo`（Apache-2.0，关闭默认 `aws-lc-crypto` / LGPL `bzip2-turbo` 与 `util`，启用 `native-crypto` + `bzip2-permissive` + `mzstd` + `ppmd` + `deflate(zlib-rs)` + `lz4` + `nt-time`，纯 Rust 构建零 C 编译器，底层由 `lzma-turbo` 集成 7-Zip `x86_64`/`aarch64` 手写汇编解码循环；已源码排除 `zesven 3.2.0` 因流式/异步整块进内存且未实装 AES 加密；v0.1 已落地基于 `SolidStreamPool` 的 7z 固实块级 / RAR 固实整包级单一活流游标、可配置 `solid_order_grace_ms`（默认 3 ms）并发重叠读有序交接、4 MiB 内整件 eager 缓存，以及基于 `PositionalLzma2Folder` / `PositionalLzma2Scanner` 的零字典 LZMA2 Reset-Chunk 稀疏跳点定位）；
+     * **自研纯 Rust 7z 库替换 `sevenz-turbo`（TODO）**：`sevenz-turbo` 解析 7z 头时 `NamesReader` 逐 2 字节 `read_exact` 读 UTF-16LE 并为每条记录独立分配公开字段 `ArchiveEntry::name: String`（百万文件级归档冷解析期会产生百万次独立堆分配与 ~150 MiB 临时内存）；后续计划自研独立纯 Rust 7z 归档库（整块切片 UTF-16LE→UTF-8 直写连续 Arena、零逐项 `String` 分配、紧凑扁平元数据与全链路流式/随机块解码控制）以彻底替换 `sevenz-turbo`。
      * **单 run LZMA2 / 过滤流内部硬切 dictionary checkpoint（潜在 TODO / 远期评估）**：对单线程 `-mmt1` 压制的单 run LZMA2 或带 `BCJ`/加密过滤器的巨型固实块，若需在无 Reset 边界的流内部随机跳转，需保存完整字典（16–64 MiB/点）及解码器状态；鉴于单点内存开销极大，暂列为潜在 TODO，后续若确有大固实单 run 随机定位刚需再结合内存/落盘预算与 `lzma-turbo` 内部状态序列化评估；
      * **`unpack` 可选落盘溢出层（spill-to-disk，TODO / v0.2）**：针对超大固实 7z/RAR 存在反复乱序跨文件随机读或直接运行包内程序的场景，可在 `unpack` 内部为 `ArchivePool::decoded` 增加可选 `spill_dir` + `spill_budget`（默认关闭），内存 `decode_budget` 满后将顺路解出的兄弟文件溢出至临时盘并在卸载/退出时自动清理（注意独立外挂于 `unpack` 下游的物化/磁盘缓存节点看不到固实块顺路兄弟文件，仅适用于单文件反复随机 seek 或远端慢源缓存）。
      * **ZIP 加密解密（ZipCrypto / WinZip AES，TODO）**：`anymount-op-7z` 与 `anymount-op-rar` 已接入共享 `PasswordList` + `PasswordProbeCache`（含加密头与仅加密数据两阶段按需探测、正/负缓存及 `CancelToken`）；`anymount-op-zip`（`rawzip`）当前仅处理未加密 ZIP，后续补齐 ZipCrypto 与 WinZip AES-128/256（基于 2 字节 PVV + HMAC-SHA1 快速校验）并直接复用同一套 `probe_password_pool`。
-     * **`unpack` `detect = "magic"` 大目录并发探测与指纹缓存（TODO / v0.2）**：当前 `UnpackNode::list()` 在 `DetectMode::Magic` 下对目录内全部文件串行逐个 `open_read` + 读前 64 B（7,877 个 NTFS 文件实测 ~31 s，而用外层 `suffix` + 嵌套规则 `match = "*.bundle/**", detect = "magic"` 可降至 ~54 ms）；针对外层本身完全无后缀的大目录，后续改为有界并发（16–32）头探测并在 `ArchivePool` 中按 `(BlobFingerprint, formats_tag)` 缓存正/负探测结果；另按需为 `xor` 评估基于文件头魔数的 `only_if_magic` / `skip_if_magic` 条件匹配。
+     * **`unpack` `detect = "magic"` 大目录并发探测与指纹缓存（TODO / v0.2）**：UnityFS `DirectoryInfo.flags & 0x4` 已通过 `ArchiveEntryMeta::format_hint` 直接传递 `"unity_assets"`，使 `.bundle/CAB-*` 在默认 `detect = "suffix"` 下零读头、零 `.resS` 解压即可自动展开；针对外层本身完全无后缀（如部分主机/手游哈希命名 `StreamingAssets`）的大目录 `DetectMode::Magic` 扫描，后续改为有界并发（16–32）头探测并在 `ArchivePool` 中按 `(BlobFingerprint, formats_tag)` 缓存正/负探测结果；另按需为 `xor` 评估基于文件头魔数的 `only_if_magic` / `skip_if_magic` 条件匹配。
      * **Unity `Texture2D` 可选 `.png` 输出（TODO / v0.2）**：`anymount-op-unity` 已默认落地零 `ls` 解码的按需流式 `.bmp` 投影（自动按源格式区分 8-bit 灰阶 / 24-bit BGR / 32-bit V4 BGRA，支持 BC1–BC7、ASTC、ETC/EAC、PVRTC、Crunch 与 Switch Tegra Deswizzle）；后续若增加 `.png` 输出模式，需提供是否启用压缩 PNG 的可选开关（默认无压缩 STORE-PNG 保持 `ls` $O(1)$ 确定性大小与 3–6 ms 编码，开启压缩 PNG 时走 `fdeflate`/fast 压缩配合缓存）。
 * **Stage 2（TODO / v0.3）：运行期脚本生态扩展、用户自定义热路径与安全 JIT 融合**
   1. **L1 `subgraph` 宏节点**：子图打包复用，构图期完全内联，0 开销；
@@ -675,9 +676,9 @@ recursive = true                   # 单节点支持 outer.7z/inner.zip/deep.rar
 match_case = false                 # 同时匹配 .pak 与 .PAK
 duplicate_entry = "last_wins"
 encoding = "auto"                  # "auto" | "utf-8" | "cp932" | "gbk" | "big5" | "cp949" | "cp437" | "cp850" | ...
-toc_budget = "64MB"                # 节点内共享 TOC 索引预算
-decode_budget = "128MB"            # 固实归档解码块共享缓存预算
-memory_limit = "256MB"             # 统一解码器内存/字典上限（7z/RAR5）
+toc_budget = "256 MiB"             # 节点内共享 TOC 索引预算
+decode_budget = "128 MiB"          # 固实归档解码块共享缓存预算
+memory_limit = "1 GiB"             # 统一解码器内存/字典上限（7z/RAR5）
 
 [nodes.pak_blocks]
 type = "block_cache"               # 显式有界 W-TinyLFU 分块缓存（消除 DEFLATE 重复解压）

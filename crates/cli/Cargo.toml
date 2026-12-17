@@ -3,6 +3,7 @@ name = "anymount-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Command-line interface for AnyMount declarative VFS graphs"
 
 [[bin]]

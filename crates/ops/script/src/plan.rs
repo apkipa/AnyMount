@@ -646,7 +646,6 @@ impl TocCollector {
             .builder
             .insert_file_with_attrs(raw_path, rec_idx, size, self.fallback_ts, attrs)
             .map_err(|e| err_rt(e.to_string()))?
-            .is_some()
         {
             self.plans.push(plan);
         }

@@ -45,7 +45,7 @@ preset = "cri_acb"
 # detect = "suffix"          # 或 "magic"（需要 preset 或脚本顶部声明 //! @magic）
 # recursive = true
 # match_case = false
-# toc_budget = "64 MiB"
+# toc_budget = "256 MiB"
 # decode_budget = "128 MiB"
 # max_ops = 5000000
 # duplicate_entry = "last_wins"
@@ -86,7 +86,7 @@ Preset 顶部支持用 `//!` 注释声明元数据头：
 | `detect` | `enum` | 否 | `"suffix"` | `"suffix"` 或 `"magic"`（需 preset 或 `//! @magic` 头） |
 | `recursive` | `bool` | 否 | `true` | 是否递归展开嵌套归档 |
 | `match_case` | `bool` | 否 | `false` | 后缀匹配是否区分大小写 |
-| `toc_budget` | `byte_size` | 否 | `"64 MiB"` | 共享 TOC 缓存池容量上限 |
+| `toc_budget` | `byte_size` | 否 | `"256 MiB"` | 共享 TOC 缓存池容量上限 |
 | `decode_budget` | `byte_size` | 否 | `"128 MiB"` | 共享解码/DEFLATE Seek 跳点缓存容量上限 |
 | `max_ops` | `integer` | 否 | `5000000` | 单次解析允许的最大 Rhai VM 操作步数（下限 `1000`，防死循环） |
 | `duplicate_entry` | `enum` | 否 | `"last_wins"` | 重名条目冲突策略：`"last_wins"` / `"first_wins"` / `"error"` |
