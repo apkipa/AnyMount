@@ -319,16 +319,20 @@ fn verify_rar_data_password(
     }
 }
 
-fn open_rar_solid_stream(toc: Arc<RarToc>, ctx: &IoCtx) -> VfsResult<RarStreamReader> {
+fn open_rar_solid_stream(toc: &RarToc, ctx: &IoCtx) -> VfsResult<RarStreamReader> {
     let resolved_pw = toc.resolve_data_password(None, ctx)?;
+    // Capture only `Arc<RarArchive>` + scalar `max_dictionary_bytes` (never `Arc<RarToc>`), so a
+    // parked solid decoder thread cannot form a reference cycle keeping an evicted `RarToc` alive.
+    let archive = Arc::clone(&toc.archive);
+    let max_dictionary_bytes = toc.max_dictionary_bytes;
     let reader = ChannelStreamReader::spawn(
         "anymount-rar-solid",
         ctx.cancel.clone(),
         move |writer, _stream_cancel| {
             let shared = Rc::new(RefCell::new(writer));
             let mut opts = ArchiveReadOptions::with_optional_password(resolved_pw.as_deref());
-            opts.rar50_dictionary_size_limit = Some(toc.max_dictionary_bytes);
-            let res = toc.archive.extract_with_control(opts, |member| {
+            opts.rar50_dictionary_size_limit = Some(max_dictionary_bytes);
+            let res = archive.extract_with_control(opts, |member| {
                 if shared.borrow().is_stopped() {
                     return Ok(ExtractionDecision::Stop);
                 }
@@ -428,7 +432,7 @@ impl BlobReader for RarEntryReader {
                 &self.toc.decode_pool,
                 self.toc.fingerprint,
                 ctx,
-                || open_rar_solid_stream(Arc::clone(&self.toc), ctx).map(|r| (0, r)),
+                || open_rar_solid_stream(&self.toc, ctx).map(|r| (0, r)),
                 |r| prepare_rar_reader(r, ctx),
             )?
         } else {
@@ -484,7 +488,7 @@ impl BlobReader for RarEntryReader {
                         &toc.decode_pool,
                         toc.fingerprint,
                         &ctx,
-                        || open_rar_solid_stream(Arc::clone(&toc), &ctx).map(|r| (0, r)),
+                        || open_rar_solid_stream(&toc, &ctx).map(|r| (0, r)),
                         |r| prepare_rar_reader(r, &ctx),
                     );
                 }
@@ -831,4 +835,91 @@ impl ArchiveFormat for RarFormat {
 /// Register the `"rar"` format driver into an [`ArchiveRegistry`].
 pub fn register_format(registry: &mut ArchiveRegistry) {
     registry.register(RarFormat::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    use anymount_core::{BlobExecutor, VfsPath};
+    use path_charset::CrossEntropyDetector;
+    use rars::{ArchiveVersion, Builder};
+
+    #[test]
+    fn solid_rar_toc_drops_and_stops_parked_decoder_thread_without_reference_cycle() {
+        let payload: Vec<u8> = (0usize..2_500_000)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 4)) & 0xFF) as u8)
+            .collect();
+        let mut builder = Builder::new(ArchiveVersion::Rar50).solid(true).store(false);
+        builder
+            .add_bytes(b"big.bin".to_vec(), payload.clone(), None, None)
+            .expect("add solid RAR entry");
+        let bytes = builder.to_bytes().expect("build solid RAR");
+        let archive_size = bytes.len() as u64;
+        let archive_plan = BlobPlan::from_memory(Bytes::from(bytes));
+
+        let ctx = IoCtx::default();
+        let decode_pool = DecodedEntryCache::new(0);
+        let toc = Arc::new(
+            parse_rar_toc(
+                archive_plan.clone(),
+                ctx.clone(),
+                ReadCancellation::new(),
+                archive_size,
+                BlobFingerprint {
+                    key: NodeKey::ROOT_SEED.derive(0xCA01),
+                    size: Some(archive_size),
+                    modified: None,
+                    changed: None,
+                    transform_hash: 0,
+                },
+                PasswordList::empty(),
+                PasswordProbeCache::new(),
+                DuplicateEntryPolicy::LastWins,
+                CharsetPolicy::Auto,
+                &CrossEntropyDetector,
+                256 * 1024 * 1024,
+                Duration::ZERO,
+                Arc::clone(&decode_pool),
+                Timestamps::default(),
+            )
+            .expect("parse solid RAR toc"),
+        );
+        let weak_toc = Arc::downgrade(&toc);
+        let weak_archive = Arc::downgrade(&toc.archive);
+
+        let entry = toc
+            .tree()
+            .get_entry(&VfsPath::parse_posix("/big.bin").unwrap(), false)
+            .expect("big.bin in tree");
+        let entry_plan = futures_lite::future::block_on(
+            Arc::clone(&toc).open_entry(&entry, archive_plan, archive_size, &ctx),
+        )
+        .expect("open_entry");
+
+        // Read only 4 KiB of a 2.5 MiB solid stream so the producer thread blocks mid-stream on
+        // the bounded 1 MiB channel and stays parked inside `RarToc::streams`.
+        let head = futures_lite::future::block_on(BlobExecutor::read_owned(&entry_plan, &ctx, 0, 4096))
+            .expect("read head");
+        assert_eq!(head.as_ref(), &payload[..4096]);
+        assert_eq!(toc.streams.opens(), 1);
+
+        drop(entry_plan);
+        drop(toc);
+
+        // With no reference cycle, `RarToc` must drop immediately and wake/exit the thread.
+        assert!(
+            weak_toc.upgrade().is_none(),
+            "RarToc leaked via reference cycle with parked solid decoder thread"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while weak_archive.upgrade().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            weak_archive.upgrade().is_none(),
+            "parked RAR solid decoder thread did not exit and release Arc<RarArchive>"
+        );
+    }
 }

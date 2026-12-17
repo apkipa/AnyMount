@@ -18,7 +18,6 @@ pub const DEFAULT_DECODE_MEMORY_LIMIT: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_SOLID_ORDER_GRACE_MS: u64 = 3;
 pub const MAX_SOLID_ORDER_GRACE_MS: u64 = 10_000;
 pub const READ_AHEAD_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_SOLID_PREFETCH_BYTES: usize = 64 * 1024 * 1024;
 
 mod cache;
 #[cfg(feature = "flate")]

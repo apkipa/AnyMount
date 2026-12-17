@@ -402,11 +402,15 @@ fn verify_7z_block_password(
 fn open_sevenz_block_stream(
     archive_plan: BlobPlan,
     archive_size: u64,
-    toc: Arc<SevenzToc>,
+    toc: &SevenzToc,
     block_index: usize,
     ctx: &IoCtx,
 ) -> VfsResult<ChannelStreamReader> {
     let resolved_pw = toc.resolve_block_password(&archive_plan, archive_size, block_index, ctx)?;
+    // Capture only `Arc<Archive>` + scalar `memory_limit_bytes` (never `Arc<SevenzToc>`), so a
+    // parked decoder thread cannot form a reference cycle keeping an evicted `SevenzToc` alive.
+    let archive = Arc::clone(&toc.archive);
+    let memory_limit_bytes = toc.memory_limit_bytes;
     ChannelStreamReader::spawn(
         "anymount-7z-block",
         ctx.cancel.clone(),
@@ -415,7 +419,7 @@ fn open_sevenz_block_stream(
             let mut src = BlobPlanReadSeek::new(archive_plan, stream_ctx, archive_size);
             let pw = make_password(resolved_pw.as_deref());
 
-            let limits = build_sevenz_limits(toc.memory_limit_bytes);
+            let limits = build_sevenz_limits(memory_limit_bytes);
             let threads = std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(1)
@@ -423,7 +427,7 @@ fn open_sevenz_block_stream(
             let mut dec = BlockDecoder::with_limits(
                 threads,
                 block_index,
-                &toc.archive,
+                &archive,
                 &pw,
                 &mut src,
                 limits,
@@ -515,7 +519,7 @@ fn open_sevenz_positional_runs(
 fn open_sevenz_stream(
     archive_plan: BlobPlan,
     archive_size: u64,
-    toc: Arc<SevenzToc>,
+    toc: &SevenzToc,
     block_index: usize,
     seek_run: Option<Lzma2SeekTarget>,
     ctx: &IoCtx,
@@ -582,7 +586,7 @@ impl BlobReader for SevenzEntryReader {
                 open_sevenz_stream(
                     self.archive_plan.clone(),
                     self.archive_size,
-                    Arc::clone(&self.toc),
+                    &self.toc,
                     self.block_index,
                     seek_run,
                     ctx,
@@ -631,7 +635,7 @@ impl BlobReader for SevenzEntryReader {
                         open_sevenz_stream(
                             archive_plan.clone(),
                             archive_size,
-                            Arc::clone(&toc),
+                            &toc,
                             block_index,
                             seek_run,
                             &ctx,
@@ -979,4 +983,94 @@ impl ArchiveFormat for SevenzFormat {
 /// Register the `"7z"` format driver into an [`ArchiveRegistry`].
 pub fn register_format(registry: &mut ArchiveRegistry) {
     registry.register(SevenzFormat::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::Instant;
+
+    use anymount_core::{BlobExecutor, VfsPath};
+    use sevenz_turbo::{ArchiveEntry, ArchiveWriter, EncoderConfiguration};
+
+    #[test]
+    fn sevenz_toc_drops_and_stops_parked_decoder_thread_without_reference_cycle() {
+        let payload: Vec<u8> = (0usize..2_500_000)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let mut raw = Cursor::new(Vec::new());
+        let mut writer = ArchiveWriter::new(&mut raw).expect("create 7z writer");
+        writer.set_content_methods(vec![EncoderConfiguration::new(EncoderMethod::LZMA2)]);
+        writer
+            .push_archive_entries(
+                vec![ArchiveEntry::new_file("big.bin")],
+                vec![sevenz_turbo::SourceReader::new(Cursor::new(payload.clone()))],
+            )
+            .expect("push solid 7z entry");
+        writer.finish().expect("finish 7z");
+        let bytes = raw.into_inner();
+        let archive_size = bytes.len() as u64;
+        let archive_plan = BlobPlan::from_memory(Bytes::from(bytes));
+
+        let ctx = IoCtx::default();
+        let decode_pool = DecodedEntryCache::new(0);
+        let toc = Arc::new(
+            parse_7z_toc(
+                archive_plan.clone(),
+                ctx.clone(),
+                archive_size,
+                BlobFingerprint {
+                    key: NodeKey::ROOT_SEED.derive(0x7E01),
+                    size: Some(archive_size),
+                    modified: None,
+                    changed: None,
+                    transform_hash: 0,
+                },
+                PasswordList::empty(),
+                PasswordProbeCache::new(),
+                DuplicateEntryPolicy::LastWins,
+                256 * 1024 * 1024,
+                Duration::ZERO,
+                Arc::clone(&decode_pool),
+                Timestamps::default(),
+            )
+            .expect("parse 7z toc"),
+        );
+        let weak_toc = Arc::downgrade(&toc);
+        let weak_archive = Arc::downgrade(&toc.archive);
+
+        let entry = toc
+            .tree()
+            .get_entry(&VfsPath::parse_posix("/big.bin").unwrap(), false)
+            .expect("big.bin in tree");
+        let entry_plan = futures_lite::future::block_on(
+            Arc::clone(&toc).open_entry(&entry, archive_plan, archive_size, &ctx),
+        )
+        .expect("open_entry");
+
+        // Read only 4 KiB of a 2.5 MiB solid stream so the producer thread blocks mid-stream on
+        // the bounded 1 MiB channel and stays parked inside `SevenzToc::block_streams`.
+        let head = futures_lite::future::block_on(BlobExecutor::read_owned(&entry_plan, &ctx, 0, 4096))
+            .expect("read head");
+        assert_eq!(head.as_ref(), &payload[..4096]);
+        assert_eq!(toc.block_streams.opens(), 1);
+
+        drop(entry_plan);
+        drop(toc);
+
+        // With no reference cycle, `SevenzToc` must drop immediately and wake/exit the thread.
+        assert!(
+            weak_toc.upgrade().is_none(),
+            "SevenzToc leaked via reference cycle with parked decoder thread"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while weak_archive.upgrade().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            weak_archive.upgrade().is_none(),
+            "parked 7z decoder thread did not exit and release Arc<Archive>"
+        );
+    }
 }

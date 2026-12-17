@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 #[cfg(feature = "flate")]
 use crate::flate::DeflateSeekIndex;
 use crate::format::ArchiveToc;
-use crate::{DEFAULT_DECODE_BUDGET, DEFAULT_TOC_BUDGET, MAX_SOLID_PREFETCH_BYTES};
+use crate::{DEFAULT_DECODE_BUDGET, DEFAULT_TOC_BUDGET};
 
 /// Key for decoded solid/compressed archive entries inside [`DecodedEntryCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,9 +96,11 @@ impl DecodedEntryCache {
         self.budget_bytes
     }
 
-    /// Per-read byte budget cap for solid-block opportunistic predecessor capture.
+    /// Per-read byte budget cap for solid-block opportunistic predecessor capture (scales with half
+    /// of `decode_budget` so larger configured decode budgets proportionally amortize reverse or
+    /// out-of-order solid reads without thrashing the whole cache on a single skip).
     pub fn solid_prefetch_cap(&self) -> u64 {
-        (self.budget_bytes / 2).min(MAX_SOLID_PREFETCH_BYTES) as u64
+        (self.budget_bytes / 2) as u64
     }
 
     pub fn get(&self, key: DecodedEntryKey) -> Option<Bytes> {

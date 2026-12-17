@@ -727,7 +727,9 @@ impl<R: Read> SolidStreamPool<R> {
             }
         };
 
-        // Advance from `stream.pos` to `req_start`, opportunistically capturing skipped small siblings.
+        // Advance from `stream.pos` to `req_start`, opportunistically capturing the closest
+        // uncached predecessor segments right before `req_start` (tail window up to `solid_cap`
+        // bytes) instead of filling the budget from `stream.pos` with distant unrelated entries.
         let solid_cap = decode_pool.solid_prefetch_cap();
         let mut skipped_cached: u64 = 0;
 
@@ -742,6 +744,51 @@ impl<R: Read> SolidStreamPool<R> {
                     return Ok(out_mode.empty_outcome());
                 }
             } else {
+                const MAX_TAIL_PROBE_SEGS: usize = 8192;
+                let mut capture_from_pos = req_start;
+                let mut planned_capture: u64 = 0;
+                let mut probe_i = target_seg_idx;
+                let mut probed = 0usize;
+                while probe_i > 0 && probed < MAX_TAIL_PROBE_SEGS {
+                    probe_i -= 1;
+                    probed += 1;
+                    let seg = segments[probe_i];
+                    if seg.stream_offset < stream.pos {
+                        break;
+                    }
+                    let seg_end = seg.stream_offset.saturating_add(seg.size);
+                    if seg_end > req_start {
+                        continue;
+                    }
+                    if !seg.cacheable || seg.size > solid_cap {
+                        continue;
+                    }
+                    let seg_key = DecodedEntryKey {
+                        fingerprint,
+                        entry_index: seg.entry_index,
+                    };
+                    if decode_pool.contains(seg_key) {
+                        continue;
+                    }
+                    if planned_capture.saturating_add(seg.size) > solid_cap {
+                        break;
+                    }
+                    planned_capture = planned_capture.saturating_add(seg.size);
+                    capture_from_pos = seg.stream_offset;
+                }
+
+                // Fast-skip everything ahead of the tail capture window in one pass without
+                // polluting `decode_pool` or scanning per-segment metadata.
+                if stream.pos < capture_from_pos {
+                    let skip = capture_from_pos.saturating_sub(stream.pos);
+                    let skipped = skip_exact(&mut stream.reader, skip, &mut skip_scratch, ctx)
+                        .map_err(map_io_err)?;
+                    stream.pos = stream.pos.saturating_add(skipped);
+                    if skipped < skip {
+                        return Ok(out_mode.empty_outcome());
+                    }
+                }
+
                 let mut seg_i = segments
                     .partition_point(|s| s.stream_offset.saturating_add(s.size) <= stream.pos);
                 while stream.pos < req_start {
@@ -755,7 +802,7 @@ impl<R: Read> SolidStreamPool<R> {
                                 entry_index: seg.entry_index,
                             };
                             let should_capture = seg.cacheable
-                                && seg.size <= max_cache_entry
+                                && seg.size <= solid_cap
                                 && skipped_cached.saturating_add(seg.size) <= solid_cap
                                 && !decode_pool.contains(seg_key);
                             if should_capture {
@@ -1562,6 +1609,84 @@ mod tests {
         )
         .unwrap();
         assert_eq!(buf, &data[64 * 1024..128 * 1024]);
+        assert_eq!(pool.opens(), 2);
+    }
+
+    #[test]
+    fn solid_stream_pool_captures_tail_predecessors_for_reverse_scans() {
+        const SEG_SIZE: usize = 16 * 1024;
+        const SEG_COUNT: usize = 20;
+        let data: Vec<u8> = (0usize..(SEG_SIZE * SEG_COUNT))
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 6)) & 0xFF) as u8)
+            .collect();
+        let segs: Vec<SolidStreamSegment> = (0..SEG_COUNT)
+            .map(|i| SolidStreamSegment {
+                entry_index: i,
+                stream_offset: (i * SEG_SIZE) as u64,
+                size: SEG_SIZE as u64,
+                cacheable: true,
+            })
+            .collect();
+
+        // Budget = 128 KiB -> `solid_prefetch_cap` = 64 KiB = exactly 4 predecessor segments.
+        let pool: SolidStreamPool<Cursor<Vec<u8>>> =
+            SolidStreamPool::with_order_grace(4, Duration::ZERO);
+        let decode_pool = DecodedEntryCache::new(128 * 1024);
+        let fp = test_fp();
+        let ctx = IoCtx::default();
+
+        let read_seg = |seg_idx: usize| -> Vec<u8> {
+            let key = DecodedEntryKey {
+                fingerprint: fp,
+                entry_index: seg_idx,
+            };
+            if let Some(cached) = decode_pool.get(key) {
+                return cached.to_vec();
+            }
+            let out = pool
+                .read_entry_window(
+                    0,
+                    &segs,
+                    seg_idx,
+                    0,
+                    SEG_SIZE,
+                    0,
+                    &decode_pool,
+                    fp,
+                    &ctx,
+                    || Ok((0, Cursor::new(data.clone()))),
+                    |_| {},
+                )
+                .unwrap();
+            out.to_vec()
+        };
+
+        // 1. Reading the last segment (19) skips 0..18 and must capture the TAIL 4 (15..=18),
+        //    leaving distant segments 0..=14 uncached.
+        assert_eq!(read_seg(19), &data[19 * SEG_SIZE..20 * SEG_SIZE]);
+        assert_eq!(pool.opens(), 1);
+        for distant in 0..15 {
+            assert!(
+                !decode_pool.contains(DecodedEntryKey {
+                    fingerprint: fp,
+                    entry_index: distant,
+                }),
+                "distant segment {distant} should not pollute decode cache"
+            );
+        }
+
+        // 2. Reverse scan 18 -> 17 -> 16 -> 15 hits the tail-captured cache with ZERO re-opens!
+        for idx in (15..=18).rev() {
+            assert_eq!(read_seg(idx), &data[idx * SEG_SIZE..(idx + 1) * SEG_SIZE]);
+        }
+        assert_eq!(pool.opens(), 1);
+
+        // 3. Stepping past the tail window to segment 14 opens stream #2 and captures 10..=13.
+        assert_eq!(read_seg(14), &data[14 * SEG_SIZE..15 * SEG_SIZE]);
+        assert_eq!(pool.opens(), 2);
+        for idx in (10..=13).rev() {
+            assert_eq!(read_seg(idx), &data[idx * SEG_SIZE..(idx + 1) * SEG_SIZE]);
+        }
         assert_eq!(pool.opens(), 2);
     }
 }
