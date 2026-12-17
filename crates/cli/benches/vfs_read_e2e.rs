@@ -549,6 +549,15 @@ mod mount_bench_fs {
                     })
                 })
         }
+
+        fn volume_space_hint(
+            &self,
+            ctx: &IoCtx,
+        ) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+            self.upstream
+                .volume_space_hint(ctx)
+                .map(|opt| opt.map(anymount_core::VolumeSpace::as_read_only))
+        }
     }
 }
 

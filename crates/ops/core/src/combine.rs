@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -15,6 +15,55 @@ struct MountEntry {
     scope_tag: u64,
 }
 
+fn seg_eq(a: &str, b: &str, fold_case: bool) -> bool {
+    if !fold_case {
+        a == b
+    } else if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+fn norm_key(s: &str, fold_case: bool) -> String {
+    if fold_case {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Segment-boundary prefix strip that respects `fold_case` without ever slicing the original
+/// `&str` by byte offsets derived from `.to_lowercase()` (safe for Unicode characters whose
+/// lowercase UTF-8 byte length differs, such as `'İ'`).
+fn strip_prefix_folded<'a>(
+    path: VfsPathRef<'a>,
+    prefix: VfsPathRef<'_>,
+    fold_case: bool,
+) -> Option<VfsPathRef<'a>> {
+    if !fold_case {
+        return path.strip_prefix(prefix);
+    }
+    if prefix.is_root() {
+        return Some(path);
+    }
+    let mut rest = path.as_str();
+    for pseg in prefix.segments() {
+        if rest.is_empty() {
+            return None;
+        }
+        let (seg, next_rest) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+            None => (rest, ""),
+        };
+        if !seg_eq(seg, pseg, true) {
+            return None;
+        }
+        rest = next_rest;
+    }
+    Some(VfsPathRef::from_canonical(rest).expect("segment-aligned suffix of canonical path is valid"))
+}
+
 /// Multi-branch path mount table (`combine`) with nested prefix shadowing, virtual ancestor synthesis,
 /// mountpoint delete/rename protection (`VfsErrorKind::Busy`), per-branch write delegation, and
 /// domain-separated `NodeKey` per mount branch.
@@ -22,10 +71,12 @@ struct MountEntry {
 pub struct CombineNode {
     /// Sorted by descending path length (longest prefix first).
     mounts: Arc<[MountEntry]>,
-    /// All mountpoints and their proper ancestors (protected from delete/rename with `Busy`).
-    protected_paths: Arc<BTreeSet<VfsPath>>,
+    /// Folded/canonical key -> canonical `VfsPath` of all mountpoints and their proper ancestors
+    /// (protected from delete/rename with `Busy`).
+    protected_paths: Arc<HashMap<String, VfsPath>>,
     seed: NodeKey,
     caps: Capabilities,
+    fold_case: bool,
 }
 
 impl fmt::Debug for CombineNode {
@@ -56,36 +107,6 @@ impl CombineNode {
             })
             .collect();
 
-        // Check duplicate mount prefixes.
-        let mut seen = BTreeSet::new();
-        for m in &mounts {
-            if !seen.insert(m.prefix.clone()) {
-                return Err(VfsError::new(
-                    VfsErrorKind::AlreadyExists,
-                    format!("duplicate combine mountpoint: {}", m.prefix),
-                ));
-            }
-        }
-
-        // Longest prefix (most segments / longest str) first for exact longest-prefix resolution.
-        mounts.sort_by(|a, b| {
-            b.prefix
-                .as_ref()
-                .as_str()
-                .len()
-                .cmp(&a.prefix.as_ref().as_str().len())
-                .then_with(|| a.prefix.cmp(&b.prefix))
-        });
-
-        let mut protected = BTreeSet::new();
-        protected.insert(VfsPath::root());
-        for m in &mounts {
-            protected.insert(m.prefix.clone());
-            for anc in m.prefix.as_ref().ancestors_top_down() {
-                protected.insert(anc.to_owned_path());
-            }
-        }
-
         let mut caps = Capabilities {
             mutability: Mutability::ReadOnly,
             case_semantics: CaseSemantics::CaseSensitive,
@@ -104,26 +125,66 @@ impl CombineNode {
             }
             caps = joined;
         }
+        let fold_case = caps.case_semantics == CaseSemantics::CaseInsensitive;
+
+        // Check duplicate mount prefixes (respecting case-insensitive equivalence).
+        let mut seen = HashMap::new();
+        for m in &mounts {
+            let k = norm_key(m.prefix.as_ref().as_str(), fold_case);
+            if seen.insert(k, ()).is_some() {
+                return Err(VfsError::new(
+                    VfsErrorKind::AlreadyExists,
+                    format!("duplicate combine mountpoint: {}", m.prefix),
+                ));
+            }
+        }
+
+        // Longest prefix (most segments / longest str) first for exact longest-prefix resolution.
+        mounts.sort_by(|a, b| {
+            b.prefix
+                .as_ref()
+                .as_str()
+                .len()
+                .cmp(&a.prefix.as_ref().as_str().len())
+                .then_with(|| a.prefix.cmp(&b.prefix))
+        });
+
+        let mut protected = HashMap::new();
+        protected.insert(String::new(), VfsPath::root());
+        for m in &mounts {
+            protected.insert(norm_key(m.prefix.as_ref().as_str(), fold_case), m.prefix.clone());
+            for anc in m.prefix.as_ref().ancestors_top_down() {
+                protected
+                    .entry(norm_key(anc.as_str(), fold_case))
+                    .or_insert_with(|| anc.to_owned_path());
+            }
+        }
 
         Ok(Self {
             mounts: Arc::from(mounts),
             protected_paths: Arc::new(protected),
             seed: NodeKey::ROOT_SEED.derive(node_scope_tag),
             caps,
+            fold_case,
         })
     }
 
     fn resolve_mount<'a>(&self, path: VfsPathRef<'a>) -> Option<(&MountEntry, VfsPathRef<'a>)> {
         for m in self.mounts.iter() {
-            if let Some(rel) = path.strip_prefix(m.prefix.as_ref()) {
+            if let Some(rel) = strip_prefix_folded(path, m.prefix.as_ref(), self.fold_case) {
                 return Some((m, rel));
             }
         }
         None
     }
 
+    fn canonical_protected_path(&self, path: VfsPathRef<'_>) -> Option<&VfsPath> {
+        let key = norm_key(path.as_str(), self.fold_case);
+        self.protected_paths.get(&key)
+    }
+
     fn is_protected_path(&self, path: VfsPathRef<'_>) -> bool {
-        self.protected_paths.contains(&path.to_owned_path())
+        self.canonical_protected_path(path).is_some()
     }
 
     fn synthetic_dir_meta(&self, path: VfsPathRef<'_>) -> NodeMeta {
@@ -143,10 +204,13 @@ impl CombineNode {
     }
 
     /// Returns direct child names under `dir_path` introduced by nested mountpoints or virtual ancestors.
-    fn direct_child_mounts(&self, dir_path: VfsPathRef<'_>) -> BTreeMap<Arc<str>, Option<MountEntry>> {
-        let mut out: BTreeMap<Arc<str>, Option<MountEntry>> = BTreeMap::new();
+    fn direct_child_mounts(
+        &self,
+        dir_path: VfsPathRef<'_>,
+    ) -> BTreeMap<String, (Arc<str>, Option<MountEntry>)> {
+        let mut out: BTreeMap<String, (Arc<str>, Option<MountEntry>)> = BTreeMap::new();
         for m in self.mounts.iter() {
-            let Some(rel) = m.prefix.as_ref().strip_prefix(dir_path) else {
+            let Some(rel) = strip_prefix_folded(m.prefix.as_ref(), dir_path, self.fold_case) else {
                 continue;
             };
             if rel.is_root() {
@@ -155,12 +219,13 @@ impl CombineNode {
             let mut segs = rel.segments();
             let Some(first) = segs.next() else { continue };
             let child_name: Arc<str> = Arc::from(first);
+            let k = norm_key(first, self.fold_case);
             if segs.next().is_none() {
                 // Direct mountpoint child
-                out.insert(child_name, Some(m.clone()));
+                out.insert(k, (child_name, Some(m.clone())));
             } else {
                 // Virtual intermediate ancestor directory
-                out.entry(child_name).or_insert(None);
+                out.entry(k).or_insert((child_name, None));
             }
         }
         out
@@ -187,7 +252,7 @@ impl FsNode for CombineNode {
         if let Some((mount, rel)) = self.resolve_mount(path) {
             let tag = mount.scope_tag;
             let mount_name = if rel.is_root() {
-                Some(Arc::from(path.file_name().unwrap_or("")))
+                Some(Arc::from(mount.prefix.as_ref().file_name().unwrap_or("")))
             } else {
                 None
             };
@@ -196,8 +261,8 @@ impl FsNode for CombineNode {
                 .lookup(ctx, rel)
                 .map(move |res| res.map(|m| scope_meta(m, tag, mount_name)));
         }
-        if self.is_protected_path(path) {
-            return MaybeAsync::ready(Ok(self.synthetic_dir_meta(path)));
+        if let Some(canonical) = self.canonical_protected_path(path) {
+            return MaybeAsync::ready(Ok(self.synthetic_dir_meta(canonical.as_ref())));
         }
         MaybeAsync::ready(Err(VfsError::not_found(format!("path not found: {path}"))))
     }
@@ -216,12 +281,19 @@ impl FsNode for CombineNode {
 
         // Pure virtual ancestor (no backing mount at `path` itself)
         let Some((mount, rel)) = self.resolve_mount(path) else {
-            if !self.is_protected_path(path) {
+            let Some(canonical_dir) = self.canonical_protected_path(path) else {
                 return MaybeAsync::ready(Err(VfsError::not_found(format!(
                     "directory not found: {path}"
                 ))));
-            }
-            return list_overlay_children(self, ctx, path, child_mounts, limit, None);
+            };
+            return list_overlay_children(
+                self,
+                ctx,
+                canonical_dir.as_ref(),
+                child_mounts,
+                limit,
+                None,
+            );
         };
 
         // Never push `limit` past child mount shadowing.
@@ -262,7 +334,7 @@ impl FsNode for CombineNode {
         if let Some((mount, rel)) = self.resolve_mount(path) {
             let tag = mount.scope_tag;
             let mount_name = if rel.is_root() {
-                Some(Arc::from(path.file_name().unwrap_or("")))
+                Some(Arc::from(mount.prefix.as_ref().file_name().unwrap_or("")))
             } else {
                 None
             };
@@ -483,8 +555,11 @@ struct OverlayChildCursor {
 }
 
 impl OverlayChildCursor {
-    fn new(owned_dir: VfsPath, child_mounts: BTreeMap<Arc<str>, Option<MountEntry>>) -> Self {
-        let child_items: Vec<_> = child_mounts.into_iter().collect();
+    fn new(
+        owned_dir: VfsPath,
+        child_mounts: BTreeMap<String, (Arc<str>, Option<MountEntry>)>,
+    ) -> Self {
+        let child_items: Vec<_> = child_mounts.into_values().collect();
         let cap = child_items.len();
         Self {
             owned_dir,
@@ -525,11 +600,12 @@ fn list_overlay_children(
     combine: &CombineNode,
     ctx: &IoCtx,
     dir_path: VfsPathRef<'_>,
-    child_mounts: BTreeMap<Arc<str>, Option<MountEntry>>,
+    child_mounts: BTreeMap<String, (Arc<str>, Option<MountEntry>)>,
     limit: Option<usize>,
     base_entries: Option<Vec<NodeMeta>>,
 ) -> MaybeAsync<VfsResult<Vec<NodeMeta>>> {
     let cap = limit.unwrap_or(usize::MAX);
+    let fold_case = combine.fold_case;
     let mut cursor = OverlayChildCursor::new(dir_path.to_owned_path(), child_mounts);
 
     while let Some((name, mount)) = cursor.next_mount(combine) {
@@ -548,28 +624,34 @@ fn list_overlay_children(
                         let res = cmount.node.lookup(&ctx, VfsPathRef::ROOT).await;
                         cursor.record_mount_lookup(cname, cmount.scope_tag, res);
                     }
-                    Ok(merge_dir_entries(base_entries, cursor.resolved, cap))
+                    Ok(merge_dir_entries(base_entries, cursor.resolved, cap, fold_case))
                 });
             }
         }
     }
 
-    MaybeAsync::ready(Ok(merge_dir_entries(base_entries, cursor.resolved, cap)))
+    MaybeAsync::ready(Ok(merge_dir_entries(
+        base_entries,
+        cursor.resolved,
+        cap,
+        fold_case,
+    )))
 }
 
 fn merge_dir_entries(
     base: Option<Vec<NodeMeta>>,
     child_mounts: Vec<NodeMeta>,
     limit: usize,
+    fold_case: bool,
 ) -> Vec<NodeMeta> {
-    let mut map: BTreeMap<Arc<str>, NodeMeta> = BTreeMap::new();
+    let mut map: BTreeMap<String, NodeMeta> = BTreeMap::new();
     if let Some(v) = base {
         for m in v {
-            map.insert(Arc::clone(&m.canonical_name), m);
+            map.insert(norm_key(&m.canonical_name, fold_case), m);
         }
     }
     for m in child_mounts {
-        map.insert(Arc::clone(&m.canonical_name), m);
+        map.insert(norm_key(&m.canonical_name, fold_case), m);
     }
     map.into_values().take(limit).collect()
 }

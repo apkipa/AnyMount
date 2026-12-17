@@ -535,6 +535,13 @@ async fn live_dokany_concurrent_auto_mounts_and_unmount_with_open_handle_reclaim
                 })
             })
         }
+
+        fn volume_space_hint(
+            &self,
+            ctx: &IoCtx,
+        ) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+            self.inner.volume_space_hint(ctx)
+        }
     }
 
     let mem1 = Arc::new(MemFs::new(101));

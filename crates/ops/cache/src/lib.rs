@@ -1,4 +1,4 @@
-//! Explicit W-TinyLFU `BlockCache` and TTL `MetaCache` operators powered by `moka`.
+//! Explicit LRU `BlockCache` and TTL `MetaCache` operators powered by `moka`.
 
 pub mod block_cache;
 pub mod meta_cache;
@@ -67,6 +67,8 @@ mod graph_binding {
         budget: Option<String>,
         #[serde(default)]
         block_size: Option<String>,
+        #[serde(default)]
+        cache_passthrough: bool,
     }
 
     #[derive(Debug, Deserialize)]
@@ -107,14 +109,20 @@ mod graph_binding {
                             "block_cache.budget must be > 0",
                         ));
                     }
-                    Ok((NodeWiring::single(&p.input), (p.input, budget, block_size)))
+                    Ok((
+                        NodeWiring::single(&p.input),
+                        (p.input, budget, block_size, p.cache_passthrough),
+                    ))
                 },
-                |ctx, (input, budget, block_size)| {
+                |ctx, (input, budget, block_size, cache_passthrough)| {
                     let pool = ctx
                         .registry
                         .get_or_try_init_observable(ctx.node_id, || BlockCachePool::try_new(budget, block_size))
                         .map_err(|e| GraphError::invalid_param(ctx.node_id, e.to_string()))?;
-                    Ok(Arc::new(BlockCacheNode::new(ctx.input(&input)?, pool)))
+                    Ok(Arc::new(
+                        BlockCacheNode::new(ctx.input(&input)?, pool)
+                            .with_cache_passthrough(cache_passthrough),
+                    ))
                 },
             )
             .describe_node(
@@ -123,7 +131,7 @@ mod graph_binding {
                     "Block Cache",
                     NodeCategory::Operator,
                     PortModel::Single,
-                    "Cache file content blocks in memory (W-TinyLFU).",
+                    "Cache decompressed, transformed, or remote file blocks in memory (LRU).",
                 )
                 .params(vec![
                     ParamDescriptor::byte_size("budget", "Memory budget")
@@ -134,6 +142,11 @@ mod graph_binding {
                         .default_str("256 KiB")
                         .placeholder("256 KiB")
                         .description("Fixed cache tile granularity (>= 4 KiB)."),
+                    ParamDescriptor::boolean("cache_passthrough", "Cache direct local files", false)
+                        .advanced()
+                        .description(
+                            "Also cache direct local/stored file plans instead of letting the OS page cache serve them (useful for slow SMB/network drives).",
+                        ),
                 ]),
             )
             .register_parsed_node(

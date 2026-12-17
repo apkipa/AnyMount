@@ -219,6 +219,10 @@ impl FsNode for SingleBlobNode {
     ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
         MaybeAsync::ready(Ok((self.meta(), self.plan.clone())))
     }
+
+    fn volume_space_hint(&self, _ctx: &IoCtx) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+        MaybeAsync::ready(None)
+    }
 }
 
 fn wrap_block_cache(plan: BlobPlan, size: u64, block_size: usize, budget: usize, salt: u64) -> BlobPlan {
@@ -1142,11 +1146,7 @@ struct BenchFixtures {
 
 impl BenchFixtures {
     fn new() -> Self {
-        let base = if cfg!(windows) {
-            std::env::temp_dir()
-        } else {
-            std::env::temp_dir()
-        };
+        let base = std::env::temp_dir();
         let temp_dir = base.join(format!("anymount_gather_eval_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).expect("create temp bench dir");

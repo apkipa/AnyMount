@@ -152,6 +152,9 @@ impl FsNode for SingleBlobNode {
     ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
         MaybeAsync::ready(Ok((self.meta(), self.plan.clone())))
     }
+    fn volume_space_hint(&self, _ctx: &IoCtx) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+        MaybeAsync::ready(None)
+    }
 }
 
 /// Simulates a unique-owner async leaf (like `NtIocpLeaf` / `UnixAsyncLeaf` / `FlateStreamReader`)
@@ -203,11 +206,7 @@ struct Fixtures {
 
 impl Fixtures {
     fn new() -> Self {
-        let base = if cfg!(windows) {
-            std::env::temp_dir()
-        } else {
-            std::env::temp_dir()
-        };
+        let base = std::env::temp_dir();
         let temp_dir = base.join(format!("anymount_read_owned_eval_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).expect("create temp dir");

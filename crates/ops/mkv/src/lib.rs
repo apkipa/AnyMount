@@ -337,6 +337,12 @@ mod tests {
             ) -> MaybeAsync<VfsResult<(NodeMeta, anymount_core::BlobPlan)>> {
                 self.inner.open_read(ctx, path)
             }
+            fn volume_space_hint(
+                &self,
+                ctx: &IoCtx,
+            ) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+                self.inner.volume_space_hint(ctx)
+            }
         }
 
         futures_lite::future::block_on(async {
@@ -359,12 +365,12 @@ mod tests {
                 .insert_file(p("clips/raw_clip/video.ivf"), ivf.clone())
                 .unwrap();
             mem.state()
-                .insert_file(p("packs/demo.zip/video.ivf"), ivf)
+                .insert_file(p("packs/demo.zip/video.ivf"), ivf.clone())
                 .unwrap();
 
             let list_calls = Arc::new(AtomicUsize::new(0));
             let counting: Arc<dyn FsNode> = Arc::new(CountingFs {
-                inner: mem,
+                inner: Arc::clone(&mem) as Arc<dyn FsNode>,
                 list_calls: Arc::clone(&list_calls),
             });
             // Base policy: default `detect = Suffix`, `suffixes = [".usm"]`.
@@ -425,7 +431,8 @@ mod tests {
                 "lookup of non-matching dir and missing desktop.ini must do ZERO upstream.list() calls"
             );
 
-            // 3. Collapsed bundle members (`Movie/opening.usm/video.ivf`) still return NotFound!
+            // 3. Collapsed bundle members (`Movie/opening.usm/video.ivf`) and the collapsed dir
+            //    itself return NotFound, while normal directories preserve IsADirectory on open_read!
             assert_eq!(
                 node.lookup(&ctx, p("Movie/opening.usm/video.ivf"))
                     .await
@@ -440,6 +447,20 @@ mod tests {
                     .kind(),
                 VfsErrorKind::NotFound
             );
+            assert_eq!(
+                node.open_read(&ctx, p("Movie/opening.usm"))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                VfsErrorKind::NotFound
+            );
+            assert_eq!(
+                node.open_read(&ctx, p("aa/StandaloneWindows64/asset_000.bundle"))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                VfsErrorKind::IsADirectory
+            );
             assert!(node.lookup(&ctx, p("Movie/opening.mkv")).await.is_ok());
 
             // 4. Rules enable content detection on plain folders AND `.zip` archives with zero format hardcoding!
@@ -452,6 +473,29 @@ mod tests {
             assert_eq!(pack_list.len(), 1);
             assert_eq!(pack_list[0].canonical_name.as_ref(), "demo.mkv");
             assert!(node.open_read(&ctx, p("packs/demo.mkv")).await.is_ok());
+
+            // 5. volume_space_hint propagates upstream total_bytes and zeroes free/available bytes.
+            let mem_space = mem.volume_space_hint(&ctx).await.expect("memfs volume space");
+            let mkv_space = node
+                .volume_space_hint(&ctx)
+                .await
+                .expect("mux_mkv must forward upstream volume_space_hint");
+            assert_eq!(mkv_space.total_bytes, mem_space.total_bytes);
+            assert_eq!(mkv_space.free_bytes, 0);
+            assert_eq!(mkv_space.available_bytes, 0);
+
+            // 6. Mixed-case suffix dir (`Upper.USM`) on CaseSensitive upstream with `!match_case`
+            //    must resolve identically on `list()`, `lookup()`, and `open_read()`!
+            mem.state()
+                .insert_file(p("Movie/Upper.USM/video.ivf"), ivf)
+                .unwrap();
+            let movie_entries = node.list(&ctx, p("Movie"), None).await.unwrap();
+            assert!(
+                movie_entries.iter().any(|m| m.canonical_name.as_ref() == "Upper.mkv"),
+                "list() must project Upper.USM as Upper.mkv"
+            );
+            assert!(node.lookup(&ctx, p("Movie/Upper.mkv")).await.is_ok());
+            assert!(node.open_read(&ctx, p("Movie/Upper.mkv")).await.is_ok());
         });
     }
 }

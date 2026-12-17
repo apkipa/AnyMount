@@ -184,6 +184,13 @@ impl ExtentTable {
 /// implementations handle `EINTR`/partial low-level reads internally).
 pub trait SyncBlobReader: Send + Sync {
     fn read_at(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<usize>;
+
+    /// Returns `true` when reads are already backed by the OS page cache or in-memory storage,
+    /// allowing `BlockCacheNode` to skip redundant fixed-block caching by default.
+    #[inline]
+    fn is_os_page_cached(&self) -> bool {
+        true
+    }
 }
 
 /// General dual-mode opaque random-access reader boundary for `BlobPlan`:
@@ -202,6 +209,14 @@ pub trait BlobReader: Send + Sync {
     /// `FlateStream`) override this to avoid allocating an intermediate bounce buffer.
     fn read_into(&self, ctx: &IoCtx, offset: u64, dst: &mut [u8]) -> VfsResult<ReadIntoOut> {
         ReadIntoOut::from_maybe_async(self.read_owned(ctx, offset, dst.len()), dst)
+    }
+
+    /// Returns `true` when reads are already backed by the OS page cache (e.g. local filesystem
+    /// IOCP / `pread` leaves), allowing `BlockCacheNode` to skip redundant fixed-block caching by
+    /// default. Stateful, decompressed, or remote readers keep the default `false`.
+    #[inline]
+    fn is_os_page_cached(&self) -> bool {
+        false
     }
 }
 
@@ -308,6 +323,24 @@ impl BlobPlan {
 
     pub fn kernel_count(&self) -> usize {
         self.kernels.len()
+    }
+
+    /// Returns `true` when reading this plan directly serves an in-memory buffer or an
+    /// OS page-cached local file leaf with no in-place transform kernels (`Xor`, etc.) attached.
+    ///
+    /// Used by `BlockCacheNode` to bypass double-caching local/stored files already backed by
+    /// the OS page cache (avoiding fixed-block read amplification on small random reads).
+    #[inline]
+    pub fn is_direct_passthrough(&self) -> bool {
+        if !self.kernels.is_empty() {
+            return false;
+        }
+        match &self.source {
+            BlobSource::Memory(_) => true,
+            BlobSource::Sync(r) => r.is_os_page_cached(),
+            BlobSource::Async(r) => r.is_os_page_cached(),
+            BlobSource::Extents(_) | BlobSource::Transform(_) => false,
+        }
     }
 
     /// Composes a logical sub-slice onto this plan, shifting all kernel `offset_bias` values.

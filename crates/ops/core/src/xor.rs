@@ -134,7 +134,7 @@ impl XorNode {
     }
 
     /// Creates an [`XorNode`] with an optional base key (e.g. `enabled = false` base + per-path
-    /// `rules`) and cascading per-path override rules inheriting upstream [`CaseSemantics`].
+    /// `rules`) and cascading per-path override rules inheriting upstream [`anymount_core::CaseSemantics`].
     pub fn try_new_with_rules(
         upstream: Arc<dyn FsNode>,
         enabled: bool,

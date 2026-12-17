@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anymount_core::{
-    BasicAttrPatch, BlobPlan, Bytes, Capabilities, CreateDisposition, DeleteKind, FsNode, IoCtx,
-    MaybeAsync, MutableBlobHandle, NodeMeta, ReadIntoOut, VfsError, VfsErrorKind, VfsPath,
-    VfsPathRef, VfsResult, VolumeSpace, WriteOffset,
+    BasicAttrPatch, BlobPlan, Bytes, Capabilities, CaseSemantics, CreateDisposition, DeleteKind,
+    FsNode, IoCtx, MaybeAsync, MutableBlobHandle, NodeMeta, ReadIntoOut, VfsError, VfsErrorKind,
+    VfsPath, VfsPathRef, VfsResult, VolumeSpace, WriteOffset,
 };
 use moka::Expiry;
 use moka::sync::Cache;
@@ -14,15 +14,36 @@ use moka::sync::Cache;
 pub const DEFAULT_META_CACHE_TTL: Duration = Duration::from_secs(5);
 pub const DEFAULT_META_CACHE_MAX_ENTRIES: usize = 16_384;
 
+type CachePathKey = Arc<str>;
+
+fn cache_key(path: VfsPathRef<'_>, fold_case: bool) -> CachePathKey {
+    let s = path.as_str();
+    if !fold_case || (s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase())) {
+        Arc::from(s)
+    } else {
+        Arc::from(s.to_lowercase())
+    }
+}
+
+fn key_in_subtree(key: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    key == prefix
+        || (key.len() > prefix.len()
+            && key.starts_with(prefix)
+            && key.as_bytes()[prefix.len()] == b'/')
+}
+
 struct LookupExpiry {
     ttl: Duration,
     negative_ttl: Option<Duration>,
 }
 
-impl Expiry<VfsPath, Option<NodeMeta>> for LookupExpiry {
+impl Expiry<CachePathKey, Option<NodeMeta>> for LookupExpiry {
     fn expire_after_create(
         &self,
-        _key: &VfsPath,
+        _key: &CachePathKey,
         value: &Option<NodeMeta>,
         _created_at: Instant,
     ) -> Option<Duration> {
@@ -34,7 +55,7 @@ impl Expiry<VfsPath, Option<NodeMeta>> for LookupExpiry {
 
     fn expire_after_update(
         &self,
-        _key: &VfsPath,
+        _key: &CachePathKey,
         value: &Option<NodeMeta>,
         _updated_at: Instant,
         _duration_until_expiry: Option<Duration>,
@@ -53,8 +74,8 @@ pub struct MetaCacheState {
     ttl: Duration,
     negative_ttl: Option<Duration>,
     max_entries: usize,
-    lookups: Cache<VfsPath, Option<NodeMeta>>,
-    lists: Cache<VfsPath, Arc<[NodeMeta]>>,
+    lookups: Cache<CachePathKey, Option<NodeMeta>>,
+    lists: Cache<CachePathKey, Arc<[NodeMeta]>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -117,9 +138,9 @@ impl MetaCacheState {
         self.misses.load(Ordering::Relaxed)
     }
 
-    fn get_lookup(&self, path: VfsPathRef<'_>) -> Option<Option<NodeMeta>> {
-        let owned = path.to_owned_path();
-        if let Some(val) = self.lookups.get(&owned) {
+    fn get_lookup(&self, path: VfsPathRef<'_>, fold_case: bool) -> Option<Option<NodeMeta>> {
+        let key = cache_key(path, fold_case);
+        if let Some(val) = self.lookups.get(&key) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Some(val);
         }
@@ -127,7 +148,7 @@ impl MetaCacheState {
         None
     }
 
-    fn put_lookup(&self, path: VfsPath, meta: Option<NodeMeta>) {
+    fn put_lookup(&self, path: VfsPathRef<'_>, meta: Option<NodeMeta>, fold_case: bool) {
         let ttl = match meta {
             Some(_) => self.ttl,
             None => match self.negative_ttl {
@@ -138,12 +159,12 @@ impl MetaCacheState {
         if ttl.is_zero() {
             return;
         }
-        self.lookups.insert(path, meta);
+        self.lookups.insert(cache_key(path, fold_case), meta);
     }
 
-    fn get_list(&self, path: VfsPathRef<'_>) -> Option<Arc<[NodeMeta]>> {
-        let owned = path.to_owned_path();
-        if let Some(children) = self.lists.get(&owned) {
+    fn get_list(&self, path: VfsPathRef<'_>, fold_case: bool) -> Option<Arc<[NodeMeta]>> {
+        let key = cache_key(path, fold_case);
+        if let Some(children) = self.lists.get(&key) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Some(children);
         }
@@ -151,43 +172,45 @@ impl MetaCacheState {
         None
     }
 
-    fn put_list(&self, path: VfsPath, children: &[NodeMeta]) {
+    fn put_list(&self, path: VfsPath, children: &[NodeMeta], fold_case: bool) {
         if self.ttl.is_zero() {
             return;
         }
-        self.lists.insert(path.clone(), Arc::from(children));
+        self.lists
+            .insert(cache_key(path.as_ref(), fold_case), Arc::from(children));
         // Opportunistically warm individual child `lookup` entries from full directory listings!
         for child in children.iter().take(self.max_entries) {
             if let Ok(cp) = path.join_segment(&child.canonical_name) {
-                self.lookups.insert(cp, Some(child.clone()));
+                self.lookups
+                    .insert(cache_key(cp.as_ref(), fold_case), Some(child.clone()));
             }
         }
     }
 
-    pub fn invalidate_path_and_parent(&self, path: VfsPathRef<'_>) {
-        let owned = path.to_owned_path();
-        self.lookups.invalidate(&owned);
-        self.lists.invalidate(&owned);
+    pub fn invalidate_path_and_parent(&self, path: VfsPathRef<'_>, fold_case: bool) {
+        let key = cache_key(path, fold_case);
+        self.lookups.invalidate(&key);
+        self.lists.invalidate(&key);
         if let Some(parent) = path.parent() {
-            let po = parent.to_owned_path();
-            self.lists.invalidate(&po);
-            self.lookups.invalidate(&po);
+            let pk = cache_key(parent, fold_case);
+            self.lists.invalidate(&pk);
+            self.lookups.invalidate(&pk);
         }
     }
 
-    pub fn invalidate_subtree_and_parent(&self, path: VfsPathRef<'_>) {
-        let owned = path.to_owned_path();
-        let owned_for_lists = owned.clone();
+    pub fn invalidate_subtree_and_parent(&self, path: VfsPathRef<'_>, fold_case: bool) {
+        let key = cache_key(path, fold_case);
+        let key_for_lists = Arc::clone(&key);
         let _ = self
             .lookups
-            .invalidate_entries_if(move |k, _| k.as_ref().strip_prefix(owned.as_ref()).is_some());
-        let _ = self.lists.invalidate_entries_if(move |k, _| {
-            k.as_ref().strip_prefix(owned_for_lists.as_ref()).is_some()
-        });
+            .invalidate_entries_if(move |k, _| key_in_subtree(k, &key));
+        let _ = self
+            .lists
+            .invalidate_entries_if(move |k, _| key_in_subtree(k, &key_for_lists));
         if let Some(parent) = path.parent() {
-            let po = parent.to_owned_path();
-            self.lists.invalidate(&po);
-            self.lookups.invalidate(&po);
+            let pk = cache_key(parent, fold_case);
+            self.lists.invalidate(&pk);
+            self.lookups.invalidate(&pk);
         }
         self.lookups.run_pending_tasks();
         self.lists.run_pending_tasks();
@@ -198,6 +221,7 @@ struct MetaInvalidatingHandle {
     inner: Box<dyn MutableBlobHandle>,
     state: Arc<MetaCacheState>,
     path: VfsPath,
+    fold_case: bool,
 }
 
 impl MutableBlobHandle for MetaInvalidatingHandle {
@@ -222,9 +246,10 @@ impl MutableBlobHandle for MetaInvalidatingHandle {
     ) -> MaybeAsync<VfsResult<usize>> {
         let state = Arc::clone(&self.state);
         let path = self.path.clone();
+        let fold_case = self.fold_case;
         self.inner.write_slice(ctx, offset, data).map(move |res| {
             if res.is_ok() {
-                state.invalidate_path_and_parent(path.as_ref());
+                state.invalidate_path_and_parent(path.as_ref(), fold_case);
             }
             res
         })
@@ -238,9 +263,10 @@ impl MutableBlobHandle for MetaInvalidatingHandle {
     ) -> MaybeAsync<VfsResult<usize>> {
         let state = Arc::clone(&self.state);
         let path = self.path.clone();
+        let fold_case = self.fold_case;
         self.inner.write_owned(ctx, offset, data).map(move |res| {
             if res.is_ok() {
-                state.invalidate_path_and_parent(path.as_ref());
+                state.invalidate_path_and_parent(path.as_ref(), fold_case);
             }
             res
         })
@@ -249,9 +275,10 @@ impl MutableBlobHandle for MetaInvalidatingHandle {
     fn set_len(&self, ctx: &IoCtx, new_len: u64) -> MaybeAsync<VfsResult<()>> {
         let state = Arc::clone(&self.state);
         let path = self.path.clone();
+        let fold_case = self.fold_case;
         self.inner.set_len(ctx, new_len).map(move |res| {
             if res.is_ok() {
-                state.invalidate_path_and_parent(path.as_ref());
+                state.invalidate_path_and_parent(path.as_ref(), fold_case);
             }
             res
         })
@@ -260,9 +287,10 @@ impl MutableBlobHandle for MetaInvalidatingHandle {
     fn flush(&self, ctx: &IoCtx) -> MaybeAsync<VfsResult<()>> {
         let state = Arc::clone(&self.state);
         let path = self.path.clone();
+        let fold_case = self.fold_case;
         self.inner.flush(ctx).map(move |res| {
             if res.is_ok() {
-                state.invalidate_path_and_parent(path.as_ref());
+                state.invalidate_path_and_parent(path.as_ref(), fold_case);
             }
             res
         })
@@ -275,9 +303,10 @@ impl MutableBlobHandle for MetaInvalidatingHandle {
     fn set_basic_attrs(&self, ctx: &IoCtx, patch: BasicAttrPatch) -> MaybeAsync<VfsResult<()>> {
         let state = Arc::clone(&self.state);
         let path = self.path.clone();
+        let fold_case = self.fold_case;
         self.inner.set_basic_attrs(ctx, patch).map(move |res| {
             if res.is_ok() {
-                state.invalidate_path_and_parent(path.as_ref());
+                state.invalidate_path_and_parent(path.as_ref(), fold_case);
             }
             res
         })
@@ -290,19 +319,26 @@ impl MutableBlobHandle for MetaInvalidatingHandle {
 pub struct MetaCacheNode {
     upstream: Arc<dyn FsNode>,
     state: Arc<MetaCacheState>,
+    fold_case: bool,
 }
 
 impl fmt::Debug for MetaCacheNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetaCacheNode")
             .field("state", &self.state)
+            .field("fold_case", &self.fold_case)
             .finish()
     }
 }
 
 impl MetaCacheNode {
     pub fn new(upstream: Arc<dyn FsNode>, state: Arc<MetaCacheState>) -> Self {
-        Self { upstream, state }
+        let fold_case = upstream.capabilities().case_semantics == CaseSemantics::CaseInsensitive;
+        Self {
+            upstream,
+            state,
+            fold_case,
+        }
     }
 }
 
@@ -315,7 +351,7 @@ impl FsNode for MetaCacheNode {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
-        if let Some(hit) = self.state.get_lookup(path) {
+        if let Some(hit) = self.state.get_lookup(path, self.fold_case) {
             return match hit {
                 Some(meta) => MaybeAsync::ready(Ok(meta)),
                 None => MaybeAsync::ready(Err(VfsError::not_found(format!(
@@ -326,10 +362,13 @@ impl FsNode for MetaCacheNode {
 
         let state = Arc::clone(&self.state);
         let owned = path.to_owned_path();
+        let fold_case = self.fold_case;
         self.upstream.lookup(ctx, path).map(move |res| {
             match &res {
-                Ok(meta) => state.put_lookup(owned, Some(meta.clone())),
-                Err(e) if e.kind() == VfsErrorKind::NotFound => state.put_lookup(owned, None),
+                Ok(meta) => state.put_lookup(owned.as_ref(), Some(meta.clone()), fold_case),
+                Err(e) if e.kind() == VfsErrorKind::NotFound => {
+                    state.put_lookup(owned.as_ref(), None, fold_case)
+                }
                 Err(_) => {}
             }
             res
@@ -345,7 +384,7 @@ impl FsNode for MetaCacheNode {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
-        if let Some(cached) = self.state.get_list(path) {
+        if let Some(cached) = self.state.get_list(path, self.fold_case) {
             let take = limit.unwrap_or(cached.len()).min(cached.len());
             return MaybeAsync::ready(Ok(cached[..take].to_vec()));
         }
@@ -353,11 +392,12 @@ impl FsNode for MetaCacheNode {
         let state = Arc::clone(&self.state);
         let owned = path.to_owned_path();
         let cacheable = limit.is_none();
+        let fold_case = self.fold_case;
         self.upstream.list(ctx, path, limit).map(move |res| {
             if cacheable
                 && let Ok(entries) = &res
             {
-                state.put_list(owned, entries);
+                state.put_list(owned, entries, fold_case);
             }
             res
         })
@@ -384,15 +424,17 @@ impl FsNode for MetaCacheNode {
     ) -> MaybeAsync<VfsResult<(NodeMeta, Box<dyn MutableBlobHandle>)>> {
         let state = Arc::clone(&self.state);
         let owned = path.to_owned_path();
+        let fold_case = self.fold_case;
         self.upstream
             .open_mutable(ctx, path, disposition, read_access)
             .map(move |res| {
                 res.map(|(meta, handle)| {
-                    state.invalidate_path_and_parent(owned.as_ref());
+                    state.invalidate_path_and_parent(owned.as_ref(), fold_case);
                     let wrapped: Box<dyn MutableBlobHandle> = Box::new(MetaInvalidatingHandle {
                         inner: handle,
                         state,
                         path: owned,
+                        fold_case,
                     });
                     (meta, wrapped)
                 })
@@ -402,9 +444,10 @@ impl FsNode for MetaCacheNode {
     fn create_dir(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
         let state = Arc::clone(&self.state);
         let owned = path.to_owned_path();
+        let fold_case = self.fold_case;
         self.upstream.create_dir(ctx, path).map(move |res| {
             if res.is_ok() {
-                state.invalidate_path_and_parent(owned.as_ref());
+                state.invalidate_path_and_parent(owned.as_ref(), fold_case);
             }
             res
         })
@@ -427,9 +470,10 @@ impl FsNode for MetaCacheNode {
     ) -> MaybeAsync<VfsResult<()>> {
         let state = Arc::clone(&self.state);
         let owned = path.to_owned_path();
+        let fold_case = self.fold_case;
         self.upstream.delete(ctx, path, kind).map(move |res| {
             if res.is_ok() {
-                state.invalidate_subtree_and_parent(owned.as_ref());
+                state.invalidate_subtree_and_parent(owned.as_ref(), fold_case);
             }
             res
         })
@@ -445,12 +489,13 @@ impl FsNode for MetaCacheNode {
         let state = Arc::clone(&self.state);
         let from_owned = from.to_owned_path();
         let to_owned = to.to_owned_path();
+        let fold_case = self.fold_case;
         self.upstream
             .rename(ctx, from, to, replace_if_exists)
             .map(move |res| {
                 if res.is_ok() {
-                    state.invalidate_subtree_and_parent(from_owned.as_ref());
-                    state.invalidate_subtree_and_parent(to_owned.as_ref());
+                    state.invalidate_subtree_and_parent(from_owned.as_ref(), fold_case);
+                    state.invalidate_subtree_and_parent(to_owned.as_ref(), fold_case);
                 }
                 res
             })
@@ -464,11 +509,12 @@ impl FsNode for MetaCacheNode {
     ) -> MaybeAsync<VfsResult<()>> {
         let state = Arc::clone(&self.state);
         let owned = path.to_owned_path();
+        let fold_case = self.fold_case;
         self.upstream
             .set_basic_attrs(ctx, path, patch)
             .map(move |res| {
                 if res.is_ok() {
-                    state.invalidate_path_and_parent(owned.as_ref());
+                    state.invalidate_path_and_parent(owned.as_ref(), fold_case);
                 }
                 res
             })

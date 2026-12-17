@@ -1562,6 +1562,13 @@ mod tests {
                 BlobPlan::from_memory(self.payload.clone()),
             )))
         }
+
+        fn volume_space_hint(
+            &self,
+            _ctx: &IoCtx,
+        ) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+            MaybeAsync::ready(None)
+        }
     }
 
     #[derive(Debug)]

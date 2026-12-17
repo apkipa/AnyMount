@@ -591,6 +591,11 @@ impl UnixAsyncLeaf {
 }
 
 impl BlobReader for UnixAsyncLeaf {
+    #[inline]
+    fn is_os_page_cached(&self) -> bool {
+        true
+    }
+
     fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));

@@ -774,6 +774,89 @@ impl WasmNode {
                     return Ok(Some((vmeta, plan)));
                 }
             }
+            // Mixed-case suffix fallback on CaseSensitive upstreams when `!match_case`
+            // (e.g. `track.Hca` listed as `track.wav` must still resolve on `lookup`/`open_read`).
+            if try_upper
+                && self
+                    .ext_mappings
+                    .iter()
+                    .any(|m| ends_with_ext(req_name, &m.output_ext, false))
+                && let Ok(entries) = self.upstream.list(ctx, parent.as_ref(), None).await
+            {
+                for src_meta in entries {
+                    if !src_meta.is_blob() {
+                        continue;
+                    }
+                    let cname = src_meta.canonical_name.as_ref();
+                    let matches_mixed = self.ext_mappings.iter().any(|m| {
+                        if !ends_with_ext(req_name, &m.output_ext, false) {
+                            return false;
+                        }
+                        let stem = &req_name[..req_name.len() - m.output_ext.len()];
+                        !stem.is_empty()
+                            && cname.len() == stem.len() + m.input_ext.len()
+                            && cname.starts_with(stem)
+                            && ends_with_ext(cname, &m.input_ext, false)
+                    });
+                    if !matches_mixed {
+                        continue;
+                    }
+                    let Ok(cand_path) = parent.join_segment(cname) else {
+                        continue;
+                    };
+                    let opt_plan = if need_plan {
+                        match self.upstream.open_read(ctx, cand_path.as_ref()).await {
+                            Ok((_, p)) => Some(p),
+                            Err(_) => continue,
+                        }
+                    } else {
+                        None
+                    };
+                    let Some((plugin, policy, probe, opened_plan)) = self
+                        .probe_source(ctx, cand_path.as_ref(), &src_meta, opt_plan)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    let Some(in_ext) =
+                        policy.matched_input_ext(&src_meta.canonical_name, self.match_case)
+                    else {
+                        continue;
+                    };
+                    if !ends_with_ext(req_name, &policy.output_ext, self.match_case) {
+                        continue;
+                    }
+                    let vname: Arc<str> = Arc::from(Self::compute_replaced_name(
+                        &src_meta.canonical_name,
+                        in_ext,
+                        &policy.output_ext,
+                    ));
+                    let vmeta = self.derive_virtual_meta(
+                        &src_meta,
+                        vname,
+                        plugin.plugin_hash(),
+                        policy.policy_hash,
+                        &probe,
+                    );
+                    let plan = if need_plan {
+                        let src_plan = match opened_plan {
+                            Some(p) => p,
+                            None => self.upstream.open_read(ctx, cand_path.as_ref()).await?.1,
+                        };
+                        Some(self.make_virtual_plan(
+                            &src_meta,
+                            cand_path.as_ref(),
+                            src_plan,
+                            plugin,
+                            policy,
+                            probe,
+                        ))
+                    } else {
+                        None
+                    };
+                    return Ok(Some((vmeta, plan)));
+                }
+            }
         }
 
         Ok(None)

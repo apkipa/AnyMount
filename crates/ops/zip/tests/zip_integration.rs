@@ -1021,6 +1021,13 @@ fn unpack_inherits_case_insensitive_upstream_and_resolves_nested_archives() {
         ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
             self.inner.open_read(ctx, path)
         }
+
+        fn volume_space_hint(
+            &self,
+            ctx: &IoCtx,
+        ) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+            self.inner.volume_space_hint(ctx)
+        }
     }
 
     let inner_zip = build_zip(&[("Mesh/Ship.obj", b"SHIP_MESH_DATA", false)]);
@@ -1169,6 +1176,199 @@ fn unpack_inherits_case_insensitive_upstream_and_resolves_nested_archives() {
         assert_eq!(
             &BlobExecutor::read_owned(&folded_plan, &ctx, 0, 64).await.unwrap()[..],
             b"UPPER_README"
+        );
+    });
+}
+
+#[test]
+fn unpack_hot_toc_lookup_and_list_skip_upstream_open_read() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use anymount_core::{BlobPlan, Capabilities, MaybeAsync, NodeMeta, VfsResult};
+
+    #[derive(Debug)]
+    struct CountingUpstream {
+        inner: Arc<MemFs>,
+        lookup_calls: Arc<AtomicUsize>,
+        open_read_calls: Arc<AtomicUsize>,
+    }
+
+    impl FsNode for CountingUpstream {
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+        fn lookup(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> MaybeAsync<VfsResult<NodeMeta>> {
+            self.lookup_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.lookup(ctx, path)
+        }
+        fn list(
+            &self,
+            ctx: &IoCtx,
+            path: VfsPathRef<'_>,
+            limit: Option<usize>,
+        ) -> MaybeAsync<VfsResult<Vec<NodeMeta>>> {
+            self.inner.list(ctx, path, limit)
+        }
+        fn open_read(
+            &self,
+            ctx: &IoCtx,
+            path: VfsPathRef<'_>,
+        ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
+            self.open_read_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.open_read(ctx, path)
+        }
+        fn volume_space_hint(
+            &self,
+            ctx: &IoCtx,
+        ) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+            self.inner.volume_space_hint(ctx)
+        }
+    }
+
+    let zip_bytes = build_zip(&[
+        ("dir/a.txt", b"AAA", false),
+        ("dir/b.txt", b"BBB", false),
+    ]);
+    let mem = Arc::new(MemFs::new(730));
+    mem.state()
+        .insert_file(VfsPath::parse_posix("/pack.zip").unwrap().as_ref(), zip_bytes)
+        .unwrap();
+
+    let lookup_calls = Arc::new(AtomicUsize::new(0));
+    let open_read_calls = Arc::new(AtomicUsize::new(0));
+    let upstream: Arc<dyn FsNode> = Arc::new(CountingUpstream {
+        inner: mem,
+        lookup_calls: Arc::clone(&lookup_calls),
+        open_read_calls: Arc::clone(&open_read_calls),
+    });
+
+    let reg = ArchiveRegistry::new().with_format(ZipFormat::new());
+    let pool = ArchivePool::new(4 * 1024 * 1024, 1024 * 1024);
+    let unpack = UnpackNode::from_registry(upstream, &reg, Arc::clone(&pool), 731);
+    let ctx = IoCtx::default();
+
+    block_on(async {
+        // 1. Cold lookup inside archive misses TOC once and opens upstream once to parse TOC.
+        let m1 = unpack
+            .lookup(&ctx, VfsPath::parse_posix("/pack.zip/dir/a.txt").unwrap().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(m1.canonical_name.as_ref(), "a.txt");
+        assert_eq!(open_read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.toc_misses(), 1);
+
+        // 2. Subsequent lookups and lists against the hot TOC must NOT call upstream.open_read!
+        let m2 = unpack
+            .lookup(&ctx, VfsPath::parse_posix("/pack.zip/dir/b.txt").unwrap().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(m2.canonical_name.as_ref(), "b.txt");
+        let entries = unpack
+            .list(&ctx, VfsPath::parse_posix("/pack.zip/dir").unwrap().as_ref(), None)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        let root_entries = unpack
+            .list(&ctx, VfsPath::parse_posix("/pack.zip").unwrap().as_ref(), None)
+            .await
+            .unwrap();
+        assert_eq!(root_entries.len(), 1);
+
+        assert_eq!(
+            open_read_calls.load(Ordering::SeqCst),
+            1,
+            "hot TOC lookup/list must validate via upstream.lookup without calling open_read"
+        );
+        assert_eq!(pool.toc_misses(), 1);
+        assert_eq!(pool.toc_hits(), 3);
+        assert!(lookup_calls.load(Ordering::SeqCst) >= 4);
+
+        // 3. Actual file open_read inside the archive still opens upstream once for the BlobPlan.
+        let (_, plan) = unpack
+            .open_read(&ctx, VfsPath::parse_posix("/pack.zip/dir/a.txt").unwrap().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(open_read_calls.load(Ordering::SeqCst), 2);
+        let data = BlobExecutor::read_owned(&plan, &ctx, 0, 16).await.unwrap();
+        assert_eq!(&data[..], b"AAA");
+    });
+}
+
+#[test]
+fn unpack_passes_through_real_dir_matching_archive_suffix_and_handles_missing_archive_open() {
+    let inner_zip = build_zip(&[("song.txt", b"NESTED_ZIP_OK", false)]);
+    let mem = Arc::new(MemFs::new(740));
+    mem.state()
+        .insert_file(
+            VfsPath::parse_posix("/backup.zip/readme.txt").unwrap().as_ref(),
+            b"REAL_DIR_FILE".to_vec(),
+        )
+        .unwrap();
+    mem.state()
+        .insert_file(
+            VfsPath::parse_posix("/backup.zip/inner.zip").unwrap().as_ref(),
+            inner_zip,
+        )
+        .unwrap();
+
+    let reg = ArchiveRegistry::new().with_format(ZipFormat::new());
+    let unpack = UnpackNode::from_registry(
+        mem as Arc<dyn FsNode>,
+        &reg,
+        ArchivePool::new(4 * 1024 * 1024, 1024 * 1024),
+        741,
+    );
+    let ctx = IoCtx::default();
+
+    block_on(async {
+        // Real directory named `backup.zip` must remain browsable and readable!
+        let dir_meta = unpack
+            .lookup(&ctx, VfsPath::parse_posix("/backup.zip").unwrap().as_ref())
+            .await
+            .unwrap();
+        assert!(dir_meta.is_dir());
+
+        let entries = unpack
+            .list(&ctx, VfsPath::parse_posix("/backup.zip").unwrap().as_ref(), None)
+            .await
+            .unwrap();
+        let mut names: Vec<(&str, bool)> = entries
+            .iter()
+            .map(|m| (m.canonical_name.as_ref(), m.is_dir()))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, vec![("inner.zip", true), ("readme.txt", false)]);
+
+        let (_, plain_plan) = unpack
+            .open_read(&ctx, VfsPath::parse_posix("/backup.zip/readme.txt").unwrap().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            &BlobExecutor::read_owned(&plain_plan, &ctx, 0, 32).await.unwrap()[..],
+            b"REAL_DIR_FILE"
+        );
+
+        // A real archive inside the real directory named `backup.zip` still unpacks!
+        let (_, nested_plan) = unpack
+            .open_read(
+                &ctx,
+                VfsPath::parse_posix("/backup.zip/inner.zip/song.txt").unwrap().as_ref(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            &BlobExecutor::read_owned(&nested_plan, &ctx, 0, 32).await.unwrap()[..],
+            b"NESTED_ZIP_OK"
+        );
+
+        // Opening a non-existent `.zip` path must return `NotFound`, NOT `IsADirectory`!
+        assert_eq!(
+            unpack
+                .open_read(&ctx, VfsPath::parse_posix("/missing.zip").unwrap().as_ref())
+                .await
+                .unwrap_err()
+                .kind(),
+            VfsErrorKind::NotFound
         );
     });
 }

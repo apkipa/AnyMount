@@ -13,9 +13,7 @@ graph = ["dep:anymount-graph", "dep:serde", "anymount-core/serde"]
 anymount-core = { workspace = true, features = ["rules"] }
 anymount-graph = { workspace = true, optional = true }
 async-lock.workspace = true
-globset.workspace = true
 parking_lot.workspace = true
-regex.workspace = true
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]

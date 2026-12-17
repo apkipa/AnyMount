@@ -18,11 +18,7 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(tag: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(1);
-        let base = if cfg!(windows) {
-            std::env::temp_dir()
-        } else {
-            std::env::temp_dir()
-        };
+        let base = std::env::temp_dir();
         let dir = base.join(format!(
             "anymount_daemon_e2e_{tag}_{}_{}",
             std::process::id(),
@@ -569,7 +565,7 @@ output = "flt"
 
 [subgraphs.clean_txt.params.skip_re]
 target = "flt.exclude_regex"
-default = ["^secret_\\d+\\.txt$"]
+default = ["^/secret_\\d+\\.txt$"]
 
 [subgraphs.clean_txt.nodes.flt]
 type = "filter"
@@ -689,7 +685,7 @@ listen = "127.0.0.1:0"
     assert_eq!(md_bytes, b"# notes");
 
     // Invalid regex in filter must fail upfront validation cleanly
-    let bad_regex_toml = sg_toml_v1.replace("^secret_\\\\d+\\\\.txt$", "[unclosed");
+    let bad_regex_toml = sg_toml_v1.replace("^/secret_\\\\d+\\\\.txt$", "[unclosed");
     let val_bad_body = serde_json::json!({ "toml": bad_regex_toml });
     let (st_val_bad, _, val_bad_bytes) = http_req(
         daemon_addr,

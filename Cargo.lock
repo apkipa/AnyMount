@@ -395,9 +395,7 @@ dependencies = [
  "anymount-source-memfs",
  "async-lock",
  "futures-lite",
- "globset",
  "parking_lot 0.13.0",
- "regex",
  "serde",
 ]
 

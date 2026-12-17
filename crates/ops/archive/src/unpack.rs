@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anymount_core::{
-    BlobExecutor, BlobMeta, BlobPlan, Capabilities, CaseSemantics, FsNode, IoCtx, MaybeAsync,
-    MergePolicy, Mutability, NodeKey, NodeKind, NodeMeta, PathRule, PathRuleSet, VfsError,
-    VfsErrorKind, VfsPath, VfsPathRef, VfsResult, VolumeSpace,
+    BlobExecutor, BlobFingerprint, BlobMeta, BlobPlan, Capabilities, CaseSemantics, FsNode, IoCtx,
+    MaybeAsync, MergePolicy, Mutability, NodeKey, NodeKind, NodeMeta, PathRule, PathRuleSet,
+    VfsError, VfsErrorKind, VfsPath, VfsPathRef, VfsResult, VolumeSpace,
 };
 use path_charset::{CharsetPolicy, CrossEntropyDetector};
 
@@ -753,7 +753,7 @@ async fn sibling_deps_valid(
 struct ResolvedArchive {
     archive_virtual_path: VfsPath,
     archive_meta: NodeMeta,
-    archive_plan: BlobPlan,
+    archive_plan: Option<BlobPlan>,
     archive_size: u64,
     toc: Arc<dyn ArchiveToc>,
     siblings: Option<Arc<dyn SiblingResolver>>,
@@ -761,14 +761,31 @@ struct ResolvedArchive {
     policy: UnpackPolicy,
 }
 
-async fn load_toc_for_blob(
+async fn ensure_archive_plan<'a>(
+    node: &UnpackNode,
+    ctx: &IoCtx,
+    resolved: &'a mut ResolvedArchive,
+) -> VfsResult<&'a BlobPlan> {
+    if resolved.archive_plan.is_none() {
+        let (_, plan) = node
+            .upstream
+            .open_read(ctx, resolved.archive_virtual_path.as_ref())
+            .await?;
+        resolved.archive_plan = Some(plan);
+    }
+    Ok(resolved
+        .archive_plan
+        .as_ref()
+        .expect("archive_plan initialized above"))
+}
+
+async fn try_cached_toc_for_meta(
     node: &UnpackNode,
     ctx: &IoCtx,
     policy: &UnpackPolicy,
     archive_meta: &NodeMeta,
-    archive_plan: &BlobPlan,
-    siblings: Option<Arc<dyn SiblingResolver>>,
-) -> VfsResult<(u64, Arc<dyn ArchiveToc>)> {
+    siblings: Option<&Arc<dyn SiblingResolver>>,
+) -> VfsResult<(BlobFingerprint, u64, TocCacheKey, Option<Arc<dyn ArchiveToc>>)> {
     let fp = archive_meta.blob_fingerprint().ok_or_else(|| {
         VfsError::new(
             VfsErrorKind::NotADirectory,
@@ -787,11 +804,25 @@ async fn load_toc_for_blob(
         options_tag: policy.toc_cache_tag,
     };
     if let Some(cached) = node.pool.get_toc(cache_key)
-        && sibling_deps_valid(&cached, siblings.as_ref(), ctx).await?
+        && sibling_deps_valid(&cached, siblings, ctx).await?
     {
-        return Ok((archive_size, cached));
+        return Ok((fp, archive_size, cache_key, Some(cached)));
     }
+    Ok((fp, archive_size, cache_key, None))
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn parse_and_cache_toc(
+    node: &UnpackNode,
+    ctx: &IoCtx,
+    policy: &UnpackPolicy,
+    archive_meta: &NodeMeta,
+    archive_plan: &BlobPlan,
+    fp: BlobFingerprint,
+    archive_size: u64,
+    cache_key: TocCacheKey,
+    siblings: Option<Arc<dyn SiblingResolver>>,
+) -> VfsResult<(u64, Arc<dyn ArchiveToc>)> {
     let header = probe_header(archive_plan, ctx, Some(archive_size)).await?;
     let format = policy
         .select_format(&archive_meta.canonical_name, &header)
@@ -820,22 +851,52 @@ async fn load_toc_for_blob(
     Ok((archive_size, toc))
 }
 
-/// Resolves an initial `(archive_path, inner_path, policy)` and descends through any nested
+async fn load_toc_for_blob(
+    node: &UnpackNode,
+    ctx: &IoCtx,
+    policy: &UnpackPolicy,
+    archive_meta: &NodeMeta,
+    archive_plan: &BlobPlan,
+    siblings: Option<Arc<dyn SiblingResolver>>,
+) -> VfsResult<(u64, Arc<dyn ArchiveToc>)> {
+    let (fp, archive_size, cache_key, cached) =
+        try_cached_toc_for_meta(node, ctx, policy, archive_meta, siblings.as_ref()).await?;
+    if let Some(toc) = cached {
+        return Ok((archive_size, toc));
+    }
+    parse_and_cache_toc(
+        node,
+        ctx,
+        policy,
+        archive_meta,
+        archive_plan,
+        fp,
+        archive_size,
+        cache_key,
+        siblings,
+    )
+    .await
+}
+
+struct MatchedUpstreamArchive {
+    archive_path: VfsPath,
+    inner_path: VfsPath,
+    policy: UnpackPolicy,
+    meta: NodeMeta,
+    plan: Option<BlobPlan>,
+}
+
+/// Resolves an initial [`MatchedUpstreamArchive`] and descends through any nested
 /// archives while `cur_policy.recursive == true` (up to `MAX_NESTED_DEPTH`), evaluating
 /// per-path rules against the full virtual path at every level.
 async fn resolve_archive_chain(
     node: &UnpackNode,
     ctx: &IoCtx,
-    first_archive: VfsPath,
-    first_inner: VfsPath,
-    first_policy: UnpackPolicy,
+    matched: MatchedUpstreamArchive,
     stop_at_nested_root: bool,
 ) -> VfsResult<ResolvedArchive> {
-    let (mut cur_meta, mut cur_plan) = node
-        .upstream
-        .open_read(ctx, first_archive.as_ref())
-        .await?;
-    let first_parent = first_archive
+    let first_parent = matched
+        .archive_path
         .as_ref()
         .parent()
         .map(VfsPathRef::to_owned_path)
@@ -845,18 +906,78 @@ async fn resolve_archive_chain(
         parent_dir: first_parent,
     });
     let mut cur_siblings: Option<Arc<dyn SiblingResolver>> = Some(first_siblings);
-    let mut cur_virtual_path = first_archive;
-    let mut cur_policy = first_policy;
-    let (mut cur_size, mut cur_toc) = load_toc_for_blob(
-        node,
-        ctx,
-        &cur_policy,
-        &cur_meta,
-        &cur_plan,
-        cur_siblings.clone(),
-    )
-    .await?;
-    let mut rem = first_inner;
+    let mut cur_virtual_path = matched.archive_path;
+    let mut cur_policy = matched.policy;
+    let (mut cur_meta, mut cur_plan, mut cur_size, mut cur_toc) = if let Some(plan) = matched.plan {
+        let (size, toc) = load_toc_for_blob(
+            node,
+            ctx,
+            &cur_policy,
+            &matched.meta,
+            &plan,
+            cur_siblings.clone(),
+        )
+        .await?;
+        (matched.meta, Some(plan), size, toc)
+    } else {
+        // Metadata-only path (`lookup` / `list`): validate fresh `BlobFingerprint` from `lookup`
+        // so hot TOC hits avoid opening a data handle (`FILE_READ_DATA`) on the archive.
+        let (_, size, missed_key, cached) = try_cached_toc_for_meta(
+            node,
+            ctx,
+            &cur_policy,
+            &matched.meta,
+            cur_siblings.as_ref(),
+        )
+        .await?;
+        if let Some(toc) = cached {
+            (matched.meta, None, size, toc)
+        } else {
+            let (opened_meta, plan) = node
+                .upstream
+                .open_read(ctx, cur_virtual_path.as_ref())
+                .await?;
+            let opened_fp = opened_meta.blob_fingerprint().ok_or_else(|| {
+                VfsError::new(
+                    VfsErrorKind::NotADirectory,
+                    "matched archive path is not a Blob",
+                )
+            })?;
+            let opened_size = opened_meta
+                .blob_size()
+                .ok_or_else(|| VfsError::corrupt_archive("unpack requires known archive size"))?;
+            let opened_key = TocCacheKey {
+                fingerprint: opened_fp,
+                options_tag: cur_policy.toc_cache_tag,
+            };
+            let (final_size, toc) = if opened_key == missed_key {
+                parse_and_cache_toc(
+                    node,
+                    ctx,
+                    &cur_policy,
+                    &opened_meta,
+                    &plan,
+                    opened_fp,
+                    opened_size,
+                    opened_key,
+                    cur_siblings.clone(),
+                )
+                .await?
+            } else {
+                load_toc_for_blob(
+                    node,
+                    ctx,
+                    &cur_policy,
+                    &opened_meta,
+                    &plan,
+                    cur_siblings.clone(),
+                )
+                .await?
+            };
+            (opened_meta, Some(plan), final_size, toc)
+        }
+    };
+    let mut rem = matched.inner_path;
 
     let ci = node.is_case_insensitive();
     let mut depth = 0usize;
@@ -867,7 +988,7 @@ async fn resolve_archive_chain(
             &cur_virtual_path,
             cur_policy.recursive,
             &cur_toc,
-            &cur_plan,
+            &mut cur_plan,
             cur_size,
             cur_siblings.as_ref(),
             rem.as_ref(),
@@ -889,11 +1010,20 @@ async fn resolve_archive_chain(
             ));
         }
 
+        if cur_plan.is_none() {
+            let (_, opened_plan) = node
+                .upstream
+                .open_read(ctx, cur_virtual_path.as_ref())
+                .await?;
+            cur_plan = Some(opened_plan);
+        }
+        let cur_plan_ref = cur_plan.as_ref().expect("cur_plan initialized above");
+
         let nested_entry_path = &rec.path;
         let next_plan = Arc::clone(&cur_toc)
             .open_entry_with_siblings(
                 &rec,
-                cur_plan.clone(),
+                cur_plan_ref.clone(),
                 cur_size,
                 cur_siblings.clone(),
                 ctx,
@@ -925,7 +1055,7 @@ async fn resolve_archive_chain(
             outer_toc: Arc::clone(&cur_toc),
             outer_key: cur_meta.key,
             outer_transform_hash: base_th,
-            outer_plan: cur_plan.clone(),
+            outer_plan: cur_plan_ref.clone(),
             outer_size: cur_size,
             outer_siblings: cur_siblings.clone(),
             parent_dir: nested_parent,
@@ -945,7 +1075,7 @@ async fn resolve_archive_chain(
         )
         .await?;
         cur_meta = next_meta;
-        cur_plan = next_plan;
+        cur_plan = Some(next_plan);
         cur_size = next_size;
         cur_toc = next_toc;
         cur_siblings = next_siblings;
@@ -973,7 +1103,7 @@ async fn find_nested_split(
     outer_virtual_path: &VfsPath,
     outer_recursive: bool,
     toc: &Arc<dyn ArchiveToc>,
-    archive_plan: &BlobPlan,
+    archive_plan: &mut Option<BlobPlan>,
     archive_size: u64,
     siblings: Option<&Arc<dyn SiblingResolver>>,
     rem: VfsPathRef<'_>,
@@ -997,10 +1127,20 @@ async fn find_nested_split(
                     if rec.size == 0 {
                         false
                     } else {
+                        if archive_plan.is_none() {
+                            let (_, opened_plan) = node
+                                .upstream
+                                .open_read(ctx, outer_virtual_path.as_ref())
+                                .await?;
+                            *archive_plan = Some(opened_plan);
+                        }
+                        let plan_ref = archive_plan
+                            .as_ref()
+                            .expect("archive_plan initialized above");
                         let entry_plan = Arc::clone(toc)
                             .open_entry_with_siblings(
                                 rec,
-                                archive_plan.clone(),
+                                plan_ref.clone(),
                                 archive_size,
                                 siblings.cloned(),
                                 ctx,
@@ -1026,13 +1166,19 @@ async fn find_nested_split(
     Ok(None)
 }
 
-async fn find_upstream_split_mixed(
+/// Finds the first real upstream archive Blob along `path`.
+///
+/// Crucially, if a path segment matches an archive suffix (e.g. a real directory named
+/// `backup.zip/`), probing upstream sees `NodeKind::Tree` (`IsADirectory`) and advances past
+/// that segment instead of hijacking the real directory as a corrupt archive.
+async fn find_real_upstream_archive(
     node: &UnpackNode,
     ctx: &IoCtx,
     path: VfsPathRef<'_>,
-) -> VfsResult<Option<(VfsPath, VfsPath, UnpackPolicy)>> {
+    need_plan: bool,
+) -> VfsResult<Option<MatchedUpstreamArchive>> {
     let mut prefix = VfsPath::root();
-    let mut iter = path.segments();
+    let mut iter = path.segments().peekable();
     while let Some(seg) = iter.next() {
         prefix = prefix.join_segment(seg)?;
         let resolved = node.rules.resolve(prefix.as_ref());
@@ -1040,28 +1186,106 @@ async fn find_upstream_split_mixed(
         if !policy.enabled {
             continue;
         }
+        let has_remaining = iter.peek().is_some();
         match policy.detect_mode {
             DetectMode::Suffix => {
-                if policy.matches_suffix(seg) {
-                    return Ok(Some((prefix, join_remaining(iter)?, policy.clone())));
+                if !policy.matches_suffix(seg) {
+                    continue;
+                }
+                if need_plan && has_remaining {
+                    match node.upstream.open_read(ctx, prefix.as_ref()).await {
+                        Ok((meta, plan)) if meta.is_blob() => {
+                            return Ok(Some(MatchedUpstreamArchive {
+                                archive_path: prefix,
+                                inner_path: join_remaining(iter)?,
+                                policy: policy.clone(),
+                                meta,
+                                plan: Some(plan),
+                            }));
+                        }
+                        Ok(_) => continue,
+                        Err(e) if e.kind() == VfsErrorKind::IsADirectory => continue,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    match node.upstream.lookup(ctx, prefix.as_ref()).await {
+                        Ok(meta) if meta.is_blob() => {
+                            return Ok(Some(MatchedUpstreamArchive {
+                                archive_path: prefix,
+                                inner_path: join_remaining(iter)?,
+                                policy: policy.clone(),
+                                meta,
+                                plan: None,
+                            }));
+                        }
+                        Ok(_) => continue,
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             DetectMode::Magic => match node.upstream.lookup(ctx, prefix.as_ref()).await {
                 Ok(meta) if meta.is_blob() => {
-                    let (_, plan) = node.upstream.open_read(ctx, prefix.as_ref()).await?;
-                    let hdr = probe_header(&plan, ctx, meta.blob_size()).await?;
+                    let (opened_meta, plan) = node.upstream.open_read(ctx, prefix.as_ref()).await?;
+                    let hdr = probe_header(&plan, ctx, opened_meta.blob_size()).await?;
                     return if policy.matches_any_magic(&hdr) {
-                        Ok(Some((prefix, join_remaining(iter)?, policy.clone())))
+                        Ok(Some(MatchedUpstreamArchive {
+                            archive_path: prefix,
+                            inner_path: join_remaining(iter)?,
+                            policy: policy.clone(),
+                            meta: opened_meta,
+                            plan: Some(plan),
+                        }))
                     } else {
                         Ok(None)
                     };
                 }
                 Ok(_) => continue,
-                Err(_) => return Ok(None),
+                Err(e) if e.kind() == VfsErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
             },
         }
     }
     Ok(None)
+}
+
+async fn list_upstream_passthrough(
+    node: &UnpackNode,
+    ctx: &IoCtx,
+    dir_path: VfsPathRef<'_>,
+    limit: Option<usize>,
+) -> VfsResult<Vec<NodeMeta>> {
+    let owned = dir_path.to_owned_path();
+    let mut v = node.upstream.list(ctx, dir_path, limit).await?;
+    for m in &mut v {
+        ctx.cancel.check()?;
+        if m.is_blob()
+            && let Ok(child_path) = owned.join_segment(&m.canonical_name)
+        {
+            let r = node.rules.resolve(child_path.as_ref());
+            let p = r.as_ref();
+            if p.enabled {
+                let should_project = match p.detect_mode {
+                    DetectMode::Suffix => p.matches_suffix(&m.canonical_name),
+                    DetectMode::Magic => {
+                        if let Ok((_, plan)) =
+                            node.upstream.open_read(ctx, child_path.as_ref()).await
+                            && let Ok(hdr) = probe_header(&plan, ctx, m.blob_size()).await
+                        {
+                            p.matches_any_magic(&hdr)
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if should_project {
+                    m.kind = NodeKind::Tree;
+                    m.readonly_attr = true;
+                }
+            }
+        }
+        m.key = m.key.derive(node.scope_tag);
+    }
+    Ok(v)
 }
 
 fn entry_meta_to_node_meta(
@@ -1129,7 +1353,7 @@ impl FsNode for UnpackNode {
 
         if !self.has_magic {
             let this = self.clone();
-            let Some((archive_path, inner_path, policy)) = self.split_first_suffix(path) else {
+            let Some((archive_path, inner_path, _)) = self.split_first_suffix(path) else {
                 return self
                     .upstream
                     .lookup(ctx, path)
@@ -1141,30 +1365,21 @@ impl FsNode for UnpackNode {
                     .lookup(ctx, archive_path.as_ref())
                     .map(move |res| res.map(|m| this.project_archive_root_meta(m)));
             }
-            let ctx = ctx.clone();
-            return MaybeAsync::pending(async move {
-                let resolved =
-                    resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, true)
-                        .await?;
-                lookup_inside_resolved(&this, &ctx, &resolved).await
-            });
         }
 
         let (this, ctx, owned) = (self.clone(), ctx.clone(), path.to_owned_path());
         MaybeAsync::pending(async move {
-            let Some((archive_path, inner_path, policy)) =
-                find_upstream_split_mixed(&this, &ctx, owned.as_ref()).await?
+            let Some(matched) =
+                find_real_upstream_archive(&this, &ctx, owned.as_ref(), false).await?
             else {
                 let m = this.upstream.lookup(&ctx, owned.as_ref()).await?;
                 return Ok(this.derive_passthrough_meta(m));
             };
-            if inner_path.is_root() {
-                let m = this.upstream.lookup(&ctx, archive_path.as_ref()).await?;
-                return Ok(this.project_archive_root_meta(m));
+            if matched.inner_path.is_root() {
+                return Ok(this.project_archive_root_meta(matched.meta));
             }
-            let resolved =
-                resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, true).await?;
-            lookup_inside_resolved(&this, &ctx, &resolved).await
+            let mut resolved = resolve_archive_chain(&this, &ctx, matched, true).await?;
+            lookup_inside_resolved(&this, &ctx, &mut resolved).await
         })
     }
 
@@ -1178,89 +1393,48 @@ impl FsNode for UnpackNode {
             return MaybeAsync::ready(Err(e));
         }
 
-        if !self.has_magic {
+        if !self.has_magic && self.split_first_suffix(path).is_none() {
             let this = self.clone();
-            let Some((archive_path, inner_path, policy)) = self.split_first_suffix(path) else {
-                let parent_owned = if self.rules.is_empty() {
-                    None
-                } else {
-                    Some(path.to_owned_path())
-                };
-                return self.upstream.list(ctx, path, limit).map(move |res| {
-                    res.map(|mut v| {
-                        for m in &mut v {
-                            if m.is_blob() {
-                                let should_project = if let Some(ref parent) = parent_owned {
-                                    parent.join_segment(&m.canonical_name).ok().is_some_and(|cp| {
-                                        let r = this.rules.resolve(cp.as_ref());
-                                        let p = r.as_ref();
-                                        p.enabled && p.matches_suffix(&m.canonical_name)
-                                    })
-                                } else {
-                                    let p = this.rules.base();
-                                    p.enabled && p.matches_suffix(&m.canonical_name)
-                                };
-                                if should_project {
-                                    m.kind = NodeKind::Tree;
-                                    m.readonly_attr = true;
-                                }
-                            }
-                            m.key = m.key.derive(this.scope_tag);
-                        }
-                        v
-                    })
-                });
+            let parent_owned = if self.rules.is_empty() {
+                None
+            } else {
+                Some(path.to_owned_path())
             };
-            let ctx = ctx.clone();
-            return MaybeAsync::pending(async move {
-                let resolved =
-                    resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, false)
-                        .await?;
-                list_inside_resolved(&this, &ctx, &resolved, limit).await
-            });
-        }
-
-        let (this, ctx, owned) = (self.clone(), ctx.clone(), path.to_owned_path());
-        MaybeAsync::pending(async move {
-            let Some((archive_path, inner_path, policy)) =
-                find_upstream_split_mixed(&this, &ctx, owned.as_ref()).await?
-            else {
-                let mut v = this.upstream.list(&ctx, owned.as_ref(), limit).await?;
-                for m in &mut v {
-                    ctx.cancel.check()?;
-                    if m.is_blob()
-                        && let Ok(child_path) = owned.join_segment(&m.canonical_name)
-                    {
-                        let r = this.rules.resolve(child_path.as_ref());
-                        let p = r.as_ref();
-                        if p.enabled {
-                            let should_project = match p.detect_mode {
-                                DetectMode::Suffix => p.matches_suffix(&m.canonical_name),
-                                DetectMode::Magic => {
-                                    if let Ok((_, plan)) =
-                                        this.upstream.open_read(&ctx, child_path.as_ref()).await
-                                        && let Ok(hdr) =
-                                            probe_header(&plan, &ctx, m.blob_size()).await
-                                    {
-                                        p.matches_any_magic(&hdr)
-                                    } else {
-                                        false
-                                    }
-                                }
+            return self.upstream.list(ctx, path, limit).map(move |res| {
+                res.map(|mut v| {
+                    for m in &mut v {
+                        if m.is_blob() {
+                            let should_project = if let Some(ref parent) = parent_owned {
+                                parent.join_segment(&m.canonical_name).ok().is_some_and(|cp| {
+                                    let r = this.rules.resolve(cp.as_ref());
+                                    let p = r.as_ref();
+                                    p.enabled && p.matches_suffix(&m.canonical_name)
+                                })
+                            } else {
+                                let p = this.rules.base();
+                                p.enabled && p.matches_suffix(&m.canonical_name)
                             };
                             if should_project {
                                 m.kind = NodeKind::Tree;
                                 m.readonly_attr = true;
                             }
                         }
+                        m.key = m.key.derive(this.scope_tag);
                     }
-                    m.key = m.key.derive(this.scope_tag);
-                }
-                return Ok(v);
+                    v
+                })
+            });
+        }
+
+        let (this, ctx, owned) = (self.clone(), ctx.clone(), path.to_owned_path());
+        MaybeAsync::pending(async move {
+            let Some(matched) =
+                find_real_upstream_archive(&this, &ctx, owned.as_ref(), false).await?
+            else {
+                return list_upstream_passthrough(&this, &ctx, owned.as_ref(), limit).await;
             };
-            let resolved =
-                resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, false).await?;
-            list_inside_resolved(&this, &ctx, &resolved, limit).await
+            let mut resolved = resolve_archive_chain(&this, &ctx, matched, false).await?;
+            list_inside_resolved(&this, &ctx, &mut resolved, limit).await
         })
     }
 
@@ -1275,43 +1449,41 @@ impl FsNode for UnpackNode {
 
         if !self.has_magic {
             let this = self.clone();
-            let Some((archive_path, inner_path, policy)) = self.split_first_suffix(path) else {
+            let Some((archive_path, inner_path, _)) = self.split_first_suffix(path) else {
                 return self.upstream.open_read(ctx, path).map(move |res| {
                     res.map(|(m, plan)| (this.derive_passthrough_meta(m), plan))
                 });
             };
             if inner_path.is_root() {
-                return MaybeAsync::ready(Err(VfsError::new(
-                    VfsErrorKind::IsADirectory,
-                    "archive root is projected as a directory",
-                )));
+                // Verify the target actually exists so missing `.zip` paths return `NotFound`
+                // rather than `IsADirectory`! Both existing real dirs and projected archives
+                // then cleanly return `IsADirectory`.
+                return self.upstream.lookup(ctx, archive_path.as_ref()).map(|res| match res {
+                    Ok(_) => Err(VfsError::new(
+                        VfsErrorKind::IsADirectory,
+                        "archive root is projected as a directory",
+                    )),
+                    Err(e) => Err(e),
+                });
             }
-            let ctx = ctx.clone();
-            return MaybeAsync::pending(async move {
-                let resolved =
-                    resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, false)
-                        .await?;
-                open_inside_resolved(&this, &ctx, &resolved).await
-            });
         }
 
         let (this, ctx, owned) = (self.clone(), ctx.clone(), path.to_owned_path());
         MaybeAsync::pending(async move {
-            let Some((archive_path, inner_path, policy)) =
-                find_upstream_split_mixed(&this, &ctx, owned.as_ref()).await?
+            let Some(matched) =
+                find_real_upstream_archive(&this, &ctx, owned.as_ref(), true).await?
             else {
                 let (m, plan) = this.upstream.open_read(&ctx, owned.as_ref()).await?;
                 return Ok((this.derive_passthrough_meta(m), plan));
             };
-            if inner_path.is_root() {
+            if matched.inner_path.is_root() {
                 return Err(VfsError::new(
                     VfsErrorKind::IsADirectory,
                     "archive root is projected as a directory",
                 ));
             }
-            let resolved =
-                resolve_archive_chain(&this, &ctx, archive_path, inner_path, policy, false).await?;
-            open_inside_resolved(&this, &ctx, &resolved).await
+            let mut resolved = resolve_archive_chain(&this, &ctx, matched, false).await?;
+            open_inside_resolved(&this, &ctx, &mut resolved).await
         })
     }
 
@@ -1325,7 +1497,7 @@ impl FsNode for UnpackNode {
 async fn is_nested_entry_archive(
     node: &UnpackNode,
     ctx: &IoCtx,
-    resolved: &ResolvedArchive,
+    resolved: &mut ResolvedArchive,
     rec: &ArchiveEntryMeta,
 ) -> bool {
     if !resolved.policy.recursive && !node.has_recursive_override {
@@ -1350,10 +1522,14 @@ async fn is_nested_entry_archive(
             if rec.size == 0 {
                 return false;
             }
+            let Ok(archive_plan) = ensure_archive_plan(node, ctx, resolved).await else {
+                return false;
+            };
+            let archive_plan = archive_plan.clone();
             let Ok(entry_plan) = Arc::clone(&resolved.toc)
                 .open_entry_with_siblings(
                     rec,
-                    resolved.archive_plan.clone(),
+                    archive_plan,
                     resolved.archive_size,
                     resolved.siblings.clone(),
                     ctx,
@@ -1372,42 +1548,47 @@ async fn is_nested_entry_archive(
 async fn lookup_inside_resolved(
     node: &UnpackNode,
     ctx: &IoCtx,
-    resolved: &ResolvedArchive,
+    resolved: &mut ResolvedArchive,
 ) -> VfsResult<NodeMeta> {
-    let inner = &resolved.inner_path;
     let ci = node.is_case_insensitive();
-    let tree = resolved.toc.tree();
-    if let Some(rec) = tree.get_entry(inner, ci) {
+    let toc = Arc::clone(&resolved.toc);
+    let tree = toc.tree();
+    if let Some(rec) = tree.get_entry(&resolved.inner_path, ci) {
         let as_tree = is_nested_entry_archive(node, ctx, resolved, rec).await;
         return Ok(entry_meta_to_node_meta(node, resolved, rec, as_tree));
     }
-    if let Some((canonical_dir, _)) = tree.get_dir(inner, ci) {
+    if let Some((canonical_dir, _)) = tree.get_dir(&resolved.inner_path, ci) {
         let name: Arc<str> = Arc::from(canonical_dir.as_ref().file_name().unwrap_or(""));
         return Ok(dir_node_meta(node, resolved, canonical_dir.as_ref(), name));
     }
     Err(VfsError::not_found(format!(
-        "entry not found in archive: {inner}"
+        "entry not found in archive: {}",
+        resolved.inner_path
     )))
 }
 
 async fn list_inside_resolved(
     node: &UnpackNode,
     ctx: &IoCtx,
-    resolved: &ResolvedArchive,
+    resolved: &mut ResolvedArchive,
     limit: Option<usize>,
 ) -> VfsResult<Vec<NodeMeta>> {
-    let inner = &resolved.inner_path;
     let ci = node.is_case_insensitive();
-    let tree = resolved.toc.tree();
-    let Some((canonical_dir, children)) = tree.get_dir(inner, ci) else {
-        if tree.get_entry(inner, ci).is_some() {
+    let toc = Arc::clone(&resolved.toc);
+    let tree = toc.tree();
+    let Some((canonical_dir, children)) = tree.get_dir(&resolved.inner_path, ci) else {
+        if tree.get_entry(&resolved.inner_path, ci).is_some() {
             return Err(VfsError::new(
                 VfsErrorKind::NotADirectory,
-                format!("archive entry is a file, not a directory: {inner}"),
+                format!(
+                    "archive entry is a file, not a directory: {}",
+                    resolved.inner_path
+                ),
             ));
         }
         return Err(VfsError::not_found(format!(
-            "directory not found in archive: {inner}"
+            "directory not found in archive: {}",
+            resolved.inner_path
         )));
     };
     let cap = limit.unwrap_or(usize::MAX);
@@ -1432,26 +1613,27 @@ async fn list_inside_resolved(
 async fn open_inside_resolved(
     node: &UnpackNode,
     ctx: &IoCtx,
-    resolved: &ResolvedArchive,
+    resolved: &mut ResolvedArchive,
 ) -> VfsResult<(NodeMeta, BlobPlan)> {
-    let inner = &resolved.inner_path;
-    if inner.is_root() {
+    if resolved.inner_path.is_root() {
         return Err(VfsError::new(
             VfsErrorKind::IsADirectory,
             "nested archive root is projected as a directory",
         ));
     }
     let ci = node.is_case_insensitive();
-    let tree = resolved.toc.tree();
-    let Some(rec) = tree.get_entry(inner, ci) else {
-        if tree.get_dir(inner, ci).is_some() {
+    let toc = Arc::clone(&resolved.toc);
+    let tree = toc.tree();
+    let Some(rec) = tree.get_entry(&resolved.inner_path, ci) else {
+        if tree.get_dir(&resolved.inner_path, ci).is_some() {
             return Err(VfsError::new(
                 VfsErrorKind::IsADirectory,
-                format!("archive path is a directory: {inner}"),
+                format!("archive path is a directory: {}", resolved.inner_path),
             ));
         }
         return Err(VfsError::not_found(format!(
-            "entry not found in archive: {inner}"
+            "entry not found in archive: {}",
+            resolved.inner_path
         )));
     };
     if is_nested_entry_archive(node, ctx, resolved, rec).await {
@@ -1461,11 +1643,12 @@ async fn open_inside_resolved(
         ));
     }
 
+    let archive_plan = ensure_archive_plan(node, ctx, resolved).await?.clone();
     let meta = entry_meta_to_node_meta(node, resolved, rec, false);
     let plan = Arc::clone(&resolved.toc)
         .open_entry_with_siblings(
             rec,
-            resolved.archive_plan.clone(),
+            archive_plan,
             resolved.archive_size,
             resolved.siblings.clone(),
             ctx,

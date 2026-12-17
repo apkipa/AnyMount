@@ -62,6 +62,13 @@ impl FsNode for CountingNode {
     ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
         self.inner.open_read(ctx, path)
     }
+
+    fn volume_space_hint(
+        &self,
+        ctx: &IoCtx,
+    ) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+        self.inner.volume_space_hint(ctx)
+    }
 }
 
 async fn read_all(node: &dyn FsNode, ctx: &IoCtx, path: &str) -> Vec<u8> {
@@ -347,6 +354,13 @@ fn mixed_case_upstream_still_disambiguates_case_collisions() {
             path: VfsPathRef<'_>,
         ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
             MaybeAsync::ready(Err(anymount_core::VfsError::not_found(path.as_str())))
+        }
+
+        fn volume_space_hint(
+            &self,
+            _ctx: &IoCtx,
+        ) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+            MaybeAsync::ready(None)
         }
     }
 

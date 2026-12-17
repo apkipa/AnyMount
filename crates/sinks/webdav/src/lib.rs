@@ -969,6 +969,15 @@ mod tests {
         ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
             self.0.open_read(ctx, path)
         }
+
+        fn volume_space_hint(
+            &self,
+            ctx: &IoCtx,
+        ) -> MaybeAsync<Option<anymount_core::VolumeSpace>> {
+            self.0
+                .volume_space_hint(ctx)
+                .map(|opt| opt.map(anymount_core::VolumeSpace::as_read_only))
+        }
     }
 
     async fn raw_http(

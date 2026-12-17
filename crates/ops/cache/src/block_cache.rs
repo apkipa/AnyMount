@@ -1,13 +1,14 @@
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anymount_core::{
-    BasicAttrPatch, BlobExecutor, BlobFingerprint, BlobPlan, BlobReader, Bytes, Capabilities,
-    CreateDisposition, DeleteKind, FsNode, IoCtx, LogicalRange, MaybeAsync, MutableBlobHandle,
-    NodeKey, NodeMeta, ReadIntoOut, VfsError, VfsErrorKind, VfsPathRef, VfsResult, VolumeSpace,
-    WriteOffset,
+    BasicAttrPatch, BlobExecutor, BlobFingerprint, BlobPlan, BlobReader, BoxFuture, Bytes,
+    Capabilities, CreateDisposition, DeleteKind, FsNode, IoCtx, LogicalRange, MaybeAsync,
+    MutableBlobHandle, NodeKey, NodeMeta, ReadIntoOut, VfsError, VfsErrorKind, VfsPathRef,
+    VfsResult, VolumeSpace, WriteOffset,
 };
+use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 
 pub const DEFAULT_BLOCK_SIZE: usize = 256 * 1024;
@@ -16,9 +17,13 @@ const MIN_BLOCK_SIZE: usize = 4 * 1024;
 
 type BlockKey = (BlobFingerprint, u64);
 
-/// Shared bounded W-TinyLFU concurrent block cache pool backed by `moka::sync::Cache`,
+/// Shared bounded LRU concurrent block cache pool backed by `moka::sync::Cache`,
 /// keyed by `(BlobFingerprint, block_index)` and weighted by exact block byte size.
 /// Zero OS handles are retained; shared across multi-Sink bindings via `StatefulRegistry`.
+///
+/// Uses pure LRU rather than W-TinyLFU: with 256 KiB blocks and typical 64 MiB budgets
+/// (~256 slots), W-TinyLFU's 1% admission window only holds ~2 blocks and rejects working
+/// sets that fit comfortably within budget until multiple repeated sweeps.
 ///
 /// TODO(v0.2):
 /// 1. Wire OS memory-pressure notifications (Windows `CreateMemoryResourceNotification` /
@@ -57,6 +62,7 @@ impl BlockCachePool {
         }
         let cache = Cache::builder()
             .max_capacity(budget_bytes as u64)
+            .eviction_policy(EvictionPolicy::lru())
             .weigher(|_key: &BlockKey, value: &Bytes| value.len().min(u32::MAX as usize) as u32)
             .support_invalidation_closures()
             .build();
@@ -93,35 +99,39 @@ impl BlockCachePool {
 
     fn get(&self, key: BlockKey) -> Option<Bytes> {
         let hit = self.cache.get(&key)?;
-        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.record_hit();
         Some(hit)
+    }
+
+    fn record_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_miss(&self) {
         self.misses.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Moves `data` into [`Bytes`] without copying the payload buffer (shrinking only
-    /// significantly oversized short tail blocks) and inserts it when within budget.
-    fn insert_owned(&self, key: BlockKey, mut data: Vec<u8>) -> Bytes {
+    /// Moves `data` into [`Bytes`] without copying the payload buffer, shrinking only
+    /// significantly oversized short tail blocks so Moka's weigher matches retained heap RSS.
+    fn tighten_vec(mut data: Vec<u8>) -> Bytes {
         if data.capacity() > data.len().saturating_add(4096) {
             data.shrink_to_fit();
         }
-        self.insert_detached(key, Bytes::from(data))
+        Bytes::from(data)
     }
 
-    /// Inserts `block` into the pool after ensuring its retained heap allocation matches
-    /// `block.len()` so Moka's weigher accurately tracks RSS:
+    /// Ensures `block`'s retained heap allocation matches `block.len()` before caching so Moka's
+    /// weigher accurately tracks RSS:
     /// - Uniquely-owned `Bytes` with tight capacity (`<= len + 4096`) is stored zero-copy.
     /// - Oversized short tail blocks (e.g. a small EOF tail truncated from a 256 KiB read
     ///   buffer) and shared parent slices (e.g. a 64 KiB slice of a large `Memory` or
     ///   `DecodedEntryCache` buffer) are detached once on miss so they never pin oversized
     ///   backing memory beyond the cache budget.
-    fn insert_bytes(&self, key: BlockKey, block: Bytes) -> Bytes {
+    fn detach_for_cache(&self, block: Bytes) -> Bytes {
         if self.budget_bytes == 0 || block.len() > self.budget_bytes {
             return block;
         }
-        let detached = match block.try_into_mut() {
+        match block.try_into_mut() {
             Ok(bm) => {
                 if bm.capacity() > bm.len().saturating_add(4096) {
                     Bytes::copy_from_slice(&bm)
@@ -130,7 +140,11 @@ impl BlockCachePool {
                 }
             }
             Err(shared) => Bytes::copy_from_slice(&shared),
-        };
+        }
+    }
+
+    fn insert_bytes(&self, key: BlockKey, block: Bytes) -> Bytes {
+        let detached = self.detach_for_cache(block);
         self.insert_detached(key, detached)
     }
 
@@ -139,6 +153,67 @@ impl BlockCachePool {
             self.cache.insert(key, block.clone());
         }
         block
+    }
+
+    /// Returns a cached block or coalesces concurrent synchronous misses on `key` via Moka's
+    /// per-key wait lock (`try_get_with`). Async misses (`Ok(Err(fut))`) immediately release the
+    /// key lock without blocking so callers can await concurrently.
+    fn fetch_or_coalesce<F>(
+        &self,
+        ctx: &IoCtx,
+        key: BlockKey,
+        mut fetch_sync: F,
+    ) -> VfsResult<Result<Bytes, BoxFuture<'static, VfsResult<Bytes>>>>
+    where
+        F: FnMut() -> VfsResult<Result<Bytes, BoxFuture<'static, VfsResult<Bytes>>>>,
+    {
+        if let Some(hit) = self.get(key) {
+            return Ok(Ok(hit));
+        }
+        if self.budget_bytes == 0 {
+            self.record_miss();
+            return fetch_sync();
+        }
+
+        loop {
+            ctx.cancel.check()?;
+            let mut ran_init = false;
+            let res = self.cache.try_get_with(key, || {
+                ran_init = true;
+                self.record_miss();
+                match fetch_sync() {
+                    Ok(Ok(block)) => Ok(block),
+                    Ok(Err(fut)) => Err(SyncFetchErr::Pending(Mutex::new(Some(fut)))),
+                    Err(e) => Err(SyncFetchErr::from_vfs(e)),
+                }
+            });
+            match res {
+                Ok(block) => {
+                    if !ran_init {
+                        self.record_hit();
+                    }
+                    return Ok(Ok(block));
+                }
+                Err(err) => match err.as_ref() {
+                    SyncFetchErr::Pending(slot) => {
+                        if let Some(fut) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            return Ok(Err(fut));
+                        }
+                        self.record_miss();
+                        return match fetch_sync()? {
+                            Ok(block) => Ok(Ok(self.insert_detached(key, block))),
+                            Err(fut) => Ok(Err(fut)),
+                        };
+                    }
+                    SyncFetchErr::Vfs { kind, .. } => {
+                        if *kind == VfsErrorKind::Cancelled && !ctx.cancel.is_cancelled() {
+                            continue;
+                        }
+                        return Err(err.take_or_clone());
+                    }
+                },
+            }
+        }
     }
 
     /// Evicts all cached blocks belonging to `node_key` (write-through coherence).
@@ -152,6 +227,42 @@ impl BlockCachePool {
     pub fn clear(&self) {
         self.cache.invalidate_all();
         self.cache.run_pending_tasks();
+    }
+}
+
+enum SyncFetchErr {
+    Pending(Mutex<Option<BoxFuture<'static, VfsResult<Bytes>>>>),
+    Vfs {
+        kind: VfsErrorKind,
+        message: Box<str>,
+        original: Mutex<Option<VfsError>>,
+    },
+}
+
+impl SyncFetchErr {
+    fn from_vfs(err: VfsError) -> Self {
+        let kind = err.kind();
+        let message = err.to_string().into_boxed_str();
+        Self::Vfs {
+            kind,
+            message,
+            original: Mutex::new(Some(err)),
+        }
+    }
+
+    fn take_or_clone(&self) -> VfsError {
+        match self {
+            Self::Vfs {
+                kind,
+                message,
+                original,
+            } => original
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(|| VfsError::new(*kind, message.as_ref())),
+            Self::Pending(_) => unreachable!("Pending variant is handled separately"),
+        }
     }
 }
 
@@ -208,6 +319,7 @@ impl BlockReadCursor {
         ctx: &IoCtx,
         pool: &BlockCachePool,
         fp: BlobFingerprint,
+        record_miss: bool,
     ) -> VfsResult<Option<BlockMiss>> {
         let bs = self.block_size as u64;
         while self.remaining > 0 {
@@ -222,7 +334,9 @@ impl BlockReadCursor {
                 }
                 continue;
             }
-            pool.record_miss();
+            if record_miss {
+                pool.record_miss();
+            }
             return Ok(Some(BlockMiss {
                 key,
                 blk_off: blk_idx * bs,
@@ -245,8 +359,8 @@ impl CachedBlobReader {
         ctx: &IoCtx,
         mut cursor: BlockReadCursor,
         miss: BlockMiss,
-        first_fut: anymount_core::BoxFuture<'static, VfsResult<Bytes>>,
-    ) -> anymount_core::BoxFuture<'static, VfsResult<Bytes>> {
+        first_fut: BoxFuture<'static, VfsResult<Bytes>>,
+    ) -> BoxFuture<'static, VfsResult<Bytes>> {
         let pool = Arc::clone(&self.pool);
         let fp = self.fp;
         let upstream = self.upstream.clone();
@@ -257,7 +371,7 @@ impl CachedBlobReader {
             if !cursor.apply_fetched(&pool, miss, first) {
                 return Ok(Bytes::from(cursor.out));
             }
-            while let Some(next) = cursor.advance_cached(&ctx, &pool, fp)? {
+            while let Some(next) = cursor.advance_cached(&ctx, &pool, fp, true)? {
                 let fetched =
                     BlobExecutor::read_owned(&upstream, &ctx, next.blk_off, block_size).await?;
                 if !cursor.apply_fetched(&pool, next, fetched) {
@@ -285,52 +399,66 @@ impl BlobReader for CachedBlobReader {
         let in_blk = (offset % bs) as usize;
         if in_blk.saturating_add(len) <= self.block_size {
             let key = (self.fp, blk_idx);
-            if let Some(block) = self.pool.get(key) {
-                if in_blk >= block.len() {
-                    return MaybeAsync::ready(Ok(Bytes::new()));
-                }
-                let end = (in_blk + len).min(block.len());
-                return MaybeAsync::ready(Ok(block.slice(in_blk..end)));
-            }
-            self.pool.record_miss();
             let blk_off = blk_idx * bs;
-            let pool = Arc::clone(&self.pool);
-            let slice_block = move |fetched: Bytes| -> Bytes {
-                let block = pool.insert_bytes(key, fetched);
-                if in_blk >= block.len() {
-                    Bytes::new()
-                } else {
-                    block.slice(in_blk..(in_blk + len).min(block.len()))
+            let fetched = self.pool.fetch_or_coalesce(ctx, key, || {
+                match BlobExecutor::read_owned(&self.upstream, ctx, blk_off, self.block_size)
+                    .try_into_ready()
+                {
+                    Ok(Ok(bytes)) => Ok(Ok(self.pool.detach_for_cache(bytes))),
+                    Ok(Err(e)) => Err(e),
+                    Err(fut) => Ok(Err(fut)),
                 }
-            };
-            return match BlobExecutor::read_owned(&self.upstream, ctx, blk_off, self.block_size)
-                .try_into_ready()
-            {
-                Ok(Ok(fetched)) => MaybeAsync::ready(Ok(slice_block(fetched))),
-                Ok(Err(e)) => MaybeAsync::ready(Err(e)),
-                Err(fut) => MaybeAsync::pending(async move { Ok(slice_block(fut.await?)) }),
+            });
+            return match fetched {
+                Ok(Ok(block)) => {
+                    let sliced = if in_blk >= block.len() {
+                        Bytes::new()
+                    } else {
+                        block.slice(in_blk..(in_blk + len).min(block.len()))
+                    };
+                    MaybeAsync::ready(Ok(sliced))
+                }
+                Ok(Err(fut)) => {
+                    let pool = Arc::clone(&self.pool);
+                    MaybeAsync::pending(async move {
+                        let block = pool.insert_bytes(key, fut.await?);
+                        Ok(if in_blk >= block.len() {
+                            Bytes::new()
+                        } else {
+                            block.slice(in_blk..(in_blk + len).min(block.len()))
+                        })
+                    })
+                }
+                Err(e) => MaybeAsync::ready(Err(e)),
             };
         }
 
         let mut cursor = BlockReadCursor::new(offset, len, self.block_size);
         loop {
-            let miss = match cursor.advance_cached(ctx, &self.pool, self.fp) {
+            let miss = match cursor.advance_cached(ctx, &self.pool, self.fp, false) {
                 Ok(Some(miss)) => miss,
                 Ok(None) => return MaybeAsync::ready(Ok(Bytes::from(cursor.out))),
                 Err(e) => return MaybeAsync::ready(Err(e)),
             };
-            match BlobExecutor::read_owned(&self.upstream, ctx, miss.blk_off, self.block_size)
-                .try_into_ready()
-            {
-                Ok(Ok(fetched)) => {
-                    if !cursor.apply_fetched(&self.pool, miss, fetched) {
+            let fetched = self.pool.fetch_or_coalesce(ctx, miss.key, || {
+                match BlobExecutor::read_owned(&self.upstream, ctx, miss.blk_off, self.block_size)
+                    .try_into_ready()
+                {
+                    Ok(Ok(bytes)) => Ok(Ok(self.pool.detach_for_cache(bytes))),
+                    Ok(Err(e)) => Err(e),
+                    Err(fut) => Ok(Err(fut)),
+                }
+            });
+            match fetched {
+                Ok(Ok(block)) => {
+                    if !cursor.consume_block(&block, miss.in_blk, miss.want) {
                         return MaybeAsync::ready(Ok(Bytes::from(cursor.out)));
                     }
                 }
-                Ok(Err(e)) => return MaybeAsync::ready(Err(e)),
-                Err(first_fut) => {
+                Ok(Err(first_fut)) => {
                     return MaybeAsync::from_boxed(self.resume_async(ctx, cursor, miss, first_fut));
                 }
+                Err(e) => return MaybeAsync::ready(Err(e)),
             }
         }
     }
@@ -352,38 +480,37 @@ impl BlobReader for CachedBlobReader {
             let in_blk = (cur_off % bs) as usize;
             let want = remaining.min(self.block_size - in_blk);
             let key = (self.fp, blk_idx);
+            let blk_off = blk_idx * bs;
 
-            let block = if let Some(hit) = self.pool.get(key) {
-                hit
-            } else {
-                self.pool.record_miss();
-                let blk_off = blk_idx * bs;
+            let block = match self.pool.fetch_or_coalesce(ctx, key, || {
                 let mut block_buf = vec![0u8; self.block_size];
                 match BlobExecutor::read_into(&self.upstream, ctx, blk_off, &mut block_buf)? {
                     ReadIntoOut::Filled(n) => {
                         block_buf.truncate(n);
-                        self.pool.insert_owned(key, block_buf)
+                        Ok(Ok(BlockCachePool::tighten_vec(block_buf)))
                     }
-                    ReadIntoOut::Pending(first_fut) => {
-                        drop(block_buf);
-                        let mut out = Vec::with_capacity(dst.len());
-                        out.extend_from_slice(&dst[..written]);
-                        let cursor = BlockReadCursor {
-                            out,
-                            cur_off,
-                            remaining,
-                            block_size: self.block_size,
-                        };
-                        let miss = BlockMiss {
-                            key,
-                            blk_off,
-                            in_blk,
-                            want,
-                        };
-                        return Ok(ReadIntoOut::Pending(
-                            self.resume_async(ctx, cursor, miss, first_fut),
-                        ));
-                    }
+                    ReadIntoOut::Pending(first_fut) => Ok(Err(first_fut)),
+                }
+            })? {
+                Ok(block) => block,
+                Err(first_fut) => {
+                    let mut out = Vec::with_capacity(dst.len());
+                    out.extend_from_slice(&dst[..written]);
+                    let cursor = BlockReadCursor {
+                        out,
+                        cur_off,
+                        remaining,
+                        block_size: self.block_size,
+                    };
+                    let miss = BlockMiss {
+                        key,
+                        blk_off,
+                        in_blk,
+                        want,
+                    };
+                    return Ok(ReadIntoOut::Pending(
+                        self.resume_async(ctx, cursor, miss, first_fut),
+                    ));
                 }
             };
 
@@ -488,19 +615,36 @@ impl MutableBlobHandle for InvalidatingMutableHandle {
 pub struct BlockCacheNode {
     upstream: Arc<dyn FsNode>,
     pool: Arc<BlockCachePool>,
+    cache_passthrough: bool,
 }
 
 impl fmt::Debug for BlockCacheNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlockCacheNode")
             .field("pool", &self.pool)
+            .field("cache_passthrough", &self.cache_passthrough)
             .finish()
     }
 }
 
 impl BlockCacheNode {
     pub fn new(upstream: Arc<dyn FsNode>, pool: Arc<BlockCachePool>) -> Self {
-        Self { upstream, pool }
+        Self {
+            upstream,
+            pool,
+            cache_passthrough: false,
+        }
+    }
+
+    /// Controls whether direct in-memory and kernel-free OS page-cached file plans
+    /// (`BlobPlan::is_direct_passthrough`) are still wrapped by this cache.
+    ///
+    /// Defaults to `false` to avoid double-caching local OS page-cached files and stored
+    /// archive slices (which otherwise suffer fixed-block read amplification on 4 KiB reads).
+    /// Set `true` when caching slow/unleased network mounts exposed as local paths (e.g. SMB).
+    pub fn with_cache_passthrough(mut self, enabled: bool) -> Self {
+        self.cache_passthrough = enabled;
+        self
     }
 }
 
@@ -528,9 +672,12 @@ impl FsNode for BlockCacheNode {
         path: VfsPathRef<'_>,
     ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>> {
         let pool = Arc::clone(&self.pool);
+        let cache_passthrough = self.cache_passthrough;
         self.upstream.open_read(ctx, path).map(move |res| {
             res.map(|(meta, plan)| {
-                let wrapped = if let Some(fp) = meta.blob_fingerprint() {
+                let wrapped = if (cache_passthrough || !plan.is_direct_passthrough())
+                    && let Some(fp) = meta.blob_fingerprint()
+                {
                     let block_size = pool.block_size();
                     let reader = CachedBlobReader {
                         pool,

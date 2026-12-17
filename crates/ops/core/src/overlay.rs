@@ -247,8 +247,16 @@ impl OverlayNode {
         }
     }
 
-    fn is_hidden_stage_path(path: VfsPathRef<'_>) -> bool {
-        path.segments().next() == Some(STAGE_DIR_NAME)
+    fn is_hidden_stage_name(&self, name: &str) -> bool {
+        self.upper.is_some() && name.eq_ignore_ascii_case(STAGE_DIR_NAME)
+    }
+
+    fn is_hidden_stage_path(&self, path: VfsPathRef<'_>) -> bool {
+        self.upper.is_some()
+            && path
+                .segments()
+                .next()
+                .is_some_and(|seg| seg.eq_ignore_ascii_case(STAGE_DIR_NAME))
     }
 
     fn decorate_meta(&self, path: VfsPathRef<'_>, mut meta: NodeMeta, from_upper: bool) -> NodeMeta {
@@ -291,7 +299,7 @@ impl OverlayNode {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));
         }
-        if Self::is_hidden_stage_path(path) {
+        if self.is_hidden_stage_path(path) {
             return MaybeAsync::ready(Err(VfsError::not_found("not found")));
         }
         if self.whiteout == WhiteoutMode::Memory
@@ -542,7 +550,7 @@ async fn list_overlay_async(
     limit: Option<usize>,
 ) -> VfsResult<Vec<NodeMeta>> {
     ctx.cancel.check()?;
-    if OverlayNode::is_hidden_stage_path(path.as_ref()) {
+    if this.is_hidden_stage_path(path.as_ref()) {
         return Err(VfsError::not_found("not found"));
     }
     if this.whiteout == WhiteoutMode::Memory
@@ -561,7 +569,7 @@ async fn list_overlay_async(
         // Deterministic order within layer: sort by UTF-8 byte order before case-fold shadow!
         entries.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
         for m in entries {
-            if path.is_root() && m.canonical_name.as_ref() == STAGE_DIR_NAME {
+            if path.is_root() && this.is_hidden_stage_name(m.canonical_name.as_ref()) {
                 continue;
             }
             let child_path = match path.join_segment(&m.canonical_name) {
@@ -679,7 +687,7 @@ impl OverlayNode {
             .upper
             .clone()
             .ok_or_else(|| VfsError::read_only("overlay has no upper layer"))?;
-        if check_paths.iter().any(|&p| Self::is_hidden_stage_path(p)) {
+        if check_paths.iter().any(|&p| self.is_hidden_stage_path(p)) {
             return Err(VfsError::new(
                 VfsErrorKind::PermissionDenied,
                 "cannot access internal overlay staging directory",
@@ -966,7 +974,7 @@ impl FsNode for OverlayNode {
         path: VfsPathRef<'_>,
         kind: DeleteKind,
     ) -> MaybeAsync<VfsResult<()>> {
-        let upper = match self.require_writable_upper(&[]) {
+        let upper = match self.require_writable_upper(&[path]) {
             Ok(u) => u,
             Err(e) => return MaybeAsync::ready(Err(e)),
         };
@@ -1089,7 +1097,7 @@ impl FsNode for OverlayNode {
         path: VfsPathRef<'_>,
         patch: BasicAttrPatch,
     ) -> MaybeAsync<VfsResult<()>> {
-        let upper = match self.require_writable_upper(&[]) {
+        let upper = match self.require_writable_upper(&[path]) {
             Ok(u) => u,
             Err(e) => return MaybeAsync::ready(Err(e)),
         };

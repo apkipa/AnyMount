@@ -10,10 +10,13 @@
 //!   case-sensitive; `CaseInsensitive` / `Mixed` => case-insensitive), avoiding Windows NTFS
 //!   `list()` vs `lookup()` divergence. Individual rules may override `case_sensitive`.
 //! - **Glob normalization** (`.gitignore`-style with `literal_separator(true)`):
-//!   - Bare patterns without `/` (e.g. `*.docx`, `BGM_*.hca`) match the filename segment at any depth.
-//!   - Patterns containing `/` (e.g. `/Archives/**`, `**/Sounds/*.acb`) match the normalized
-//!     root-relative path (`*` stays within a single directory; `**` crosses directories).
-//!   - Trailing `/` on a path pattern (e.g. `/Sounds/`) is normalized to `/Sounds/**`.
+//!   - Bare patterns without any `/` (e.g. `*.docx`, `BGM_*.hca`) match the filename segment at any depth.
+//!   - Leading `/` anchors the pattern to the VFS root (e.g. `/README.txt` matches ONLY root
+//!     `/README.txt`, never `/sub/README.txt`).
+//!   - Patterns containing an interior `/` (e.g. `Archives/**`, `**/Sounds/*.acb`) match the
+//!     normalized root-relative path (`*` stays within a single directory; `**` crosses directories).
+//!   - Trailing `/` matches the directory itself and its entire subtree (`<dir>` and `<dir>/**`,
+//!     root-anchored when leading `/` or interior `/` is present, or any depth for bare `build/`).
 //! - **Regex patterns**: matched against the full leading-slash VFS path (e.g. `/Sounds/VO_01.hca`).
 //! - **Cascade order**: matching rules apply in declaration order over the node's base policy
 //!   (later matching rules override fields set by earlier ones).
@@ -142,6 +145,7 @@ impl PathMatcherSpec {
 enum NormalizedGlob {
     Segment(String),
     Path(String),
+    DirTree { dir: String, subtree: String },
 }
 
 fn normalize_glob(raw: &str) -> Result<NormalizedGlob, String> {
@@ -149,6 +153,7 @@ fn normalize_glob(raw: &str) -> Result<NormalizedGlob, String> {
     if trimmed.is_empty() {
         return Err("rule glob pattern must not be empty".to_string());
     }
+    let anchored = trimmed.starts_with('/');
     let stripped = trimmed.trim_start_matches('/');
     if stripped.is_empty() {
         return Err(
@@ -158,13 +163,29 @@ fn normalize_glob(raw: &str) -> Result<NormalizedGlob, String> {
     if stripped == "**" {
         return Ok(NormalizedGlob::Path("**".to_string()));
     }
-    if stripped.ends_with('/') {
-        return Ok(NormalizedGlob::Path(format!("{stripped}**")));
+    if let Some(without_slash) = stripped.strip_suffix('/') {
+        let dir = without_slash.trim_end_matches('/');
+        if dir.is_empty() {
+            return Err(
+                "rule glob pattern '/' has no segments; use '/**' to match all paths".to_string(),
+            );
+        }
+        return if anchored || dir.contains('/') {
+            Ok(NormalizedGlob::DirTree {
+                dir: dir.to_string(),
+                subtree: format!("{dir}/**"),
+            })
+        } else {
+            Ok(NormalizedGlob::DirTree {
+                dir: format!("**/{dir}"),
+                subtree: format!("**/{dir}/**"),
+            })
+        };
     }
-    if !stripped.contains('/') {
-        Ok(NormalizedGlob::Segment(stripped.to_string()))
-    } else {
+    if anchored || stripped.contains('/') {
         Ok(NormalizedGlob::Path(stripped.to_string()))
+    } else {
+        Ok(NormalizedGlob::Segment(stripped.to_string()))
     }
 }
 
@@ -183,6 +204,15 @@ fn wrap_regex_case(raw: &str, case_sensitive: bool) -> Result<String, String> {
     } else {
         Ok(format!("(?i:{trimmed})"))
     }
+}
+
+fn build_glob(pat: &str, case_sensitive: bool, err_ctx: &str) -> Result<globset::Glob, String> {
+    GlobBuilder::new(pat)
+        .case_insensitive(!case_sensitive)
+        .literal_separator(true)
+        .backslash_escape(true)
+        .build()
+        .map_err(|e| format!("{err_ctx}: {e}"))
 }
 
 /// Precompiled single path matcher (segment globs + path globs + full-path regexes).
@@ -205,24 +235,21 @@ impl PathMatcher {
         let mut path_count = 0usize;
 
         for raw in &spec.globs {
+            let err_ctx = format!("invalid rule glob '{raw}'");
             match normalize_glob(raw)? {
                 NormalizedGlob::Segment(pat) => {
-                    let g = GlobBuilder::new(&pat)
-                        .case_insensitive(!cs)
-                        .literal_separator(true)
-                        .build()
-                        .map_err(|e| format!("invalid rule glob '{raw}': {e}"))?;
-                    seg_builder.add(g);
+                    seg_builder.add(build_glob(&pat, cs, &err_ctx)?);
                     seg_count += 1;
                 }
                 NormalizedGlob::Path(pat) => {
-                    let g = GlobBuilder::new(&pat)
-                        .case_insensitive(!cs)
-                        .literal_separator(true)
-                        .build()
-                        .map_err(|e| format!("invalid rule glob '{raw}': {e}"))?;
-                    path_builder.add(g);
+                    path_builder.add(build_glob(&pat, cs, &err_ctx)?);
                     path_count += 1;
+                }
+                NormalizedGlob::DirTree { dir, subtree } => {
+                    for pat in [&dir, &subtree] {
+                        path_builder.add(build_glob(pat, cs, &err_ctx)?);
+                        path_count += 1;
+                    }
                 }
             }
         }
@@ -394,24 +421,21 @@ impl<P: MergePolicy> PathRuleSet<P> {
             }
             let cs = rule.matcher.case_sensitive.unwrap_or(default_case_sensitive);
             for raw in &rule.matcher.globs {
+                let err_ctx = format!("rule #{rule_idx} invalid glob '{raw}'");
                 match normalize_glob(raw)? {
                     NormalizedGlob::Segment(pat) => {
-                        let g = GlobBuilder::new(&pat)
-                            .case_insensitive(!cs)
-                            .literal_separator(true)
-                            .build()
-                            .map_err(|e| format!("rule #{rule_idx} invalid glob '{raw}': {e}"))?;
-                        seg_builder.add(g);
+                        seg_builder.add(build_glob(&pat, cs, &err_ctx)?);
                         seg_to_rule.push(rule_idx);
                     }
                     NormalizedGlob::Path(pat) => {
-                        let g = GlobBuilder::new(&pat)
-                            .case_insensitive(!cs)
-                            .literal_separator(true)
-                            .build()
-                            .map_err(|e| format!("rule #{rule_idx} invalid glob '{raw}': {e}"))?;
-                        path_builder.add(g);
+                        path_builder.add(build_glob(&pat, cs, &err_ctx)?);
                         path_to_rule.push(rule_idx);
+                    }
+                    NormalizedGlob::DirTree { dir, subtree } => {
+                        for pat in [&dir, &subtree] {
+                            path_builder.add(build_glob(pat, cs, &err_ctx)?);
+                            path_to_rule.push(rule_idx);
+                        }
                     }
                 }
             }
@@ -729,6 +753,72 @@ mod tests {
                 .key
                 .as_deref(),
             Some("REGEX")
+        );
+    }
+
+    #[test]
+    fn leading_slash_anchors_to_root_and_trailing_slash_matches_dir_and_subtree() {
+        let root_only =
+            PathMatcher::compile(&PathMatcherSpec::from_globs(["/README.txt"]), true).unwrap();
+        assert!(root_only.is_match(VfsPath::parse_posix("/README.txt").unwrap().as_ref()));
+        assert!(!root_only.is_match(VfsPath::parse_posix("/sub/README.txt").unwrap().as_ref()));
+
+        let root_dir =
+            PathMatcher::compile(&PathMatcherSpec::from_globs(["/RawBackups/"]), true).unwrap();
+        assert!(root_dir.is_match(VfsPath::parse_posix("/RawBackups").unwrap().as_ref()));
+        assert!(root_dir.is_match(VfsPath::parse_posix("/RawBackups/a.zip").unwrap().as_ref()));
+        assert!(!root_dir.is_match(VfsPath::parse_posix("/nested/RawBackups").unwrap().as_ref()));
+
+        let any_dir =
+            PathMatcher::compile(&PathMatcherSpec::from_globs(["node_modules/"]), true).unwrap();
+        assert!(any_dir.is_match(VfsPath::parse_posix("/node_modules").unwrap().as_ref()));
+        assert!(any_dir.is_match(VfsPath::parse_posix("/app/node_modules").unwrap().as_ref()));
+        assert!(any_dir.is_match(VfsPath::parse_posix("/app/node_modules/pkg/index.js").unwrap().as_ref()));
+    }
+
+    #[test]
+    fn backslash_escape_works_consistently_on_windows_and_unix() {
+        let escaped = PathMatcher::compile(
+            &PathMatcherSpec::from_globs([r"\[Album A\].rar", r"a\*b.txt"]),
+            false,
+        )
+        .unwrap();
+        assert!(escaped.is_match(
+            VfsPath::parse_posix("/music/[Album A].rar")
+                .unwrap()
+                .as_ref()
+        ));
+        assert!(!escaped.is_match(VfsPath::parse_posix("/music/A.rar").unwrap().as_ref()));
+        assert!(escaped.is_match(VfsPath::parse_posix("/a*b.txt").unwrap().as_ref()));
+        assert!(!escaped.is_match(VfsPath::parse_posix("/axxxb.txt").unwrap().as_ref()));
+
+        // PathRuleSet must use the exact same backslash_escape(true) behavior as PathMatcher.
+        let set = PathRuleSet::compile(
+            TestPolicy {
+                enabled: true,
+                encoding: "auto".to_string(),
+                key: None,
+            },
+            vec![PathRule {
+                matcher: PathMatcherSpec::from_globs([r"/music/\[Album A\]/**"]),
+                patch: TestPatch {
+                    key: Some("ALBUM".into()),
+                    ..Default::default()
+                },
+            }],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            set.resolve(
+                VfsPath::parse_posix("/music/[Album A]/track01.flac")
+                    .unwrap()
+                    .as_ref()
+            )
+            .as_ref()
+            .key
+            .as_deref(),
+            Some("ALBUM")
         );
     }
 }

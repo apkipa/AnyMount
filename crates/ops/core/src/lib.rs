@@ -11,7 +11,7 @@ pub mod sub_tree;
 pub mod xor;
 
 pub use combine::CombineNode;
-pub use filter::{FilterNode, FilterRules};
+pub use filter::{FilterNode, FilterRulePatch, FilterRules};
 pub use name_sanitizer::{
     NameSanitizerConfig, NameSanitizerNode, SanitizeMode, SanitizeProfile,
 };
@@ -122,8 +122,24 @@ mod graph_binding {
 
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
+    struct FilterRuleParams {
+        #[serde(default, rename = "match")]
+        match_globs: StringOrVec,
+        #[serde(default)]
+        regex: StringOrVec,
+        #[serde(default)]
+        case_sensitive: Option<bool>,
+        allow: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct FilterParams {
         input: String,
+        #[serde(default)]
+        default_allow: Option<bool>,
+        #[serde(default)]
+        rules: Vec<FilterRuleParams>,
         #[serde(default)]
         exclude_names: Vec<String>,
         #[serde(default)]
@@ -139,7 +155,7 @@ mod graph_binding {
         #[serde(default)]
         ignore_os_junk: bool,
         #[serde(default)]
-        case_sensitive: bool,
+        case_sensitive: Option<bool>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -348,7 +364,24 @@ mod graph_binding {
             .register_parsed_node(
                 "filter",
                 |id, p: FilterParams| {
+                    let mut ordered_rules = Vec::with_capacity(p.rules.len());
+                    for (idx, r) in p.rules.into_iter().enumerate() {
+                        let matcher = PathMatcherSpec::from_parts(
+                            r.match_globs.into_vec(),
+                            r.regex.into_vec(),
+                            r.case_sensitive,
+                        );
+                        matcher.validate().map_err(|e| {
+                            GraphError::invalid_param(id, format!("rules[{idx}]: {e}"))
+                        })?;
+                        ordered_rules.push(PathRule {
+                            matcher,
+                            patch: FilterRulePatch { allow: r.allow },
+                        });
+                    }
                     let rules = FilterRules {
+                        default_allow: p.default_allow,
+                        rules: ordered_rules,
                         exclude_names: p.exclude_names,
                         exclude_suffixes: p.exclude_suffixes,
                         exclude_globs: p.exclude_globs,
@@ -375,18 +408,18 @@ mod graph_binding {
                     "Filter",
                     NodeCategory::Operator,
                     PortModel::Single,
-                    "Include or hide files by names, globs (*, **), or regex.",
+                    "Include or hide paths using standard .gitignore-style globs, regex, or ordered rules.",
                 )
                 .params(vec![
                     ParamDescriptor::string_list("include_globs", "Include globs")
-                        .placeholder("*.png, assets/**/*.dds")
-                        .description("Whitelist: only matching files are shown."),
+                        .placeholder("/Music/, *.flac")
+                        .description("Whitelist: only matching paths are visible (leading '/' anchors to root; trailing '/' matches dir + subtree)."),
                     ParamDescriptor::string_list("include_regex", "Include regex")
-                        .placeholder(r"^level_\d+\.dat$"),
+                        .placeholder(r"^/assets/.*\.png$"),
                     ParamDescriptor::string_list("exclude_globs", "Exclude globs")
-                        .placeholder("build/**, *.tmp"),
+                        .placeholder("/build/, *.tmp"),
                     ParamDescriptor::string_list("exclude_regex", "Exclude regex")
-                        .placeholder(r"^temp_, \.bak$"),
+                        .placeholder(r"/temp_, \.bak$"),
                     ParamDescriptor::string_list("exclude_names", "Exclude exact names")
                         .placeholder(".git, Thumbs.db"),
                     ParamDescriptor::string_list("exclude_suffixes", "Exclude suffixes")
@@ -396,7 +429,9 @@ mod graph_binding {
                         "Hide OS junk (.DS_Store, Thumbs.db)",
                         false,
                     ),
-                    ParamDescriptor::boolean("case_sensitive", "Case-sensitive match", false),
+                    ParamDescriptor::boolean("case_sensitive", "Case-sensitive match", false)
+                        .advanced()
+                        .description("Optional override; omit in TOML to inherit upstream case semantics."),
                 ]),
             )
             .register_parsed_node(

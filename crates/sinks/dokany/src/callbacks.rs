@@ -331,6 +331,14 @@ unsafe fn parse_dokan_path(ptr: *const u16) -> VfsResult<VfsPath> {
     if raw.is_empty() || raw == "\\" || raw == "/" {
         return Ok(VfsPath::root());
     }
+    // Reject NTFS Alternate Data Stream syntax (`file.txt:Zone.Identifier`, `file.txt::$DATA`):
+    // Dokany does not advertise `FILE_NAMED_STREAMS`, and forwarding `:` into VFS lets `::$DATA`
+    // alias files on NTFS and bypass path-based operators.
+    if raw.contains(':') {
+        return Err(VfsError::invalid_path(
+            "NTFS alternate data streams (':') are not supported",
+        ));
+    }
     VfsPath::parse_win32(&raw)
 }
 
@@ -470,6 +478,36 @@ unsafe extern "system" fn cb_zw_create_file(
                     }
                     attach_dir_handle(state, dokan_file_info, path, None)?;
                     return Ok(STATUS_OBJECT_NAME_COLLISION);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        // 3a. Existing read-only file open fast path: call `open_read` directly in one VFS
+        //     traversal instead of running both `lookup` and `open_read`.
+        if create_disposition == FILE_OPEN
+            && wants_read
+            && !wants_write
+            && !delete_on_close
+            && !want_dir
+        {
+            match drive_vfs(state.root.open_read(&io_ctx, path.as_ref()), &state.cancel) {
+                Ok((meta, plan)) => {
+                    let cached_meta = state.read_only.then_some(meta);
+                    attach_handle(
+                        state,
+                        dokan_file_info,
+                        DokanFileContext::new(path, false, OpenData::Read(plan))
+                            .with_cached_meta(cached_meta),
+                        false,
+                    )?;
+                    return Ok(STATUS_SUCCESS);
+                }
+                Err(e) if e.kind() == VfsErrorKind::IsADirectory => {
+                    if want_non_dir {
+                        return Err(STATUS_FILE_IS_A_DIRECTORY.into());
+                    }
+                    // Fall through to step 3/4 so directory open attaches `dir_meta` cleanly.
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -806,6 +844,10 @@ unsafe extern "system" fn cb_find_files_with_pattern(
     guard_dokan(dokan_file_info, |state| {
         let dir_path = unsafe { resolve_path(state, path_name, dokan_file_info) }?;
         let pattern = unsafe { utf16_ptr_to_string(search_pattern) }?;
+        // NTFS alternate data stream queries (`foo:bar`, `::$DATA`) never exist in VFS.
+        if pattern.contains(':') {
+            return Ok(STATUS_SUCCESS);
+        }
         let io_ctx = IoCtx::new(state.cancel.clone());
         let ignore_case: BOOL = i32::from(!state.case_sensitive);
 

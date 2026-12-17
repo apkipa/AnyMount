@@ -276,13 +276,15 @@ pub(crate) fn nt_open_root(path: &Path) -> VfsResult<Arc<OwnedNtHandle>> {
 }
 
 /// Converts a canonical non-root `VfsPathRef` (`/a/b/c.txt`) into a multi-segment NT relative
-/// UTF-16 path (`a\b\c.txt`), rejecting embedded literal `\` in segments.
+/// UTF-16 path (`a\b\c.txt`), rejecting embedded literal `\` and NTFS stream selectors `:`.
 fn to_nt_relative_utf16(path: VfsPathRef<'_>) -> VfsResult<Vec<u16>> {
     let rel = path.as_str();
     let mut out = Vec::with_capacity(rel.len());
     for ch in rel.chars() {
-        if ch == '\\' {
-            return Err(VfsError::invalid_path("NT path segment cannot contain '\\'"));
+        if ch == '\\' || ch == ':' {
+            return Err(VfsError::invalid_path(
+                "NT path segment cannot contain '\\' or ':'",
+            ));
         }
         let mapped = if ch == '/' { '\\' } else { ch };
         let mut buf = [0u16; 2];
@@ -1325,6 +1327,11 @@ impl NtIocpLeaf {
 }
 
 impl BlobReader for NtIocpLeaf {
+    #[inline]
+    fn is_os_page_cached(&self) -> bool {
+        true
+    }
+
     fn read_owned(&self, ctx: &IoCtx, offset: u64, len: usize) -> MaybeAsync<VfsResult<Bytes>> {
         if let Err(e) = ctx.cancel.check() {
             return MaybeAsync::ready(Err(e));

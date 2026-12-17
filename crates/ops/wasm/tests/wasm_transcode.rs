@@ -296,6 +296,27 @@ enabled = false
         assert_eq!(raw_list.len(), 1);
         assert_eq!(raw_list[0].canonical_name.as_ref(), "stay.hca");
         assert_eq!(raw_list[0].blob_size(), Some(bgm_hca.len() as u64));
+
+        // 8. Mixed-case suffix (`MixedCase.Hca`) on CaseSensitive upstream with `!match_case`
+        //    must be listed as `MixedCase.wav` AND resolve via `lookup`/`open_read`!
+        mem_state
+            .insert_file(p("Sounds/MixedCase.Hca"), bgm_hca.clone())
+            .unwrap();
+        let sounds_after = node.list(&ctx, p("Sounds"), None).await.unwrap();
+        assert!(
+            sounds_after
+                .iter()
+                .any(|m| m.canonical_name.as_ref() == "MixedCase.wav"),
+            "list() must project MixedCase.Hca as MixedCase.wav"
+        );
+        let mixed_meta = node.lookup(&ctx, p("Sounds/MixedCase.wav")).await.unwrap();
+        assert_eq!(mixed_meta.blob_size(), Some(ref_wav.len() as u64));
+        let (_, mixed_plan) = node.open_read(&ctx, p("Sounds/MixedCase.wav")).await.unwrap();
+        let mixed_hdr = BlobExecutor::read_owned(&mixed_plan, &ctx, 0, 12)
+            .await
+            .unwrap();
+        assert_eq!(&mixed_hdr[..4], b"RIFF");
+        assert_eq!(&mixed_hdr[8..12], b"WAVE");
     });
 }
 
@@ -670,6 +691,13 @@ impl FsNode for AttrInjectNode {
             let node = AttrInjectNode { inner, file_attrs };
             Ok((node.decorate(meta), plan))
         })
+    }
+
+    fn volume_space_hint(
+        &self,
+        ctx: &IoCtx,
+    ) -> anymount_core::MaybeAsync<Option<anymount_core::VolumeSpace>> {
+        self.inner.volume_space_hint(ctx)
     }
 }
 

@@ -8,8 +8,7 @@
 use std::sync::Arc;
 
 use anymount_core::{
-    BlobExecutor, BlobPlan, BlobReader, IoCtx, LogicalRange, MaybeAsync, VfsError, VfsErrorKind,
-    VfsResult,
+    BlobExecutor, BlobPlan, BlobReader, IoCtx, LogicalRange, MaybeAsync, VfsError, VfsResult,
 };
 use bytes::{Bytes, BytesMut};
 
@@ -1251,8 +1250,4 @@ pub(crate) fn parse_fps_str(raw: &str) -> Result<(u32, u32), String> {
     } else {
         Err(format!("invalid FPS '{s}' (expected e.g. '30000/1001' or '60')"))
     }
-}
-
-pub(crate) fn validate_err(msg: impl Into<String>) -> VfsError {
-    VfsError::new(VfsErrorKind::Io, msg.into())
 }

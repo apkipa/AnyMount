@@ -15,13 +15,12 @@ use std::time::Duration;
 use anymount_core::{
     BlobFingerprint, BlobMeta, BlobPlan, Capabilities, CaseSemantics, FsNode, IoCtx, MaybeAsync,
     MergePolicy, Mutability, NodeKey, NodeKind, NodeMeta, PathRule, PathRuleSet, Timestamp,
-    Timestamps, VfsError, VfsPath, VfsPathRef, VfsResult,
+    Timestamps, VfsError, VfsPath, VfsPathRef, VfsResult, VolumeSpace,
 };
 use moka::sync::Cache;
 
 use crate::mkv_builder::{
     AudioTrackInput, MkvIndex, VideoInputKind, VideoTrackInput, build_mkv_index, parse_fps_str,
-    validate_err,
 };
 
 const DOMAIN_MKV_NODE_KEY: u64 = 0x4D55_584D_4B56_3031; // "MUXMKV01"
@@ -829,42 +828,115 @@ impl MuxMkvNode {
             let Ok(dir_meta) = self.upstream.lookup(ctx, cand_path.as_ref()).await else {
                 continue;
             };
-            if !dir_meta.is_dir() || !cand_pol.matches_dir(&dir_meta.canonical_name) {
-                continue;
-            }
-            let Some(bundle) = self
-                .detect_bundle(ctx, cand_path.as_ref(), Some(&dir_meta))
+            if let Some(found) = self
+                .try_resolve_bundle_candidate(
+                    ctx,
+                    &parent,
+                    cand_path.as_ref(),
+                    &dir_meta,
+                    cand_pol,
+                    req_name,
+                    need_plan,
+                )
                 .await?
-            else {
-                continue;
-            };
-            let primary_name = cand_pol.mkv_name_for_dir(&dir_meta.canonical_name, false);
-            let fallback_name = cand_pol.mkv_name_for_dir(&dir_meta.canonical_name, true);
-            let chosen_name = if self.eq_name(req_name, &primary_name) {
-                primary_name
-            } else if self.eq_name(req_name, &fallback_name) {
-                // Only valid as fallback if `primary_name` collides with a real upstream entry
-                let collides = match parent.join_segment(&primary_name) {
-                    Ok(p) => self.upstream.lookup(ctx, p.as_ref()).await.is_ok(),
-                    Err(_) => false,
-                };
-                if !collides {
+            {
+                return Ok(Some(found));
+            }
+        }
+
+        // Mixed-case suffix fallback on CaseSensitive upstreams when `!match_case`
+        // (e.g. `opening.USM` listed as `opening.mkv` must still resolve on `lookup`/`open_read`).
+        let any_ci_suffix = !self.rules.base().match_case
+            || self.rules.any_rule(|p| p.match_case == Some(false));
+        if !self.is_case_insensitive()
+            && any_ci_suffix
+            && let Ok(entries) = self.upstream.list(ctx, parent.as_ref(), None).await
+        {
+            for dir_meta in entries {
+                if !dir_meta.is_dir() {
                     continue;
                 }
-                fallback_name
-            } else {
-                continue;
-            };
-
-            let (index, plans_opt) = self
-                .resolve_index(ctx, cand_path.as_ref(), &bundle, need_plan)
-                .await?;
-            let meta = self.derive_mkv_meta(&bundle, Arc::from(chosen_name), index.total_size);
-            let plan = plans_opt.map(|p| index.to_blob_plan(p));
-            return Ok(Some((meta, plan)));
+                let cname = dir_meta.canonical_name.as_ref();
+                let matches_stem_suffix = self.all_suffixes.iter().any(|suf| {
+                    cname.len() == stem.len() + suf.len()
+                        && cname.starts_with(stem)
+                        && ends_with_suffix(cname, suf, false)
+                });
+                if !matches_stem_suffix {
+                    continue;
+                }
+                let Ok(cand_path) = parent.join_segment(cname) else {
+                    continue;
+                };
+                let cand_resolved = self.rules.resolve(cand_path.as_ref());
+                let cand_pol = cand_resolved.as_ref();
+                if !cand_pol.enabled || cand_pol.layout == MkvLayout::Inside {
+                    continue;
+                }
+                if let Some(found) = self
+                    .try_resolve_bundle_candidate(
+                        ctx,
+                        &parent,
+                        cand_path.as_ref(),
+                        &dir_meta,
+                        cand_pol,
+                        req_name,
+                        need_plan,
+                    )
+                    .await?
+                {
+                    return Ok(Some(found));
+                }
+            }
         }
 
         Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_resolve_bundle_candidate(
+        &self,
+        ctx: &IoCtx,
+        parent: &VfsPath,
+        cand_path: VfsPathRef<'_>,
+        dir_meta: &NodeMeta,
+        cand_pol: &MuxMkvPolicy,
+        req_name: &str,
+        need_plan: bool,
+    ) -> VfsResult<Option<(NodeMeta, Option<BlobPlan>)>> {
+        if !dir_meta.is_dir() || !cand_pol.matches_dir(&dir_meta.canonical_name) {
+            return Ok(None);
+        }
+        let Some(bundle) = self
+            .detect_bundle(ctx, cand_path, Some(dir_meta))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let primary_name = cand_pol.mkv_name_for_dir(&dir_meta.canonical_name, false);
+        let fallback_name = cand_pol.mkv_name_for_dir(&dir_meta.canonical_name, true);
+        let chosen_name = if self.eq_name(req_name, &primary_name) {
+            primary_name
+        } else if self.eq_name(req_name, &fallback_name) {
+            // Only valid as fallback if `primary_name` collides with a real upstream entry
+            let collides = match parent.join_segment(&primary_name) {
+                Ok(p) => self.upstream.lookup(ctx, p.as_ref()).await.is_ok(),
+                Err(_) => false,
+            };
+            if !collides {
+                return Ok(None);
+            }
+            fallback_name
+        } else {
+            return Ok(None);
+        };
+
+        let (index, plans_opt) = self
+            .resolve_index(ctx, cand_path, &bundle, need_plan)
+            .await?;
+        let meta = self.derive_mkv_meta(&bundle, Arc::from(chosen_name), index.total_size);
+        let plan = plans_opt.map(|p| index.to_blob_plan(p));
+        Ok(Some((meta, plan)))
     }
 
     async fn lookup_inner(&self, ctx: &IoCtx, path: VfsPathRef<'_>) -> VfsResult<NodeMeta> {
@@ -1049,6 +1121,24 @@ impl MuxMkvNode {
                 }
                 Err(e)
             }
+            Err(e) if e.kind() == anymount_core::VfsErrorKind::IsADirectory => {
+                if !path.is_root() {
+                    let resolved = self.rules.resolve(path);
+                    let pol = resolved.as_ref();
+                    let name = path.file_name().unwrap_or("");
+                    if pol.enabled
+                        && pol.layout == MkvLayout::Collapse
+                        && pol.matches_dir(name)
+                        && self.detect_bundle(ctx, path, None).await?.is_some()
+                    {
+                        return Err(VfsError::not_found(format!(
+                            "directory '{}' is collapsed into a virtual .mkv file",
+                            path.as_str()
+                        )));
+                    }
+                }
+                Err(e)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1090,18 +1180,12 @@ impl FsNode for MuxMkvNode {
         let this = self.clone();
         let ctx = ctx.clone();
         let path = path.to_owned_path();
-        MaybeAsync::pending(async move {
-            this.open_read_inner(&ctx, path.as_ref())
-                .await
-                .map_err(|e| {
-                    if e.kind() == anymount_core::VfsErrorKind::NotFound
-                        || e.kind() == anymount_core::VfsErrorKind::Cancelled
-                    {
-                        e
-                    } else {
-                        validate_err(e.to_string())
-                    }
-                })
-        })
+        MaybeAsync::pending(async move { this.open_read_inner(&ctx, path.as_ref()).await })
+    }
+
+    fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
+        self.upstream
+            .volume_space_hint(ctx)
+            .map(|opt| opt.map(VolumeSpace::as_read_only))
     }
 }

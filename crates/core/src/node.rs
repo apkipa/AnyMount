@@ -60,9 +60,7 @@ pub trait FsNode: Send + Sync {
         path: VfsPathRef<'_>,
     ) -> MaybeAsync<VfsResult<(NodeMeta, BlobPlan)>>;
 
-    fn volume_space_hint(&self, _ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>> {
-        MaybeAsync::ready(None)
-    }
+    fn volume_space_hint(&self, ctx: &IoCtx) -> MaybeAsync<Option<VolumeSpace>>;
 
     fn open_mutable(
         &self,
